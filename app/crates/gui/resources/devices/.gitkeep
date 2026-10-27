@@ -1,0 +1,2 @@
+# 占位：cargo build 需要该目录存在；
+pwsh tools/build-installer.ps1 会在这里生成设备包。

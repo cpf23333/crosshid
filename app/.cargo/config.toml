@@ -1,0 +1,20 @@
+# 项目级 cargo 配置：用 sparse 稀疏索引替代全局的 git 索引。
+#
+# 全局配置（~/.cargo/config.toml）用的是清华 git 索引：
+#   registry = "https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git"
+# 这种方式要克隆整棵索引树，首次解析依赖极慢（几分钟到十几分钟）。
+# sparse 索引按需请求单个 crate 的元数据，通常几秒完成。
+#
+# 放在项目目录下，不影响全局配置；换机器时随仓库走。
+
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[registries.rsproxy]
+index = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true

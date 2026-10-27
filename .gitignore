@@ -1,0 +1,30 @@
+# ---- 构建产物 ----
+/target
+**/target/
+*.pdb
+
+# ---- 设备库构建产物（源码在独立仓库 crosshid-devices）----
+/devices/
+
+# ---- 运行期产物 ----
+/out/
+*.log
+
+# ---- Tauri 生成物（构建时产生，不提交）----
+/app/crates/gui/gen/
+# resources 下只保留 .gitkeep 占位：cargo build 会校验该路径存在
+/app/crates/gui/resources/**
+!/app/crates/gui/resources/**/
+!/app/crates/gui/resources/**/.gitkeep
+/app/crates/resources/
+
+# ---- Python（历史工具已删，防止临时脚本混入）----
+__pycache__/
+*.pyc
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+

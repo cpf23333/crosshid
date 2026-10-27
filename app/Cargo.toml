@@ -1,0 +1,20 @@
+[workspace]
+members = [".", "crates/gui"]
+[package]
+name = "crosshid"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hidapi = "2.6.7"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tray-icon = "0.26.1"
+winit = "0.30.13"
+
+[[bin]]
+name = "crosshid"
+path = "src/main.rs"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Registry"] }

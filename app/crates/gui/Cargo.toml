@@ -1,0 +1,22 @@
+[package]
+name = "crosshid-gui"
+version = "0.1.0"
+edition = "2021"
+description = "CrossHid 图形界面（Tauri 壳 + 容器引擎）"
+
+[lib]
+name = "crosshid_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crosshid-gui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+crosshid = { path = "../.." }
+tauri = { version = "2", features = ["tray-icon", "unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

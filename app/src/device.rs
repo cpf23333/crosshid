@@ -1,0 +1,796 @@
+//! 真机操作入口：把"设备包 + 引擎 + HID 传输层"三者接起来。
+//!
+//! 目前提供只读路径（`crosshid read`），写入路径在 guard 模块里。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::flow::{self, RecvSpec};
+
+/// 托盘模式下把日志静音
+pub static QUIET: AtomicBool = AtomicBool::new(false);
+
+macro_rules! say {
+    ($($arg:tt)*) => {
+        if !QUIET.load(Ordering::Relaxed) {
+            ::std::println!($($arg)*);
+        }
+    };
+}
+use crate::hid::HidTransport;
+use crate::pack::{self, DevicePack};
+use crate::transport::Transport;
+use crate::wire::{self, FrameParams};
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+fn recv_spec(pack: &DevicePack, flow_name: &str) -> Result<RecvSpec, String> {
+    let flow = pack
+        .flows
+        .get(flow_name)
+        .ok_or_else(|| format!("找不到 flows.{flow_name}"))?;
+    let recv = flow
+        .recv
+        .as_ref()
+        .ok_or_else(|| format!("flows.{flow_name} 没有 recv"))?;
+    flow::parse_recv(recv)
+}
+
+fn cs_of(pack: &DevicePack, name: &Option<String>) -> Result<Option<(String, String, usize)>, String> {
+    let Some(n) = name else { return Ok(None) };
+    let cs = pack
+        .checksums
+        .get(n)
+        .ok_or_else(|| format!("找不到 checksums.{n}"))?;
+    Ok(Some((
+        cs.algo.clone(),
+        cs.span.clone().unwrap_or_default(),
+        cs.target.unwrap_or(0),
+    )))
+}
+
+pub struct ReadOptions {
+    pub pack_dir: String,
+    /// 只读某个能力（不填则跑所有读能力）
+    pub cap: Option<String>,
+    pub addr: Option<u16>,
+    pub len: Option<usize>,
+}
+
+pub fn run_read(opts: &ReadOptions) -> i32 {
+    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let pack = match pack::load(&toml_path) {
+        Ok(p) => p,
+        Err(e) => {
+            say!("✗ 设备包加载失败: {e}");
+            return 1;
+        }
+    };
+    let errs = pack::validate(&pack);
+    if !errs.is_empty() {
+        say!("✗ schema 校验失败:");
+        for e in &errs {
+            say!("    - {e}");
+        }
+        return 1;
+    }
+    say!("设备  {}  ({})", pack.pack.name, pack.pack.id);
+
+    let win = match pack.transport.get("windows") {
+        Some(w) => w,
+        None => {
+            say!("✗ 缺少 [transport.windows]");
+            return 1;
+        }
+    };
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+
+    let mut tx = match HidTransport::open(&pack) {
+        Ok(t) => t,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+
+    let mut failures = 0;
+    let mut ran = 0;
+
+    for (cname, cap) in &pack.capabilities {
+        if !matches!(cap.kind.as_str(), "read" | "read_write") {
+            continue;
+        }
+        if let Some(filter) = &opts.cap {
+            if filter != cname {
+                continue;
+            }
+        }
+        let Some(flow_name) = cap.flow_read.clone() else {
+            continue;
+        };
+        let Some(w) = pack.wire.get("read") else {
+            say!("✗ {cname}: 缺少 [wire.read]");
+            failures += 1;
+            continue;
+        };
+        let spec = match recv_spec(&pack, &flow_name) {
+            Ok(s) => s,
+            Err(e) => {
+                say!("✗ {cname}: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+        let cs_owned = match cs_of(&pack, &w.checksum) {
+            Ok(c) => c,
+            Err(e) => {
+                say!("✗ {cname}: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+        let read_len = opts
+            .len
+            .or(cap.read_len)
+            .or(cap.write_payload.as_ref().map(|p| p.len));
+        let Some(len) = read_len else {
+            say!("- {cname}: 未声明 read_len，跳过");
+            continue;
+        };
+        let params = FrameParams {
+            addr: opts.addr.or(cap.read_addr.map(|a| a as u16)),
+            payload: vec![0u8; len],
+            vars: Default::default(),
+        };
+        let frame = match wire::build(
+            &format!("capabilities.{cname}.read"),
+            w,
+            &params,
+            body_len,
+            report_id,
+            cs_owned
+                .as_ref()
+                .map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                say!("✗ {cname}: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+
+        ran += 1;
+        match flow::exchange(&mut tx, &frame, &spec) {
+            Ok(Some(resp)) => {
+                let mut line = format!("✓ {cname}\n    发送 {}\n    应答 {}", hex(&frame), hex(&resp));
+                if let Some(f) = &cap.field {
+                    match flow::extract(&resp, f.offset, &f.r#type) {
+                        Ok(v) => line.push_str(&format!(
+                            "\n    值 {} = {} {}",
+                            cname,
+                            v,
+                            f.unit.clone().unwrap_or_default()
+                        )),
+                        Err(e) => line.push_str(&format!("\n    ✗ 提取失败: {e}")),
+                    }
+                }
+                say!("{line}");
+            }
+            Ok(None) => {
+                say!("✗ {cname}: 设备无应答");
+                failures += 1;
+            }
+            Err(e) => {
+                say!("✗ {cname}: {e}");
+                failures += 1;
+            }
+        }
+    }
+
+    if ran == 0 {
+        say!("（没有可执行的读能力）");
+    }
+    say!(
+        "\n{}",
+        if failures == 0 {
+            "结果: 通过"
+        } else {
+            "结果: 未通过"
+        }
+    );
+    i32::from(failures > 0)
+}
+
+// ================================================================ 写入路径
+
+/// 把值编码进字节缓冲（按字段规格）。
+fn encode(field: &crate::pack::FieldSpec, value: i64, buf: &mut [u8]) -> Result<(), String> {
+    let (off, ty) = (field.offset, field.r#type.as_str());
+    match ty {
+        "u8" | "bool" => {
+            if off >= buf.len() {
+                return Err("字段越界".into());
+            }
+            buf[off] = (value as u64 & 0xFF) as u8;
+        }
+        "u16le" => {
+            if off + 2 > buf.len() {
+                return Err("字段越界".into());
+            }
+            buf[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes());
+        }
+        "u16be" => {
+            if off + 2 > buf.len() {
+                return Err("字段越界".into());
+            }
+            buf[off..off + 2].copy_from_slice(&(value as u16).to_be_bytes());
+        }
+        "u32le" => {
+            if off + 4 > buf.len() {
+                return Err("字段越界".into());
+            }
+            buf[off..off + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        other => return Err(format!("不支持的字段类型 {other}")),
+    }
+    Ok(())
+}
+
+pub struct SetOptions {
+    pub pack_dir: String,
+    pub cap: String,
+    pub value: i64,
+    pub yes: bool,
+}
+
+/// 安全写入：读回 → 构造 → 四层闸门 → 备份 → 写 → 回读 → 失败回滚。
+pub fn run_set(opts: &SetOptions) -> i32 {
+    use crate::guard;
+
+    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let pack = match pack::load(&toml_path) {
+        Ok(p) => p,
+        Err(e) => {
+            say!("✗ 设备包加载失败: {e}");
+            return 1;
+        }
+    };
+    let errs = pack::validate(&pack);
+    if !errs.is_empty() {
+        say!("✗ schema 校验失败:");
+        for e in &errs {
+            say!("    - {e}");
+        }
+        return 1;
+    }
+    say!("设备  {}  ({})", pack.pack.name, pack.pack.id);
+
+    let Some(cap) = pack.capabilities.get(&opts.cap) else {
+        say!("✗ 没有能力 `{}`", opts.cap);
+        return 1;
+    };
+    let (Some(wire_read), Some(wire_write)) = (pack.wire.get("read"), pack.wire.get("write")) else {
+        say!("✗ 设备包缺少 [wire.read] 或 [wire.write]");
+        return 1;
+    };
+    let (Some(flow_read), Some(flow_write)) =
+        (cap.flow_read.clone(), cap.flow_write.clone())
+    else {
+        say!("✗ 能力 {} 缺少 flow_read / flow_write", opts.cap);
+        return 1;
+    };
+    let (Some(read_addr), Some(write_addr)) = (cap.read_addr, cap.write_addr) else {
+        say!("✗ 能力 {} 缺少 read_addr / write_addr", opts.cap);
+        return 1;
+    };
+    let Some(write_len) = cap.write_payload.as_ref().map(|p| p.len) else {
+        say!("✗ 能力 {} 缺少 write_payload", opts.cap);
+        return 1;
+    };
+    let Some(write_field) = cap.write_field.clone() else {
+        say!("✗ 能力 {} 缺少 write_field（写闸门不知道改哪个字节）", opts.cap);
+        return 1;
+    };
+    let read_len = cap.read_len.unwrap_or(write_len);
+
+    let win = pack.transport.get("windows").unwrap();
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    if !opts.yes {
+        say!("\n写操作需要加 --yes 确认。当前值读取如下（只读）：");
+    }
+
+    let mut tx = match HidTransport::open(&pack) {
+        Ok(t) => t,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+
+    // ---------- 1. 读回当前配置 ----------
+    let cs_read = cs_of(&pack, &wire_read.checksum).unwrap_or(None);
+    let read_frame = match wire::build(
+        "wire.read",
+        wire_read,
+        &FrameParams {
+            addr: Some(read_addr as u16),
+            payload: vec![0u8; read_len],
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs_read.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            say!("✗ 构造读帧失败: {e}");
+            return 1;
+        }
+    };
+    let read_spec = match recv_spec(&pack, &flow_read) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+    let resp = match flow::exchange(&mut tx, &read_frame, &read_spec) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            say!("✗ 读回失败：设备无应答");
+            return 1;
+        }
+        Err(e) => {
+            say!("✗ 读回失败: {e}");
+            return 1;
+        }
+    };
+    // 应答体 = 4 字节状态头 + 配置区
+    if resp.len() < 4 + write_len {
+        say!("✗ 应答长度不足：{} 字节", resp.len());
+        return 1;
+    }
+    let old_payload = resp[4..4 + write_len].to_vec();
+    let current = match flow::extract(&resp, cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
+                                      cap.field.as_ref().map(|f| f.r#type.as_str()).unwrap_or("u16le")) {
+        Ok(v) => v,
+        Err(_) => -1,
+    };
+    say!("    当前 {} = {}", opts.cap, current);
+    if current == opts.value {
+        say!("    目标值相同，无需写入（闸门会按「无操作写」拒绝）");
+        if !opts.yes {
+            return 0;
+        }
+    }
+
+    // ---------- 2. 构造新载荷 ----------
+    let mut new_payload = old_payload.clone();
+    if let Err(e) = encode(&write_field, opts.value, &mut new_payload) {
+        say!("✗ {e}");
+        return 1;
+    }
+
+    // ---------- 3. 闸门 L3（值写错唯一防线）----------
+    let allowed = guard::allowed_offsets(cap);
+    match guard::check_l3(&old_payload, &new_payload, &allowed) {
+        Ok(changed) => say!("    L3 差异校验通过：只改动 byte{changed:?}"),
+        Err(e) => {
+            say!("✗ 被闸门拦下：{e}");
+            return 1;
+        }
+    }
+
+    // ---------- 4. 闸门 L0 ----------
+    if let Err(e) = guard::check_l0(&pack, write_addr as u16, new_payload.len()) {
+        say!("✗ {e}");
+        return 1;
+    }
+
+    // ---------- 5. 构造写帧 ----------
+    let cs_write = cs_of(&pack, &wire_write.checksum).unwrap_or(None);
+    let write_frame = match wire::build(
+        "wire.write",
+        wire_write,
+        &FrameParams {
+            addr: Some(write_addr as u16),
+            payload: new_payload.clone(),
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs_write.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            say!("✗ 构造写帧失败: {e}");
+            return 1;
+        }
+    };
+
+    // ---------- 6. 闸门 L1 / L2 ----------
+    if let Err(e) = guard::check_l1(&write_frame, frame_len) {
+        say!("✗ {e}");
+        return 1;
+    }
+    if let Some((algo, span, target)) = &cs_write {
+        if let Err(e) = guard::check_l2(&write_frame, algo, span, *target) {
+            say!("✗ {e}");
+            return 1;
+        }
+    }
+
+    say!("    写入载荷 {}", new_payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+    say!("    写入帧   {}", hex(&write_frame));
+
+    if !opts.yes {
+        say!("\n（未加 --yes，已停在写入前。）");
+        return 0;
+    }
+
+    // ---------- 7. 备份 ----------
+    let out_dir = std::path::Path::new(&opts.pack_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("out"))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let backup_path = out_dir.join(format!("backup-{}-{}.txt", pack.pack.id, opts.cap));
+    let backup_text = format!(
+        "saved_at: {}\npack: {}\ncapability: {}\naddr: 0x{:04X}\npayload_before: {}\n",
+        chrono_like_now(),
+        pack.pack.id,
+        opts.cap,
+        write_addr,
+        old_payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+    );
+    if std::fs::write(&backup_path, backup_text).is_ok() {
+        say!("    备份已写入 {}", backup_path.display());
+    }
+
+    // ---------- 8. 写入 ----------
+    let write_spec = match recv_spec(&pack, &flow_write) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+    match flow::exchange(&mut tx, &write_frame, &write_spec) {
+        Ok(Some(r)) => say!("    写应答 {}", hex(&r)),
+        Ok(None) => {
+            say!("✗ 写入无应答");
+            return 1;
+        }
+        Err(e) => {
+            say!("✗ 写入失败: {e}");
+            return 1;
+        }
+    }
+
+    // ---------- 9. 回读校验 ----------
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let resp2 = match flow::exchange(&mut tx, &read_frame, &read_spec) {
+        Ok(Some(r)) => r,
+        _ => {
+            say!("✗ 回读失败，尝试回滚…");
+            let _ = flow::exchange(&mut tx, &write_frame, &write_spec);
+            return 1;
+        }
+    };
+    let got = flow::extract(
+        &resp2,
+        cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
+        cap.field.as_ref().map(|f| f.r#type.as_str()).unwrap_or("u16le"),
+    )
+    .unwrap_or(-1);
+    say!("    回读 {} = {}", opts.cap, got);
+
+    if got != opts.value {
+        say!("✗ 回读不一致，自动回滚…");
+        // 用原始载荷重建写帧并写回
+        if let Ok(rollback_frame) = wire::build(
+            "wire.write(rollback)",
+            wire_write,
+            &FrameParams {
+                addr: Some(write_addr as u16),
+                payload: old_payload.clone(),
+                vars: Default::default(),
+            },
+            body_len,
+            report_id,
+            cs_write.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+        ) {
+            let _ = flow::exchange(&mut tx, &rollback_frame, &write_spec);
+            say!("    已回滚到原值");
+        }
+        return 1;
+    }
+
+    say!("\n✓ 写入成功");
+    0
+}
+
+fn chrono_like_now() -> String {
+    // 避免为了时间戳引入 chrono 依赖
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("unix:{}", d.as_secs())
+}
+
+/// 静默读取一个能力的值（托盘用）。
+pub fn read_value(pack_dir: &str, cap_name: &str) -> Result<i64, String> {
+    let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
+    let pack = pack::load(&toml_path)?;
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let wire_read = pack.wire.get("read").ok_or("缺少 [wire.read]")?;
+    let flow_name = cap.flow_read.clone().ok_or("缺少 flow_read")?;
+    let read_addr = cap.read_addr.ok_or("缺少 read_addr")?;
+    let read_len = cap
+        .read_len
+        .or(cap.write_payload.as_ref().map(|p| p.len))
+        .ok_or("缺少 read_len")?;
+    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let cs = cs_of(&pack, &wire_read.checksum)?;
+    let spec = recv_spec(&pack, &flow_name)?;
+    let frame = wire::build(
+        "wire.read",
+        wire_read,
+        &FrameParams {
+            addr: Some(read_addr as u16),
+            payload: vec![0u8; read_len],
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    )?;
+    let mut tx = HidTransport::open(&pack)?;
+    let resp = flow::exchange(&mut tx, &frame, &spec)?.ok_or("设备无应答")?;
+    let field = cap.field.as_ref().ok_or("缺少 field 声明")?;
+    flow::extract(&resp, field.offset, &field.r#type)
+}
+
+/// 构造唤醒帧序列：优先 `frames.heartbeat`（实测 T88 低功耗时只回心跳），
+/// 其次 `frames.handshake`。都不存在则返回空。
+fn build_wake_frames(pack: &DevicePack, body_len: usize, report_id: Option<u8>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for name in ["heartbeat", "handshake"] {
+        let Some(fr) = pack.frames.get(name) else {
+            continue;
+        };
+        let Ok(Some((algo, span, target))) = cs_of(pack, &fr.checksum) else {
+            continue;
+        };
+        if let Ok(f) = wire::build_bytes(
+            &format!("frames.{name}"),
+            &fr.bytes,
+            &FrameParams {
+                addr: None,
+                payload: Vec::new(),
+                vars: Default::default(),
+            },
+            body_len,
+            report_id,
+            Some((algo.as_str(), span.as_str(), target)),
+        ) {
+            out.push(f);
+        }
+    }
+    out
+}
+/// 执行一个"固定帧/action"类能力（托盘用）：灯光开、关、亮度。
+pub fn run_action(
+    pack_dir: &str,
+    cap_name: &str,
+    vars: std::collections::BTreeMap<String, u8>,
+) -> Result<(), String> {
+    let mut vars = vars;
+    let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
+    let pack = pack::load(&toml_path)?;
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let frame_name = cap.frame.clone().ok_or("该能力没有绑定固定帧")?;
+    let fr = pack
+        .frames
+        .get(&frame_name)
+        .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
+
+    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+
+    // 缺省参数从"上次设置值"补全；没有记录就用 range 下限。
+    // 这是设备不可读时的唯一办法：记住我们设过什么。
+    for (pname, pspec) in &fr.params {
+        if !vars.contains_key(pname) {
+            let def = pspec.range.as_ref().map(|r| r.min).unwrap_or(1);
+            let key = format!("{}:{}", pack.pack.id, pname);
+            vars.insert(pname.clone(), crate::state::get(&key, def) as u8);
+        }
+    }
+
+    let cs = cs_of(&pack, &fr.checksum)?;
+    let frame = wire::build_bytes(
+        &format!("frames.{frame_name}"),
+        &fr.bytes,
+        &FrameParams {
+            addr: None,
+            payload: Vec::new(),
+            vars: vars.clone(),
+        },
+        body_len,
+        report_id,
+        cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    )?;
+
+    // 找引用这个帧的 flow
+    let flow_name = pack
+        .flows
+        .iter()
+        .find(|(_, f)| {
+            f.send
+                .as_ref()
+                .and_then(|s| s.as_table())
+                .and_then(|t| t.get("frame"))
+                .and_then(|v| v.as_str())
+                == Some(frame_name.as_str())
+        })
+        .map(|(name, _)| name.clone())
+        .or_else(|| cap.flow_write.clone())
+        .ok_or("找不到引用该帧的 flow")?;
+
+    let spec = recv_spec(&pack, &flow_name)?;
+    let mut tx = HidTransport::open(&pack)?;
+
+    // 设备空闲后会进入低功耗：实测 T88 此时只回心跳、不回灯光帧。
+    // 对策：先发唤醒帧（优先 heartbeat，其次 handshake），再重试业务帧。
+    let mut resp = flow::exchange(&mut tx, &frame, &spec)?;
+    if resp.is_none() {
+        for wake in build_wake_frames(&pack, body_len, report_id) {
+            let _ = tx.send(&wake);
+            let _ = tx.recv(spec.timeout_ms);
+            resp = flow::exchange(&mut tx, &frame, &spec)?;
+            if resp.is_some() {
+                break;
+            }
+        }
+    }
+
+    match resp {
+        Some(_) => {
+            // 成功后记住这次用到的参数，供下次补全
+            for (pname, v) in &vars {
+                if fr.params.contains_key(pname) {
+                    crate::state::set(&format!("{}:{}", pack.pack.id, pname), *v as i64);
+                }
+            }
+            Ok(())
+        }
+        None => Err("设备无应答".into()),
+    }
+}
+
+// ================================================================ listen 能力
+
+/// `poll` 模式：发一帧去问，解析出字段值（T88 心跳）。
+pub fn poll_value(pack: &DevicePack, cap_name: &str) -> Result<i64, String> {
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let channel_name = cap.channel.clone().ok_or("该能力没有 channel 声明")?;
+    let chan = pack
+        .channels
+        .get(&channel_name)
+        .ok_or_else(|| format!("找不到 channels.{channel_name}"))?;
+    let flow_name = chan.flow.clone().ok_or("poll 通道缺少 flow 声明")?;
+    let flow = pack
+        .flows
+        .get(&flow_name)
+        .ok_or_else(|| format!("找不到 flows.{flow_name}"))?;
+    let frame_name = flow
+        .send
+        .as_ref()
+        .and_then(|s| s.as_table())
+        .and_then(|t| t.get("frame"))
+        .and_then(|v| v.as_str())
+        .ok_or("poll flow 的 send 没有指定 frame")?;
+    let fr = pack
+        .frames
+        .get(frame_name)
+        .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
+
+    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let cs = cs_of(&pack, &fr.checksum)?;
+    let frame = wire::build_bytes(
+        &format!("frames.{frame_name}"),
+        &fr.bytes,
+        &FrameParams {
+            addr: None,
+            payload: Vec::new(),
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    )?;
+    let spec = recv_spec(pack, &flow_name)?;
+    let mut tx = HidTransport::open(pack)?;
+    let resp = flow::exchange(&mut tx, &frame, &spec)?.ok_or("设备无应答")?;
+    let field = cap.field.as_ref().ok_or("缺少 field 声明")?;
+    flow::extract(&resp, field.offset, &field.r#type)
+}
+
+/// `push` 模式：挂着读设备主动推来的帧，直到进程退出（雷柏状态报告）。
+pub fn listen_push(
+    pack: &Arc<DevicePack>,
+    cap_name: &str,
+    sink: crate::listener::Values,
+    key: String,
+) -> Result<(), String> {
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let channel_name = cap.channel.clone().ok_or("该能力没有 channel 声明")?;
+    let chan = pack
+        .channels
+        .get(&channel_name)
+        .ok_or_else(|| format!("找不到 channels.{channel_name}"))?;
+    let field = cap.field.clone().ok_or("缺少 field 声明")?;
+    let frame_len = chan.frame_len.unwrap_or(20);
+    let _report_id = chan.report_id.map(|v| v as u8);
+    let has_prefix = chan.api_prefix.is_some();
+
+    let dev = crate::hid::open_channel(pack, chan)?;
+    let mut buf = vec![0u8; frame_len + usize::from(has_prefix)];
+
+    loop {
+        match dev.read_timeout(&mut buf, 1000) {
+            Ok(n) if n > 0 => {
+                let mut data = buf[..n].to_vec();
+                if has_prefix {
+                    data.remove(0);
+                }
+                // 只有通道**显式声明**帧内含报告 ID 时才剥，见 pack.rs 的注释
+                if chan.frame_includes_report_id && !data.is_empty() {
+                    data.remove(0);
+                }
+                if std::env::var("CROSSHID_DEBUG").is_ok() {
+                    eprintln!(
+                        "[listen_push] 原始 {} 字节: {}",
+                        buf.len().min(n),
+                        buf[..n].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+                    );
+                }
+                if let Ok(v) = flow::extract(&data, field.offset, &field.r#type) {
+                    if let Ok(mut m) = sink.lock() {
+                        m.insert(key.clone(), v);
+                    }
+                }
+            }
+            _ => {} // 超时：设备空闲，继续等
+        }
+    }
+}

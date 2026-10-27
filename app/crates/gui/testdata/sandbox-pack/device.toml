@@ -1,0 +1,34 @@
+[pack]
+id = "demo.sandbox"
+name = "沙箱演示（非真实设备）"
+version = "0.1.0"
+trust = "bundled"
+
+[device]
+vendor = "Demo"
+model = "Sandbox"
+readable = false
+notes = """
+这是**测试用**设备包，用来验证设备界面的沙箱边界（见 docs/验证记录.md §23）。
+它不匹配任何真实硬件；界面会主动尝试越权操作，期望全部被拒绝。
+"""
+
+[match]
+vid = 0x1234
+pid = [0x0001]
+product_regex = ".*"
+usage_pages = [0xFF00]
+
+[transport.windows]
+frame_len = 32
+recv_mode = "interrupt"
+status = "unverified"
+
+[transport.linux]
+status = "unverified"
+
+[transport.macos]
+status = "unverified"
+
+[checksums.none]
+algo = "none"

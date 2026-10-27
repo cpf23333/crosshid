@@ -1,0 +1,291 @@
+//! HID 传输层（hidapi）。
+//!
+//! 三平台统一：Windows 走 SetupAPI + hid.dll，Linux 走 hidraw，macOS 走 IOKit。
+//! `hidapi` crate 把这些差异抹平，所以我们只关心两件事：
+//!
+//! 1. **用哪个 API 发**：控制管道（`send_output_report`）还是中断端点（`write`）
+//! 2. **用哪个 API 收**：控制管道（`get_input_report`）还是中断端点（`read_timeout`）
+//!
+//! 这由设备包的 `transport.<os>.recv_mode` 决定：
+//!
+//! | recv_mode | 发送 | 接收 | 设备 |
+//! |---|---|---|---|
+//! | `control` | `send_output_report` | `get_input_report` | 雷柏 VT9（官方驱动走控制管道） |
+//! | `interrupt` | `write` | `read_timeout` | 狼途 T88（中断端点 0x05/0x85） |
+//!
+//! ## 报告 ID 前缀
+//!
+//! Windows 的 HID API 要求缓冲区首字节是报告 ID：
+//! * 雷柏：报告 ID `0x06` **本来就是线上帧的第一个字节**，不需要额外处理。
+//! * T88：线上帧 32 字节没有报告 ID，但 API 需要补一个 `0x00`，
+//!   由设备包的 `api_prefix` 声明。
+
+use hidapi::{HidApi, HidDevice};
+
+use crate::pack::DevicePack;
+use crate::transport::Transport;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecvMode {
+    Control,
+    Interrupt,
+}
+
+impl RecvMode {
+    pub fn from_str(s: &str) -> RecvMode {
+        if s.eq_ignore_ascii_case("interrupt") {
+            RecvMode::Interrupt
+        } else {
+            RecvMode::Control
+        }
+    }
+}
+
+pub struct HidTransport {
+    dev: HidDevice,
+    mode: RecvMode,
+    /// API 要求的前缀字节（线上帧不含报告 ID 时用）
+    api_prefix: Option<u8>,
+    /// 读缓冲区长度（含前缀）
+    read_len: usize,
+    /// 控制管道 GET_REPORT 时缓冲区首字节必须填报告 ID（踩过坑）
+    report_id: Option<u8>,
+}
+
+impl HidTransport {
+    /// 按设备包声明打开设备。
+    pub fn open(pack: &DevicePack) -> Result<Self, String> {
+        let win = pack
+            .transport
+            .get("windows")
+            .ok_or_else(|| "设备包缺少 [transport.windows]".to_string())?;
+        let frame_len = win.frame_len.unwrap_or(0);
+        let usage = win.usage.map(|v| v as u16);
+        let api_prefix = win.api_prefix.map(|v| v as u8);
+        let mode = RecvMode::from_str(win.recv_mode.as_deref().unwrap_or("control"));
+        let read_len = frame_len + usize::from(api_prefix.is_some());
+
+        let api = HidApi::new().map_err(|e| format!("hidapi 初始化失败: {e}"))?;
+
+        // 收集候选：先按 VID/PID，再按 usage page / usage 收窄
+        let pids: Vec<u16> = match &pack.matcher.pid {
+            crate::pack::PidList::One(v) => vec![*v as u16],
+            crate::pack::PidList::Many(v) => v.iter().map(|x| *x as u16).collect(),
+        };
+        let usage_pages: Vec<u16> = pack.matcher.usage_pages.iter().map(|v| *v as u16).collect();
+
+        // `locate = { mi = 3 }`：接口号能唯一区分 0xFF60（33B）和 0xFF59（65B）——
+        // 这两个接口的 usage 都是 0x61，只按 usage 过滤会开错（实测踩过）
+        let want_mi: Option<i32> = win
+            .locate
+            .as_ref()
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("mi"))
+            .and_then(|v| v.as_integer())
+            .map(|v| v as i32);
+
+        let mut candidates: Vec<&hidapi::DeviceInfo> = Vec::new();
+        for info in api.device_list() {
+            if info.vendor_id() as u32 != pack.matcher.vid {
+                continue;
+            }
+            if !pids.contains(&info.product_id()) {
+                continue;
+            }
+            if !usage_pages.is_empty() && !usage_pages.contains(&info.usage_page()) {
+                continue;
+            }
+            if let Some(mi) = want_mi {
+                if info.interface_number() != mi {
+                    continue;
+                }
+            }
+            candidates.push(info);
+        }
+        if let Some(u) = usage {
+            candidates.retain(|i| i.usage() == u);
+        }
+        let Some(info) = candidates.first() else {
+            return Err(format!(
+                "找不到设备 {:#06x}:{:?}（usage_page 过滤后无匹配）",
+                pack.matcher.vid, pack.matcher.pid
+            ));
+        };
+
+        if std::env::var("CROSSHID_DEBUG").is_ok() {
+            eprintln!(
+                "[debug] open: {} if={} page=0x{:04x} usage=0x{:04x}",
+                info.path().to_string_lossy(),
+                info.interface_number(),
+                info.usage_page(),
+                info.usage()
+            );
+        }
+        let dev = info
+            .open_device(&api)
+            .map_err(|e| format!("打开设备失败: {e}"))?;
+
+        Ok(Self {
+            dev,
+            mode,
+            api_prefix,
+            read_len,
+            report_id: win.report_id.map(|v| v as u8),
+        })
+    }
+
+    fn with_prefix(&self, frame: &[u8]) -> Vec<u8> {
+        match self.api_prefix {
+            Some(p) => {
+                let mut v = Vec::with_capacity(frame.len() + 1);
+                v.push(p);
+                v.extend_from_slice(frame);
+                v
+            }
+            None => frame.to_vec(),
+        }
+    }
+
+    fn strip_prefix(&self, buf: Vec<u8>) -> Vec<u8> {
+        if self.api_prefix.is_some() && !buf.is_empty() {
+            buf[1..].to_vec()
+        } else {
+            buf
+        }
+    }
+}
+
+impl Transport for HidTransport {
+    fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        let buf = self.with_prefix(frame);
+        if std::env::var("CROSSHID_DEBUG").is_ok() {
+            eprintln!("[debug] send {} 字节: {}", buf.len(),
+                buf.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+        }
+        // 实验开关：CROSSHID_SEND=write 强制走中断端点
+        if std::env::var("CROSSHID_SEND").map(|v| v == "write").unwrap_or(false) {
+            return self.dev.write(&buf).map(|_| ()).map_err(|e| format!("write 失败: {e}"));
+        }
+        match self.mode {
+            RecvMode::Control => self
+                .dev
+                .send_output_report(&buf)
+                .map_err(|e| format!("send_output_report 失败: {e}")),
+            RecvMode::Interrupt => self
+                .dev
+                .write(&buf)
+                .map(|_| ())
+                .map_err(|e| format!("write 失败: {e}")),
+        }
+    }
+
+    fn recv(&mut self, timeout_ms: u32) -> Result<Option<Vec<u8>>, String> {
+        let dbg = std::env::var("CROSSHID_DEBUG").is_ok();
+        let mut buf = vec![0u8; self.read_len];
+
+        let (n, raw) = match self.mode {
+            RecvMode::Control => {
+                // ★ GET_REPORT 必须在缓冲区首字节填报告 ID，否则设备不理
+                if let Some(id) = self.report_id {
+                    if !buf.is_empty() {
+                        buf[0] = id;
+                    }
+                }
+                match self.dev.get_input_report(&mut buf) {
+                    Ok(n) => (n, true),
+                    Err(e) => {
+                        if dbg {
+                            eprintln!("[debug] get_input_report err: {e}");
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            RecvMode::Interrupt => match self.dev.read_timeout(&mut buf, timeout_ms as i32) {
+                Ok(n) => (n, false),
+                Err(e) => {
+                    if dbg {
+                        eprintln!("[debug] read_timeout err: {e}");
+                    }
+                    return Ok(None);
+                }
+            },
+        };
+
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+
+        // 剥前缀/报告 ID 的规则：
+        //  * 控制管道：有的后端会把报告 ID 一起返回
+        //  * 中断：hidapi 通常已经剥掉了报告 ID（实测 read_timeout 返回 32 而非 33），
+        //    只有长度确实多 1 时才剥——这一条踩过坑，误剥会把首字节吃掉
+        if raw {
+            if let Some(id) = self.report_id {
+                if buf.len() > 1 && buf[0] == id {
+                    buf.remove(0);
+                }
+            }
+        } else if self.api_prefix.is_some() && buf.len() == self.read_len {
+            buf.remove(0);
+        }
+
+        if dbg {
+            let hx: Vec<String> = buf.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("[debug] recv({:?}) {} 字节: {}", self.mode, buf.len(), hx.join(" "));
+        }
+        Ok(Some(buf))
+    }
+}
+/// 列出系统里的 HID 设备（`crosshid hidscan`）。
+pub fn scan(filter_usage_page: Option<u16>) -> Result<Vec<String>, String> {
+    let api = HidApi::new().map_err(|e| format!("hidapi 初始化失败: {e}"))?;
+    let mut out = Vec::new();
+    for info in api.device_list() {
+        if let Some(p) = filter_usage_page {
+            if info.usage_page() != p {
+                continue;
+            }
+        }
+        out.push(format!(
+            "{:04x}:{:04x}  if={:<2} page=0x{:04x} usage=0x{:04x}  {}",
+            info.vendor_id(),
+            info.product_id(),
+            info.interface_number(),
+            info.usage_page(),
+            info.usage(),
+            info.product_string().unwrap_or("<无名称>")
+        ));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// 打开设备包声明的某个通道（用于 listen 能力）。
+pub fn open_channel(
+    pack: &crate::pack::DevicePack,
+    chan: &crate::pack::Channel,
+) -> Result<hidapi::HidDevice, String> {
+    let api = HidApi::new().map_err(|e| format!("hidapi 初始化失败: {e}"))?;
+    let pids: Vec<u16> = match &pack.matcher.pid {
+        crate::pack::PidList::One(v) => vec![*v as u16],
+        crate::pack::PidList::Many(v) => v.iter().map(|x| *x as u16).collect(),
+    };
+    let page = chan
+        .usage_page
+        .map(|v| v as u16)
+        .or_else(|| pack.matcher.usage_pages.first().map(|v| *v as u16));
+    let usage = chan.usage.map(|v| v as u16);
+
+    let info = api.device_list().find(|i| {
+        i.vendor_id() as u32 == pack.matcher.vid
+            && pids.contains(&i.product_id())
+            && page.map(|p| i.usage_page() == p).unwrap_or(true)
+            && usage.map(|u| i.usage() == u).unwrap_or(true)
+    });
+    let Some(info) = info else {
+        return Err(format!("找不到通道 usage=0x{usage:?} 对应的设备"));
+    };
+    info.open_device(&api).map_err(|e| format!("打开通道失败: {e}"))
+}

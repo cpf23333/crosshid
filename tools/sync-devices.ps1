@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$app = Join-Path $root 'app'
+$app = $root
 
 if (-not $DevicesRepo) {
     if ($env:CROSSHID_DEVICES_REPO) { $DevicesRepo = $env:CROSSHID_DEVICES_REPO }
@@ -36,3 +36,4 @@ if (-not $NoFixtures) { $args += '--with-fixtures' }
 & $cli @args
 if ($LASTEXITCODE -ne 0) { throw 'crosshid build 失败' }
 Write-Host "完成: $out" -ForegroundColor Green
+

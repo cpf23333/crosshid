@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     一键 USB 抓包 + 自动分析（需要管理员）
 
@@ -25,8 +25,8 @@ $ErrorActionPreference = 'Continue'
 $exe = 'C:\Program Files\USBPcap\USBPcapCMD.exe'
 if (-not $CrossHid) {
     foreach ($cand in @(
-        (Join-Path $PSScriptRoot '..\app\target\release\crosshid.exe'),
-        (Join-Path $PSScriptRoot '..\app\target\debug\crosshid.exe')
+        (Join-Path $PSScriptRoot '..\target\release\crosshid.exe'),
+        (Join-Path $PSScriptRoot '..\target\debug\crosshid.exe')
     )) {
         if (Test-Path $cand) { $CrossHid = (Resolve-Path $cand).Path; break }
     }
@@ -205,4 +205,5 @@ try { Stop-Transcript | Out-Null } catch {}
 Write-Host ' 完成。请回到对话里告诉我，我来做深入分析。' -ForegroundColor White
 Write-Host '按任意键关闭...' -ForegroundColor DarkGray
 $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+
 

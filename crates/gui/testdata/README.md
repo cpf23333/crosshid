@@ -7,11 +7,11 @@
 
 ```powershell
 # 1. 临时拷进 devices/
-Copy-Item -Recurse app\crates\gui\testdata\sandbox-pack devices\demo.sandbox
+Copy-Item -Recurse crates\gui\testdata\sandbox-pack devices\demo.sandbox
 
 # 2. 启动 GUI，自动打开这个包的设备界面
 $env:CROSSHID_DEBUG_OPEN_DEVICE = "demo.sandbox"
-app\target\debug\crosshid-gui.exe
+target\debug\crosshid-gui.exe
 
 # 3. 页面会列出 6 项自检：正常操作成功、越权操作全部被拒绝
 # 4. 看完把 devices\demo.sandbox 删掉

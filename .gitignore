@@ -11,12 +11,12 @@
 *.log
 
 # ---- Tauri 生成物（构建时产生，不提交）----
-/app/crates/gui/gen/
+/crates/gui/gen/
 # resources 下只保留 .gitkeep 占位：cargo build 会校验该路径存在
-/app/crates/gui/resources/**
-!/app/crates/gui/resources/**/
-!/app/crates/gui/resources/**/.gitkeep
-/app/crates/resources/
+/crates/gui/resources/**
+!/crates/gui/resources/**/
+!/crates/gui/resources/**/.gitkeep
+/crates/resources/
 
 # ---- Python（历史工具已删，防止临时脚本混入）----
 __pycache__/
@@ -27,4 +27,3 @@ __pycache__/
 .idea/
 Thumbs.db
 .DS_Store
-

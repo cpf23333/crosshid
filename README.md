@@ -40,7 +40,7 @@ crosshid/
 ├── devices/             ⚠ 构建产物（已 gitignore）
 │                        源码在独立仓库 crosshid-devices，
 │                        用 tools/sync-devices.ps1 生成
-├── app/                 ★ Rust 容器
+├──                  ★ Rust 容器
 │   ├── src/capture.rs     USBPcap 解析、命令/应答成组配对
 │   ├── src/wire.rs        token 展开（模式 / 真实帧）+ 校验和
 │   ├── src/flow.rs        谓词 / exchange 轮询 / 字段提取
@@ -56,15 +56,15 @@ crosshid/
 
 > **Python 工具已在 v0.3 删除。** 它们完成了历史使命——验证"纯用户态配置
 > 这些设备"这条路走得通；之后协议知识与安全逻辑全部迁进了
-> `app/` 和 `devices/`。抓包分析现在是 `crosshid pcap`，不再依赖 Python。
+> 仓库根 和 `devices/`。抓包分析现在是 `crosshid pcap`，不再依赖 Python。
 > 详见 [tools/README.md](./tools/README.md)。
 
 ---
 
-## 容器（app/）当前能力
+## 容器（仓库根）当前能力
 
 ```bash
-cd app && cargo build --release     # 1.64 MB 单文件，无运行时依赖
+ cargo build --release     # 1.64 MB 单文件，无运行时依赖
 ```
 
 | 子命令 | 作用 |

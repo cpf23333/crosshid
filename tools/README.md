@@ -17,14 +17,14 @@
 v0.3 之前这里有一整套 Python 逆向工具（`hidscan.py` / `probe_*.py` /
 `analyze_pcap.py` / `rapoo_*.py` / `t88_query.py` / `write_guard.py`）。
 它们完成了历史使命——**验证"纯用户态能不能配置这些设备"这条路走得通**——
-之后协议知识与安全逻辑全部迁移进了 `app/` 和 `devices/`：
+之后协议知识与安全逻辑全部迁移进了 仓库根 和 `devices/`：
 
 | 原 Python 工具 | 现在的对应物 |
 |---|---|
 | `analyze_pcap.py` | `crosshid pcap --file <抓包>` |
 | `rapoo_query.py` / `rapoo_write.py` | `devices/rapoo.vt9pro/device.toml` + `crosshid read/set` |
 | `t88_query.py` | `devices/langtu.t88/device.toml` + `crosshid action` |
-| `write_guard.py` | `app/src/guard.rs`（L0-L3 + 9 个回归用例） |
+| `write_guard.py` | `src/guard.rs`（L0-L3 + 9 个回归用例） |
 | `hidscan.py`（枚举部分） | `crosshid hidscan` |
 
 ## 加一个新设备的流程

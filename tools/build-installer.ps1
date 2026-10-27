@@ -2,10 +2,10 @@
 #
 # 步骤：
 #   1. 编译 crosshid CLI（用来把设备库编译成运行时目录）
-#   2. crosshid build 生成 app/crates/gui/resources/devices（不含 fixtures）
+#   2. crosshid build 生成 crates/gui/resources/devices（不含 fixtures）
 #   3. npx tauri build 产出安装包
 #
-# 产物：app/crates/gui/target/release/bundle/nsis/*.exe
+# 产物：crates/gui/target/release/bundle/nsis/*.exe
 
 param(
     [switch]$SkipInstaller   # 只生成资源目录，不打包
@@ -18,7 +18,7 @@ $root = Split-Path $PSScriptRoot -Parent          # 容器仓库根
 $devicesRepo = $env:CROSSHID_DEVICES_REPO
 if (-not $devicesRepo) { $devicesRepo = Join-Path (Split-Path $root -Parent) 'crosshid-devices' }
 if (-not (Test-Path $devicesRepo)) { throw "找不到设备库仓库: $devicesRepo（用 CROSSHID_DEVICES_REPO 指定）" }
-$app = Join-Path $root 'app'
+$app = $root
 $gui = Join-Path $app 'crates\gui'
 $resources = Join-Path $gui 'resources\devices'
 
@@ -61,3 +61,5 @@ if (Test-Path $nsis) {
         Write-Host ("安装包: {0}  ({1:N1} MB)" -f $_.FullName, ($_.Length / 1MB)) -ForegroundColor Green
     }
 }
+
+

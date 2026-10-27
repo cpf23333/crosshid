@@ -1,0 +1,106 @@
+# TODO
+
+按优先级排，做完就勾掉并写进 `docs/验证记录.md`。
+设计约束见 [AGENTS.md](./AGENTS.md)，架构与缺口清单见 [架构设计 §8](./docs/架构设计.md)。
+
+> **当前阶段的主题：把"数据目录"这条线做完整。**
+> 第一步（外部数据目录 + 去掉内嵌设备包）与第二步（设置界面）都已完成，
+> 剩下的见 P0 尾部两项与 P2 技术债。
+
+---
+
+## P0 · 设置界面（主体已完成，剩两项）
+
+- [x] **设置页**：主窗口「设置」+ 托盘「设置…」；数据目录输入框、来源显示
+- [x] **校验**：只读扫描目录，列出包名/id/版本与错误（`pack::scan_data_dir`，CLI 也可用）
+- [x] **打开目录 / 恢复默认 / 应用**
+- [x] **改目录时迁移状态**：复制旧 `state.toml` 到新目录并保留原文件（3 个单测）
+- [x] **应用后自动重启**（托盘菜单与监听线程要按新目录重建，不做热重载）
+- [x] **首次使用引导**：没有设备包时状态栏直接给出应放置的目录
+- [ ] 设置写入加锁（与 P2 #1 同一问题）
+- [ ] 便携模式（`portable = true`；字段已预留，未实现）
+
+## P1 · 待真机确认（T88 灯光修复，代码已完成）
+
+- [x] 缺「开启灯光」→ 新增 `light_on`（`restore = "light"`）
+- [x] 调亮度会改灯效 → 状态槽记忆，只改亮度字节
+- [x] **人眼确认**（2026-10-28 用户实机确认：灯光方案正常）：
+  - [x] 静态恒亮下调亮度 → 仍是稳定白光，不变成"单点亮"
+  - [x] 动态呼吸下调亮度 → 仍是呼吸，不换灯效
+  - [x] 关闭灯光 → 开启灯光 → 回到关灯前的灯效
+- [x] **设置页「校验」「应用」实机点击确认**（用户 2026-10-28 确认正常）
+- [x] **重新安装并验证新版本**：安装包现在**不含设备包**，装完需要
+      `pwsh tools\sync-devices.ps1 -DataDir "$env:APPDATA\crosshid"`
+      或手动把设备包放进 `%APPDATA%\crosshid\devices\`
+
+---
+
+## P2 · 技术债 / 已知缺陷
+
+| # | 事项 | 位置 | 备注 |
+|---|---|---|---|
+| 1 | `state.toml` 无写锁，多实例并发会互相覆盖 | `src/state.rs` | CLI 与 GUI 同时操作才中招 |
+| 2 | 状态槽可能与真实状态不符（用户在官方驱动里改过） | `src/device.rs` | 加 `crosshid forget <pack>` 重置入口 |
+| 3 | `[safety]` 字段被解析但从不读取 | `src/device.rs::run_set` | 架构缺口 #1 |
+| 4 | `run_set` 假设读应答有 4 字节状态头 | `src/device.rs::run_set` | 缺口 #2，设备包应声明 `read_prefix_len` |
+| 5 | 没有"看清楚要发什么"的手段 | `src/main.rs` | `action` 加 `--print-frame` |
+| 6 | 托盘菜单不显示当前状态 | `src/tray.rs` | 开/关哪个亮着不确定 |
+| 7 | 覆盖率检查只警告不失败 | `src/verify.rs` | 加 `--strict` 供 CI |
+| 8 | `replay --var` 必须是抓包里出现过的值 | `src/replay.rs` | 错误信息里提示"可用值" |
+| 9 | 数据目录只能用**一个** | `src/settings.rs` | 要不要支持多目录（工作区概念）待定 |
+| 10 | 安装版首次启动没有可直接点的入口 | `crates/gui` | 归到 P0 首次启动引导 |
+
+---
+
+## P3 · 发布 / 工程化
+
+- [ ] 安装包代码签名（现在双击会弹 SmartScreen）
+- [ ] GitHub Actions：`fmt --check` / `clippy` / `test` / 两个包 `verify`+`replay`（全离线）
+- [ ] `devices.lock`：容器版本 ↔ 设备库 commit 固定
+- [ ] `crosshid restore`：从 `<数据目录>/backup/` 一键回滚
+- [ ] macOS / Linux 实测（`[transport.linux]` 全是 `unverified`）
+- [ ] 安装包体积优化（GUI 10 MB，其中 WebView2 需要用户机器已装）
+
+---
+
+## P4 · 设备覆盖
+
+- [ ] **T88 补齐未描述的帧**：抓包里还有 184 条命令帧没被任何声明覆盖
+      （`07 10 …` / `0b 1c …` / `10 10 …` 开头），可能是按键映射、回报率、宏
+- [ ] T88 未知字节：`byte10` / `byte13` 含义未确认（`byte13=03` 疑似速度）
+- [ ] Rapoo 能力扩展：回报率、按键映射、灯效（目前只有 DPI/电量/监听）
+- [ ] 第三个设备（换品牌再验证方法论）
+
+---
+
+## P5 · 文档
+
+- [x] `AGENTS.md`（授权规则 / 约束 / 验证矩阵 / 陷阱）
+- [x] 状态槽机制：规范 §3.9.2 + 架构 §3.6 + 验证记录 §30
+- [x] 数据目录模型：架构 §9.1/§9.2/§9.5 + 容器使用 + README
+- [ ] README 补截图（托盘菜单、设备界面各一张）
+- [ ] 设备库仓库 README 补 v0.4 状态槽说明
+- [ ] 「加新设备」最小模板（含 `memorize` 示例）
+
+---
+
+## 已完成（近期）
+
+- [x] **设置界面落地**：主窗口/托盘入口、数据目录校验与迁移、自动重启
+- [x] **安装版验证**：安装包不含设备包，设备包构建到 `%APPDATA%\crosshid\devices`，
+      安装版与开发版看到同一份数据目录（2 个设备包）
+- [x] 主窗口命令改用 `tauri::Webview`：设备子 Webview 存在时 `WebviewWindow` 注入会报
+      "current webview is not a WebviewWindow"（见验证记录 §32）
+
+
+- [x] **数据目录重构**：`settings.rs`（`CROSSHID_DATA_DIR` / `settings.toml` / 默认
+      `%APPDATA%\crosshid`）；设备包、`state.toml`、备份统一放 `<数据目录>`；
+      `crosshid settings` 子命令；GUI 只从数据目录读包
+- [x] **去掉内嵌设备包**：`tauri.conf.json` 不再打包 devices；`build-installer.ps1`
+      不再生成 `resources/devices`；删掉 `target/<profile>/devices` 副本来源；
+      设备包发现不再扫描 exe 同级/向上 5 层
+- [x] 状态槽机制：`frames.*.memorize/off`、`capabilities.*.restore/fallback_frame`、
+      `params.*.default`；`cargo test --lib` 10 例
+- [x] T88 v0.4.0：开灯 / 静态恒亮参数化 / 关灯不覆盖记忆；界面把「灯光开关」放到最上面
+- [x] 托盘去掉"没选过灯效就不给亮度入口"的拦截；界面滑杆改走 `do_action`
+- [x] 文档：AGENTS.md、架构 §5.4/§5.5、README 修复

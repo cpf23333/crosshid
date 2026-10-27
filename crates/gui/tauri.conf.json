@@ -27,7 +27,6 @@
     "targets": ["nsis"],
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "resources": {
-      "resources/devices": "devices",
       "resources/bin": "bin"
     },
     "windows": {

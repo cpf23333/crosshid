@@ -25,13 +25,19 @@ crosshid —— 跨品牌键鼠配置工具
   crosshid build --src <设备库源码> --out <输出目录> [--with-fixtures]
   crosshid action  --pack <设备包目录> --cap <能力名> [--var k=v]...
   crosshid tray [--pack <设备包目录>]...
+  crosshid settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
   crosshid hidscan [--page 0xFF00]
   crosshid algos
 
 子命令:
   verify    校验设备包（schema / 帧匹配 / 校验和 / 覆盖率）——离线静态检查
   replay    用抓包回放，跑设备包的流程——验证引擎行为与官方驱动一致
+  settings  查看/修改数据目录（设备包、状态、备份都在它下面）
   algos     列出内置校验和算法
+
+数据目录:
+  默认 %APPDATA%\\crosshid，可用 settings 子命令或环境变量 CROSSHID_DATA_DIR 覆盖。
+  设备包放在 <数据目录>\\devices\\ 下（安装包不携带设备包）。
 ";
 
 /// 自动发现设备包：优先 `devices/`，其次 `../devices/`。
@@ -48,9 +54,13 @@ fn discover_packs() -> Vec<String> {
 fn launch_tray(pack_dirs: Vec<String>, from_double_click: bool) -> ExitCode {
     let dirs = if pack_dirs.is_empty() { discover_packs() } else { pack_dirs };
     if dirs.is_empty() {
-        let msg = "没有找到任何设备包。请把 devices/ 目录放在程序旁边，或用 --pack 指定。";
+        let here = crosshid::settings::devices_dir();
+        let msg = format!(
+            "没有找到任何设备包。设备包目录: {}（把设备包放进去，或用 `crosshid settings --data-dir <路径>` 改数据目录）",
+            here.display()
+        );
         if from_double_click {
-            write_error_log(msg);
+            write_error_log(&msg);
         } else {
             eprintln!("{msg}");
         }
@@ -93,6 +103,120 @@ fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     (0..cleaned.len() / 2)
         .map(|i| u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16).ok())
         .collect()
+}
+
+/// `crosshid settings`：查看/修改数据目录（设备包、状态、备份都在它下面）。
+fn run_settings(args: &[String]) -> ExitCode {
+    use crosshid::settings;
+
+    let mut show = args.is_empty();
+    let mut new_data: Option<String> = None;
+    let mut new_portable: Option<bool> = None;
+    // Some(None) = 扫描当前数据目录；Some(Some(path)) = 扫描指定目录
+    let mut do_scan: Option<Option<String>> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--show" => {
+                show = true;
+                i += 1;
+            }
+            "--data-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("--data-dir 需要一个路径");
+                    return ExitCode::from(2);
+                };
+                new_data = Some(v.clone());
+                i += 2;
+            }
+            "--scan" => {
+                // 只读：看看这个目录里有哪些设备包
+                let next = args
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
+                    .cloned();
+                i += if next.is_some() { 2 } else { 1 };
+                do_scan = Some(next);
+            }
+            "--portable" => {
+                match args.get(i + 1).map(|s| s.as_str()) {
+                    Some("on") | Some("true") | Some("1") => new_portable = Some(true),
+                    Some("off") | Some("false") | Some("0") => new_portable = Some(false),
+                    _ => {
+                        eprintln!("--portable 需要 on 或 off");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("未知参数: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if new_data.is_some() || new_portable.is_some() {
+        let mut s = settings::load();
+        if let Some(d) = new_data {
+            s.data_dir = Some(d);
+        }
+        if let Some(p) = new_portable {
+            s.portable = p;
+        }
+        if let Err(e) = settings::save(&s) {
+            eprintln!("✗ {e}");
+            return ExitCode::from(1);
+        }
+        println!("已写入 {}", settings::settings_path().display());
+    }
+
+    if show {
+        let sp = settings::settings_path();
+        let exists = if sp.is_file() { "存在" } else { "不存在，使用默认值" };
+        println!("配置文件  {}  （{exists}）", sp.display());
+        println!(
+            "数据目录  {}  ← {}",
+            settings::data_dir().display(),
+            settings::data_dir_source()
+        );
+        println!(
+            "设备包    {}  （{} 个）",
+            settings::devices_dir().display(),
+            settings::pack_count()
+        );
+        println!("备份目录  {}", settings::backup_dir().display());
+        println!("状态文件  {}", settings::state_path().display());
+        if settings::pack_count() == 0 {
+            println!("\n提示：把设备包放到上面「设备包」目录下（每个设备一个子目录，含 device.toml）。");
+        }
+    }
+    if let Some(target) = do_scan {
+        let dir = target.unwrap_or_else(|| settings::data_dir().to_string_lossy().to_string());
+        let r = crosshid::pack::scan_data_dir(&dir);
+        println!("
+扫描  {}", r.data_dir);
+        println!("  设备包目录  {}", r.devices_dir);
+        if let Some(e) = &r.error {
+            println!("  ⚠ {e}");
+        }
+        for p in &r.packs {
+            match &p.error {
+                Some(e) => println!(
+                    "  ✗ {}  {e}",
+                    if p.id.is_empty() { "(无法解析)" } else { p.id.as_str() }
+                ),
+                None => println!("  ✓ {}  {}  v{}", p.name, p.id, p.version),
+            }
+        }
+        println!(
+            "  state.toml  {}",
+            if r.state_file { "已存在（沿用）" } else { "不存在" }
+        );
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -420,6 +544,8 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        "settings" => run_settings(&args[1..]),
+
         other => {
             eprintln!("未知子命令: {other}\n");
             print!("{USAGE}");

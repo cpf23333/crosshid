@@ -10,7 +10,7 @@
 //! * L6 `guard` —— 写操作闸门 L0-L3
 //! * L7 `tray` / `verify` / `replay` / `pcap` / `build` —— 呈现与工具
 //!
-//! **库里没有任何设备名**：设备支持完全由 `devices/<id>/device.toml` 描述。
+//! **库里没有任何设备名**：设备支持完全由数据目录下 `devices/<id>/device.toml` 描述。
 
 pub mod build;
 pub mod capture;
@@ -24,6 +24,7 @@ pub mod listener;
 pub mod pack;
 pub mod pcap;
 pub mod replay;
+pub mod settings;
 pub mod state;
 pub mod transport;
 pub mod tray;

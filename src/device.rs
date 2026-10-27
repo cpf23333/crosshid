@@ -2,6 +2,7 @@
 //!
 //! 目前提供只读路径（`crosshid read`），写入路径在 guard 模块里。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -436,11 +437,8 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     }
 
     // ---------- 7. 备份 ----------
-    let out_dir = std::path::Path::new(&opts.pack_dir)
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("out"))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // 备份放数据目录下（`<data_dir>/backup/`），不跟设备包目录混在一起
+    let out_dir = crate::settings::backup_dir();
     let _ = std::fs::create_dir_all(&out_dir);
     let backup_path = out_dir.join(format!("backup-{}-{}.txt", pack.pack.id, opts.cap));
     let backup_text = format!(
@@ -593,7 +591,149 @@ fn build_wake_frames(pack: &DevicePack, body_len: usize, report_id: Option<u8>) 
     }
     out
 }
-/// 执行一个"固定帧/action"类能力（托盘用）：灯光开、关、亮度。
+// ================================================================ 状态槽记忆
+
+/// 状态槽记忆的 key：`<包 id>:mem:<槽名>`。
+fn mem_key(pack_id: &str, slot: &str) -> String {
+    format!("{pack_id}:mem:{slot}")
+}
+
+/// 把状态槽编码成一行：`帧名|参数=值|参数=值`。
+fn mem_encode(frame: &str, vars: &BTreeMap<String, u8>) -> String {
+    let mut out = frame.to_string();
+    for (k, v) in vars {
+        out.push('|');
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&v.to_string());
+    }
+    out
+}
+
+/// 解析状态槽；格式不对就当成没有记忆（宁可退到兜底帧，也不要瞎发）。
+fn mem_decode(raw: &str) -> Option<(String, BTreeMap<String, u8>)> {
+    let mut parts = raw.split('|');
+    let frame = parts.next()?.trim().to_string();
+    if frame.is_empty() {
+        return None;
+    }
+    let mut vars = BTreeMap::new();
+    for kv in parts {
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        if let Ok(n) = v.trim().parse::<u8>() {
+            vars.insert(k.trim().to_string(), n);
+        }
+    }
+    Some((frame, vars))
+}
+
+/// 读回状态槽：`(帧名, 参数)`。
+fn mem_load(pack_id: &str, slot: &str) -> Option<(String, BTreeMap<String, u8>)> {
+    mem_decode(&crate::state::get_str(&mem_key(pack_id, slot))?)
+}
+
+/// 写入状态槽（只记成功发送过的帧）。
+fn mem_save(pack_id: &str, slot: &str, frame: &str, vars: &BTreeMap<String, u8>) {
+    crate::state::set_str(&mem_key(pack_id, slot), &mem_encode(frame, vars));
+}
+
+/// 决定这次要发哪一帧，以及从记忆里带过来的基础参数。
+///
+/// 三种情况：
+/// 1. `restore` 能力（开灯）：把槽里记的最后一帧原样再发一次；
+/// 2. 只控制单个参数的能力（亮度）：沿用槽里当前那一帧，改亮度不换灯效；
+/// 3. 其余：用它自己声明的那一帧。
+fn pick_frame(
+    pack: &DevicePack,
+    cap: &pack::Capability,
+) -> Result<(String, BTreeMap<String, u8>), String> {
+    pick_frame_with(pack, cap, &|slot| mem_load(&pack.pack.id, slot))
+}
+
+/// [`pick_frame`] 的可注入版本：记忆从 `mem` 取，便于单测（不碰真实状态文件）。
+fn pick_frame_with(
+    pack: &DevicePack,
+    cap: &pack::Capability,
+    mem: &dyn Fn(&str) -> Option<(String, BTreeMap<String, u8>)>,
+) -> Result<(String, BTreeMap<String, u8>), String> {
+    // 1. restore：恢复上次的灯光状态
+    if let Some(slot) = &cap.restore {
+        if let Some((frame, vars)) = mem(slot) {
+            if pack.frames.contains_key(&frame) {
+                return Ok((frame, vars));
+            }
+        }
+        let fallback = cap
+            .fallback_frame
+            .clone()
+            .or_else(|| cap.frame.clone())
+            .ok_or_else(|| "restore 能力缺少 fallback_frame".to_string())?;
+        return Ok((fallback, BTreeMap::new()));
+    }
+
+    let primary = cap.frame.clone().ok_or("该能力没有绑定固定帧")?;
+    let Some(slot) = pack.frames.get(&primary).and_then(|f| f.memorize.clone()) else {
+        return Ok((primary, BTreeMap::new()));
+    };
+
+    // 只有"单参数"能力才沿用槽里的帧：整帧动作（关灯/静态恒亮）必须用它自己的帧，
+    // 否则会把别的参数一起带过去。
+    let Some(param) = &cap.param else {
+        return Ok((primary, BTreeMap::new()));
+    };
+
+    match mem(&slot) {
+        Some((frame, vars)) => {
+            let carries_param = pack
+                .frames
+                .get(&frame)
+                .map(|f| f.params.contains_key(param))
+                .unwrap_or(false);
+            if carries_param {
+                Ok((frame, vars))
+            } else {
+                Ok((primary, BTreeMap::new()))
+            }
+        }
+        // 从没用过这个槽：宁可换一帧"不需要猜未知参数"的，也不瞎猜
+        None => match &cap.fallback_frame {
+            Some(fb) => Ok((fb.clone(), BTreeMap::new())),
+            None => Ok((primary, BTreeMap::new())),
+        },
+    }
+}
+
+/// 参数补全顺序：调用方 → 状态槽记忆 → 上次同类参数（`lookup`）→ 声明默认值 → range.min。
+///
+/// 设备不可读时这是唯一能做到"改亮度不换灯效"的办法。
+fn fill_vars(
+    fr: &pack::Frame,
+    vars: &mut BTreeMap<String, u8>,
+    remembered: &BTreeMap<String, u8>,
+    lookup: &dyn Fn(&str, i64) -> i64,
+) {
+    for (pname, pspec) in &fr.params {
+        if vars.contains_key(pname) {
+            continue;
+        }
+        if let Some(v) = remembered.get(pname) {
+            vars.insert(pname.clone(), *v);
+            continue;
+        }
+        let def = pspec
+            .default
+            .or_else(|| pspec.range.as_ref().map(|r| r.min))
+            .unwrap_or(1);
+        vars.insert(pname.clone(), lookup(pname, def) as u8);
+    }
+}
+
+/// 执行一个"固定帧 / action"类能力（托盘、设备界面、CLI 共用）。
+///
+/// 除了发帧，还负责设备不可读时的**状态记忆**：写成功后把这一帧记进状态槽，
+/// 供"改亮度保持灯效""开灯恢复上次状态"使用。
 pub fn run_action(
     pack_dir: &str,
     cap_name: &str,
@@ -606,7 +746,8 @@ pub fn run_action(
         .capabilities
         .get(cap_name)
         .ok_or_else(|| format!("没有能力 {cap_name}"))?;
-    let frame_name = cap.frame.clone().ok_or("该能力没有绑定固定帧")?;
+
+    let (frame_name, remembered) = pick_frame(&pack, cap)?;
     let fr = pack
         .frames
         .get(&frame_name)
@@ -617,15 +758,9 @@ pub fn run_action(
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
 
-    // 缺省参数从"上次设置值"补全；没有记录就用 range 下限。
-    // 这是设备不可读时的唯一办法：记住我们设过什么。
-    for (pname, pspec) in &fr.params {
-        if !vars.contains_key(pname) {
-            let def = pspec.range.as_ref().map(|r| r.min).unwrap_or(1);
-            let key = format!("{}:{}", pack.pack.id, pname);
-            vars.insert(pname.clone(), crate::state::get(&key, def) as u8);
-        }
-    }
+    fill_vars(&fr, &mut vars, &remembered, &|pname, def| {
+        crate::state::get(&format!("{}:{pname}", pack.pack.id), def)
+    });
 
     let cs = cs_of(&pack, &fr.checksum)?;
     let frame = wire::build_bytes(
@@ -680,6 +815,13 @@ pub fn run_action(
             for (pname, v) in &vars {
                 if fr.params.contains_key(pname) {
                     crate::state::set(&format!("{}:{}", pack.pack.id, pname), *v as i64);
+                }
+            }
+            // 记住"当前灯光状态"，供调亮度 / 开灯使用。
+            // 关灯帧（off）不覆盖记忆：关灯后仍记得上次的灯效。
+            if let Some(slot) = &fr.memorize {
+                if !fr.off {
+                    mem_save(&pack.pack.id, slot, &frame_name, &vars);
                 }
             }
             Ok(())
@@ -792,5 +934,206 @@ pub fn listen_push(
             }
             _ => {} // 超时：设备空闲，继续等
         }
+    }
+}
+
+// ================================================================ 单元测试
+//
+// 只测"设备不可读时怎么决定发哪一帧"这一层——真机读写由 verify / replay / 实机验证覆盖。
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 假灯包：帧结构与 T88 灯光同形，但 id 不同，避免污染真实设备的状态槽。
+    const PACK: &str = r#"
+[pack]
+id = "test.light"
+name = "测试灯"
+
+[device]
+vendor = "T"
+model = "L"
+
+[match]
+vid = 0x1234
+pid = 0x5678
+product_regex = "^T"
+usage_pages = [0xFF60]
+
+[transport.windows]
+frame_len = 32
+recv_mode = "interrupt"
+status = "unverified"
+
+[checksums.body]
+algo = "sum8"
+span = "0..31"
+target = 31
+
+[frames.off]
+bytes = "05 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 aa 55"
+checksum = "body"
+memorize = "light"
+off = true
+
+[frames.static]
+bytes = "05 10 00 01 ff ff ff 00 00 00 00 00 {level} 03 00 00 00 aa 55"
+checksum = "body"
+memorize = "light"
+params = { level = { type = "u8", range = { min = 1, max = 5 }, default = 3 } }
+
+[frames.dyn]
+bytes = "05 10 00 {effect} ff 00 00 00 00 00 00 01 {level} 03 00 00 00 aa 55"
+checksum = "body"
+memorize = "light"
+params = { effect = { type = "u8", range = { min = 2, max = 20 } }, level = { type = "u8", range = { min = 1, max = 5 }, default = 3 } }
+
+[capabilities.brightness]
+kind = "write"
+frame = "dyn"
+param = "level"
+fallback_frame = "static"
+
+[capabilities.effect]
+kind = "write"
+frame = "dyn"
+param = "effect"
+
+[capabilities.on]
+kind = "action"
+restore = "light"
+fallback_frame = "static"
+
+[capabilities.off]
+kind = "action"
+frame = "off"
+"#;
+
+    type Mem = Vec<(&'static str, &'static str, Vec<(&'static str, u8)>)>;
+
+    fn pack() -> DevicePack {
+        toml::from_str(PACK).expect("测试包 TOML 应能解析")
+    }
+
+    fn memory(items: Mem) -> impl Fn(&str) -> Option<(String, BTreeMap<String, u8>)> {
+        move |slot: &str| {
+            items
+                .iter()
+                .find(|(s, _, _)| *s == slot)
+                .map(|(_, f, vars)| {
+                    (
+                        f.to_string(),
+                        vars.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+                    )
+                })
+        }
+    }
+
+    fn pick(cap_name: &str, mem: impl Fn(&str) -> Option<(String, BTreeMap<String, u8>)>) -> (String, BTreeMap<String, u8>) {
+        let p = pack();
+        let cap = p.capabilities.get(cap_name).expect("能力应存在");
+        pick_frame_with(&p, cap, &mem).expect("应能选出帧")
+    }
+
+    /// 从未设过灯光就调亮度：不能猜灯效编号（否则会变成"单点亮"），用兜底帧。
+    #[test]
+    fn brightness_without_memory_uses_fallback_frame() {
+        let (frame, vars) = pick("brightness", memory(vec![]));
+        assert_eq!(frame, "static");
+        assert!(vars.is_empty());
+    }
+
+    /// 当前是静态恒亮，调亮度必须还发静态恒亮那一帧（只换亮度字节）。
+    #[test]
+    fn brightness_keeps_static_frame() {
+        let (frame, vars) = pick("brightness", memory(vec![("light", "static", vec![("level", 2)])]));
+        assert_eq!(frame, "static");
+        assert_eq!(vars.get("level"), Some(&2));
+    }
+
+    /// 当前是动态灯效，调亮度必须保留灯效编号。
+    #[test]
+    fn brightness_keeps_dynamic_effect() {
+        let (frame, vars) = pick(
+            "brightness",
+            memory(vec![("light", "dyn", vec![("effect", 7), ("level", 4)])]),
+        );
+        assert_eq!(frame, "dyn");
+        assert_eq!(vars.get("effect"), Some(&7));
+        assert_eq!(vars.get("level"), Some(&4));
+    }
+
+    /// 切换灯效：记忆里那一帧没有 effect 参数，就回到主帧（不能拿静态帧凑）。
+    #[test]
+    fn effect_switches_back_to_primary_frame() {
+        let (frame, vars) = pick("effect", memory(vec![("light", "static", vec![("level", 5)])]));
+        assert_eq!(frame, "dyn");
+        assert!(vars.is_empty());
+    }
+
+    /// 整帧动作（关灯）必须用它自己的帧，不受记忆影响。
+    #[test]
+    fn plain_action_ignores_memory() {
+        let (frame, _) = pick("off", memory(vec![("light", "dyn", vec![("effect", 7)])]));
+        assert_eq!(frame, "off");
+    }
+
+    /// 开灯 = 重发记忆里的那一帧。
+    #[test]
+    fn restore_replays_remembered_frame() {
+        let (frame, vars) = pick(
+            "on",
+            memory(vec![("light", "dyn", vec![("effect", 6), ("level", 2)])]),
+        );
+        assert_eq!(frame, "dyn");
+        assert_eq!(vars.get("effect"), Some(&6));
+    }
+
+    /// 从没用过灯光就点开灯：退到兜底帧。
+    #[test]
+    fn restore_without_memory_uses_fallback_frame() {
+        let (frame, _) = pick("on", memory(vec![]));
+        assert_eq!(frame, "static");
+    }
+
+    /// 参数优先级：调用方 > 状态槽记忆 > 上次同类参数 > 默认值。
+    #[test]
+    fn fill_vars_precedence() {
+        let p = pack();
+        let fr = p.frames.get("dyn").unwrap();
+        let mut vars = BTreeMap::new();
+        vars.insert("level".to_string(), 5u8);
+        let remembered: BTreeMap<String, u8> = [("effect".to_string(), 7u8), ("level".to_string(), 2u8)]
+            .into_iter()
+            .collect();
+        fill_vars(fr, &mut vars, &remembered, &|_, def| def);
+        assert_eq!(vars.get("level"), Some(&5), "调用方显式值优先");
+        assert_eq!(vars.get("effect"), Some(&7), "记忆补全缺失参数");
+    }
+
+    /// 什么都不知道时用声明默认值，没有 default 才用 range.min。
+    #[test]
+    fn fill_vars_uses_declared_default() {
+        let p = pack();
+        let fr = p.frames.get("dyn").unwrap();
+        let mut vars = BTreeMap::new();
+        fill_vars(fr, &mut vars, &BTreeMap::new(), &|_, def| def);
+        assert_eq!(vars.get("level"), Some(&3), "level 声明了 default=3");
+        assert_eq!(vars.get("effect"), Some(&2), "effect 没 default → range.min");
+    }
+
+    /// 状态槽编解码：帧名 + 参数原样往返。
+    #[test]
+    fn memory_roundtrip() {
+        let vars: BTreeMap<String, u8> = [("effect".to_string(), 7u8), ("level".to_string(), 2u8)]
+            .into_iter()
+            .collect();
+        let raw = mem_encode("lighting", &vars);
+        assert_eq!(raw, "lighting|effect=7|level=2");
+        let (frame, back) = mem_decode(&raw).unwrap();
+        assert_eq!(frame, "lighting");
+        assert_eq!(back, vars);
+        assert!(mem_decode("").is_none());
     }
 }

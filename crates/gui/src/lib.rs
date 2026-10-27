@@ -27,7 +27,7 @@ use crosshid::pack::{self, DevicePack};
 
 mod sandbox;
 use crosshid::tray::{Action, MenuNode};
-use crosshid::{device, listener};
+use crosshid::{device, listener, settings};
 
 // ---------------------------------------------------------------- 状态
 
@@ -49,15 +49,25 @@ pub struct AppState {
     /// 而设备包 id 是 `vendor.model` 这种带点的形式。改用显式映射，
     /// 也顺带避免了"标签伪造"。
     pub device_windows: Arc<Mutex<HashMap<String, String>>>,
+    /// 主窗口待处理的 UI 请求（托盘「设置…」等）；前端定时取走
+    pub want_settings: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
-    fn load(extra_dirs: &[String]) -> Self {
-        // 打包安装后设备包在 Tauri 的资源目录，开发时在仓库 devices/，两者都支持
-        let mut dirs = extra_dirs.to_vec();
-        dirs.extend(pack::discover_dirs());
-        dirs.sort();
-        dirs.dedup();
+    fn load() -> Self {
+        // 设备包只从**数据目录**下的 devices/ 读（默认 %APPDATA%\crosshid）。
+        // 安装包不携带设备包，所以没有"资源目录里的副本"这一说。
+        let data_dir = settings::ensure_dirs();
+        let (dirs, hint) = pack::discover_dirs_verbose();
+        if dirs.is_empty() {
+            eprintln!(
+                "[packs] 没有设备包：{}（数据目录 {}）",
+                hint,
+                data_dir.display()
+            );
+        } else {
+            eprintln!("[packs] {} 个设备包，来自 {hint}", dirs.len());
+        }
         let mut packs = Vec::new();
         for dir in dirs {
             let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
@@ -71,10 +81,202 @@ impl AppState {
             values: listener::spawn_all(packs.iter().map(|p| p.pack.clone()).collect()),
             packs: Arc::new(Mutex::new(packs)),
             actions: Arc::new(Mutex::new(HashMap::new())),
+            want_settings: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             device_windows: Arc::new(Mutex::new(HashMap::new())),
             device_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
+}
+
+/// 设备包目录（主窗口"没有设备包"时用来提示用户放哪里）
+#[tauri::command]
+fn devices_dir(webview: tauri::Webview) -> String {
+    if ensure_main(&webview).is_err() {
+        return String::new();
+    }
+    settings::devices_dir().to_string_lossy().to_string()
+}
+
+/// 取走主窗口待处理的 UI 请求（托盘「设置…」→ 前端打开设置弹层）。
+#[tauri::command]
+fn ui_take_request(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Option<String> {
+    if ensure_main(&webview).is_err() {
+        return None;
+    }
+    if state.want_settings.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        Some("settings".into())
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------- 设置（数据目录）
+
+/// 当前生效的数据目录信息（设置界面打开时显示）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    data_dir: String,
+    devices_dir: String,
+    /// 数据目录是从哪来的：环境变量 / settings.toml / 默认值
+    source: String,
+    portable: bool,
+    pack_count: usize,
+    /// 环境变量是否正在覆盖配置（覆盖时改配置不会生效）
+    env_override: bool,
+    settings_file: String,
+}
+
+fn settings_view() -> SettingsView {
+    let env_override = std::env::var("CROSSHID_DATA_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    SettingsView {
+        data_dir: settings::data_dir().to_string_lossy().to_string(),
+        devices_dir: settings::devices_dir().to_string_lossy().to_string(),
+        source: settings::data_dir_source().to_string(),
+        portable: settings::load().portable,
+        pack_count: settings::pack_count(),
+        env_override,
+        settings_file: settings::settings_path().to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn settings_get(webview: tauri::Webview) -> Result<SettingsView, String> {
+    ensure_main(&webview)?;
+    Ok(settings_view())
+}
+
+/// 「校验」：只看目录里有什么，不改任何配置（实现见 `pack::scan_data_dir`）。
+#[tauri::command]
+fn settings_scan(webview: tauri::Webview, path: String) -> Result<pack::ScanOutcome, String> {
+    ensure_main(&webview)?;
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("数据目录不能为空".into());
+    }
+    Ok(pack::scan_data_dir(raw))
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyResult {
+    data_dir: String,
+    devices_dir: String,
+    /// 数据目录是否真的变了（变了就要重启才能重新加载设备包与监听线程）
+    changed: bool,
+    /// 状态文件迁移说明（复制而非移动，原文件保留）
+    migrated_state: Option<String>,
+    pack_count: usize,
+}
+
+/// 「应用」：写 settings.toml，必要时把旧 state.toml 复制到新目录。
+///
+/// 不在这里热重载设备包：托盘菜单、监听线程（push 模式会占着设备句柄）
+/// 都要按新目录重建，热重载容易留下旧线程继续抢设备。改完由前端触发重启。
+#[tauri::command]
+fn settings_apply(webview: tauri::Webview, path: String) -> Result<ApplyResult, String> {
+    ensure_main(&webview)?;
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("数据目录不能为空".into());
+    }
+    if std::env::var("CROSSHID_DATA_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Err(
+            "环境变量 CROSSHID_DATA_DIR 正在覆盖配置，改 settings.toml 不会生效。\n\
+             请先清除该环境变量，或用 crosshid settings 查看当前来源。"
+                .into(),
+        );
+    }
+
+    let new_dir = std::path::PathBuf::from(raw);
+    std::fs::create_dir_all(new_dir.join("devices"))
+        .map_err(|e| format!("创建 devices 目录失败: {e}"))?;
+    let _ = std::fs::create_dir_all(new_dir.join("backup"));
+
+    let old_dir = settings::data_dir();
+    let changed = old_dir != new_dir;
+
+    // 状态记忆：复制到新目录，旧文件保留（实现与测试见 settings::migrate_state）
+    let migrated_state = if changed {
+        settings::migrate_state(&old_dir, &new_dir)
+    } else {
+        None
+    };
+
+    let mut s = settings::load();
+    s.data_dir = Some(new_dir.to_string_lossy().to_string());
+    settings::save(&s)?;
+
+    Ok(ApplyResult {
+        data_dir: settings::data_dir().to_string_lossy().to_string(),
+        devices_dir: settings::devices_dir().to_string_lossy().to_string(),
+        changed,
+        migrated_state,
+        pack_count: settings::pack_count(),
+    })
+}
+
+/// 恢复默认数据目录（%APPDATA%\crosshid）。
+#[tauri::command]
+fn settings_reset(webview: tauri::Webview) -> Result<ApplyResult, String> {
+    ensure_main(&webview)?;
+    let old_dir = settings::data_dir();
+    let mut s = settings::load();
+    s.data_dir = None;
+    settings::save(&s)?;
+    let default_dir = settings::default_data_dir();
+    Ok(ApplyResult {
+        data_dir: settings::data_dir().to_string_lossy().to_string(),
+        devices_dir: settings::devices_dir().to_string_lossy().to_string(),
+        changed: old_dir != default_dir,
+        migrated_state: None,
+        pack_count: settings::pack_count(),
+    })
+}
+
+/// 用资源管理器打开目录。
+fn open_path(p: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(p)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开目录失败: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("当前平台暂不支持".into())
+    }
+}
+
+#[tauri::command]
+fn settings_open_dir(webview: tauri::Webview, path: Option<String>) -> Result<(), String> {
+    ensure_main(&webview)?;
+    let p = match path {
+        Some(s) if !s.trim().is_empty() => std::path::PathBuf::from(s.trim()),
+        _ => settings::data_dir(),
+    };
+    if !p.exists() {
+        std::fs::create_dir_all(&p).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    open_path(&p)
+}
+
+/// 重启自身（改完数据目录后重新加载设备包/监听线程）。
+#[tauri::command]
+fn app_restart(app: tauri::AppHandle) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("找不到自身路径: {e}"))?;
+    std::process::Command::new(exe)
+        .spawn()
+        .map_err(|e| format!("重启失败: {e}"))?;
+    app.exit(0);
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 前端数据类型
@@ -125,7 +327,7 @@ pub struct Choice {
 // ---------------------------------------------------------------- 鉴权
 
 /// 主界面命令只允许主窗口调用；设备窗口一律拒绝。
-fn ensure_main(webview: &tauri::WebviewWindow) -> Result<(), String> {
+fn ensure_main(webview: &tauri::Webview) -> Result<(), String> {
     if sandbox::pack_from_label(webview.label()).is_some() {
         Err("设备界面不能调用主界面命令".into())
     } else {
@@ -160,7 +362,7 @@ fn pack_dir_of(state: &AppState, pack_id: &str) -> Result<String, String> {
 // ---------------------------------------------------------------- commands
 
 #[tauri::command]
-fn packs(webview: tauri::WebviewWindow, state: tauri::State<'_, AppState>) -> Vec<PackInfo> {
+fn packs(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<PackInfo> {
     if ensure_main(&webview).is_err() {
         return Vec::new();
     }
@@ -274,7 +476,7 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
 
 #[tauri::command]
 fn capabilities(
-    webview: tauri::WebviewWindow,
+    webview: tauri::Webview,
     pack_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Vec<CapInfo> {
@@ -375,7 +577,7 @@ fn dev_action(
 /// 批量取所有 listen 能力的当前值（前端轮询用，轻量）
 #[tauri::command]
 fn listen_values(
-    webview: tauri::WebviewWindow,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> HashMap<String, i64> {
     let mut out = HashMap::new();
@@ -404,7 +606,7 @@ fn listen_values(
 
 #[tauri::command]
 fn get_value(
-    webview: tauri::WebviewWindow,
+    webview: tauri::Webview,
     pack_id: String,
     cap: String,
     state: tauri::State<'_, AppState>,
@@ -416,7 +618,7 @@ fn get_value(
 
 #[tauri::command]
 fn set_value(
-    webview: tauri::WebviewWindow,
+    webview: tauri::Webview,
     pack_id: String,
     cap: String,
     value: i64,
@@ -438,7 +640,7 @@ fn set_value(
 
 #[tauri::command]
 fn do_action(
-    webview: tauri::WebviewWindow,
+    webview: tauri::Webview,
     pack_id: String,
     cap: String,
     vars: HashMap<String, u8>,
@@ -484,6 +686,10 @@ fn install_tray(app: &tauri::AppHandle, state: &AppState) -> tauri::Result<()> {
     drop(packs);
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    // 下面两项不经过 Action 表，直接由托盘事件处理
+    menu.append(&MenuItem::with_id(app, "ui:settings", "设置…", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "ui:datadir", "打开数据目录", true, None::<&str>)?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
     let quit_id = format!("act:{n}");
     actions.insert(quit_id.clone(), Action::Quit);
     menu.append(&MenuItem::with_id(app, quit_id, "退出", true, None::<&str>)?)?;
@@ -503,6 +709,22 @@ fn install_tray(app: &tauri::AppHandle, state: &AppState) -> tauri::Result<()> {
             let id = event.id().0.clone();
             let handle = app_handle.clone();
             std::thread::spawn(move || {
+                // 设置 / 打开数据目录：不走 Action 表
+                if id == "ui:settings" {
+                    // 不用 eval（CSP 禁止），改成置标志位，前端定时取走
+                    let st = handle.state::<AppState>();
+                    st.want_settings
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(w) = handle.get_webview_window("main") {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                    return;
+                }
+                if id == "ui:datadir" {
+                    let _ = open_path(&settings::data_dir());
+                    return;
+                }
                 let state = handle.state::<AppState>();
                 let action = state.actions.lock().unwrap().get(&id).cloned();
                 let Some(action) = action else { return };
@@ -670,7 +892,7 @@ fn embed_device_ui(app: &tauri::AppHandle, pack_id: &str) -> Result<(), String> 
 //   两者相遇会死锁（实测：调用后既不成功也不返回）。
 #[tauri::command]
 async fn open_device_ui(
-    webview: tauri::WebviewWindow,
+    webview: tauri::Webview,
     pack_id: String,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
@@ -712,17 +934,8 @@ pub fn run() {
             sandbox::serve(&list, &request)
         })
         .setup(|app| {
-            // 安装形态：<resource_dir>/devices；便携形态：exe 同级 devices/（由 discover_dirs 覆盖）
-            let mut extra = Vec::new();
-            if let Ok(res) = app.path().resource_dir() {
-                let d = res.join("devices");
-                if d.is_dir() {
-                    if let Some(s) = d.to_str() {
-                        extra.push(s.to_string());
-                    }
-                }
-            }
-            let state = AppState::load(&extra);
+            // 设备包只来自数据目录（settings 解析）；安装包不携带副本
+            let state = AppState::load();
             app.manage(state);
             let handle = app.handle().clone();
             {
@@ -730,6 +943,16 @@ pub fn run() {
                 install_tray(&handle, &state)?;
             }
             spawn_tray_refresh(handle.clone());
+            // 调试钩子：无人值守时自动打开设置弹层（正常使用不会触发）
+            if std::env::var("CROSSHID_DEBUG_OPEN_SETTINGS").is_ok() {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(4000));
+                    let st = h.state::<AppState>();
+                    st.want_settings
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
             // 调试钩子：无人值守时自动打开某个设备界面（正常使用不会触发）
             if let Ok(spec) = std::env::var("CROSSHID_DEBUG_OPEN_DEVICE") {
                 // 支持 "pack-id?query" 形式（query 透传给设备页面，便于自检）
@@ -751,6 +974,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             packs,
+            devices_dir,
+            ui_take_request,
+            settings_get,
+            settings_scan,
+            settings_apply,
+            settings_reset,
+            settings_open_dir,
+            app_restart,
             capabilities,
             listen_values,
             get_value,

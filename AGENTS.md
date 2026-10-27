@@ -1,6 +1,37 @@
 # AGENTS.md
 
-给在本仓库工作的 AI/人类协作者的速查。**规则比说明重要，先看「硬性约束」。**
+给在本仓库工作的 AI/人类协作者的速查。**先看 §0（授权），再看「硬性约束」。**
+
+## 0. 需要用户明确授权才能做的事（最高优先级）
+
+**这是流程约束，优先级高于下面任何技术规则。** 下面这些操作，执行前必须先问，
+拿到用户明确的"可以 / 去做"才执行；用户没回答、或回答模糊，一律视为不同意。
+
+| 操作 | 包括 |
+|---|---|
+| **git 提交** | `commit`、`tag`、`--amend`、`--no-verify` |
+| **git 推送** | `push`，任何形式（分支、tag、force） |
+| **改写历史** | `reset`、`revert`、`rebase`、`merge`、`cherry-pick`、`filter-branch` |
+| **改动本机环境** | 运行 `*-setup.exe` / `uninstall.exe`、装软件、写注册表、加开机项、改服务 |
+| **动仓库外的文件** | 用户给的原始文档（如 Downloads 里的 `.docx`）、其它项目目录 |
+
+理由（写下来，避免下次又"顺手"）：
+
+> 用户要**先看到功能，再决定留不留**。提交本身不改变代码，但它把"待评审的改动"
+> 变成了"历史的一部分"；万一评审后要改，历史就脏了，得反复 amend 或补提交。
+> 机器环境同理——静默装一个版本，等于替用户做了"接受这次改动"的决定。
+
+正确顺序：
+
+1. 改代码 → 跑测试 / 真机验证 → **汇报结果和证据**
+2. 用户验收
+3. 拿到授权后再 `git add` + `commit`（提交信息里写清验证结果）
+4. `push` **单独再问一次**（提交通过 ≠ 推送通过）
+
+**不需要授权**的：读代码、`git status` / `git diff` / `git log` / `git show`、
+构建、跑测试、跑设备验证、改工作区源码（那本来就是任务）。
+
+拿不准某个操作算不算"改历史 / 改环境"时，**先问**，不要先做了再解释。
 
 ## 这是什么
 
@@ -33,6 +64,18 @@
 5. **改设备包必须跑 verify + replay。** 只跑其中一个不够：verify 验证"帧写得对不对"，
    replay 验证"流程对不对"。
 
+6. **只写设备的"当前状态"必须走状态槽，不要按参数名自己记。** 设备读不到状态时，
+   一个字节的默认值就会把另一个参数覆盖掉（T88 调亮度把灯效改成"单点亮"就是这么来的）。
+   声明方式：帧上 `memorize = "<槽>"`（关闭帧再加 `off = true`），
+   单参数能力加 `fallback_frame`，开灯这类"恢复上次状态"的能力用 `restore = "<槽>"`。
+   规则见 `docs/设备描述规范.md` §3.9.2，实现见 `src/device.rs::pick_frame`。
+
+7. **设备包只从数据目录读，不要新增任何"携带副本"的路径。** 数据目录默认
+   `%APPDATA%\crosshid`，可用 `CROSSHID_DATA_DIR` / `settings.toml` 改（见
+   `src/settings.rs`）。**禁止**再把设备包拷进 `crates/gui/resources`、安装目录、
+   `target/` 或"exe 同级 devices/"——副本一多，就一定会出现"改了 device.toml
+   界面没变，因为读到的是另一份"。要看当前生效路径：`crosshid settings`。
+
 ## 常用命令
 
 ```bash
@@ -40,14 +83,22 @@
 cargo build                     # CLI（控制台程序）+ 引擎库
 cargo build -p crosshid-gui     # GUI（Tauri，首次编译较慢）
 
-# 同步设备库 → 本仓库 devices/（开发用，含抓包夹具）
+# 同步设备库 → <数据目录>/devices（开发用，含抓包夹具）
+# 开发模式下数据目录 = 仓库根，所以落在 ./devices
 pwsh tools/sync-devices.ps1
+
+# 开发时跑 GUI：必须让它看到同一个数据目录
+#   $env:CROSSHID_DATA_DIR = 'D:\code\crosshid'
+# 数据目录：查看 / 校验 / 修改（设备包、状态、备份都在它下面）
+crosshid settings
+crosshid settings --scan [目录]
+crosshid settings --data-dir <路径>
 
 # 全量离线回归（不需要硬件）
 crosshid verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
 crosshid verify --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap
 crosshid replay --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
-crosshid replay --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap --var effect=6 --var level=5
+crosshid replay --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap --var effect=6 --var level=3
 crosshid guard-selftest
 
 # 真机
@@ -69,11 +120,17 @@ pwsh tools/build-installer.ps1
 | 引擎（`src/wire.rs` `flow.rs` `checksum.rs`） | 两个设备的 `verify` + `replay` 全绿 |
 | 传输层（`src/hid.rs` `transport.rs`） | 真机读写（离线测试**测不到**传输问题） |
 | 写闸门（`src/guard.rs`） | `guard-selftest` 9/9 + 真机写入 |
+| 状态槽 / 记忆逻辑（`device.rs` `state.rs`） | `cargo test --lib`（10 个用例）+ 真机每一步对照 `state.toml` |
+| 数据目录 / 打包（`settings.rs` `tauri.conf.json` `tools/*.ps1`） | `crosshid settings` 三个路径正确 + 构建后 `target/` 里**不应出现** `devices/` |
 | GUI（`crates/gui/`） | 启动冒烟 + 设备界面嵌入 + 截图确认（`PrintWindow`） |
 | 打包配置 | 重新构建安装包并**实际安装**验证目录结构 |
 
 **传输层 bug 只有真机能暴露。** 历史上轮询节奏、接口选择、前缀剥离三个 bug
 在 verify/replay 全绿时依然存在。
+
+**replay 的 `--var` 必须用抓包里真实出现过的值**：帧参数一旦参数化，任何组合都会
+被拿去和抓包逐字节比对。T88 现在是 `--var effect=6 --var level=3`（抓包里
+`static_white` 只有 level=3）；用 `level=5` 会失败，这不是 bug。
 
 ## 已知陷阱（都踩过）
 
@@ -89,6 +146,9 @@ pwsh tools/build-installer.ps1
 | `cargo build` 报资源路径不存在 | `crates/gui/resources/` 被 gitignore，需保留 `.gitkeep` 占位 |
 | PowerShell 跑命令没输出 | 二进制被编成 GUI 子系统 |
 | `git add` 报 `'app/' does not have a commit` | 子目录里有嵌套 `.git` |
+| 调亮度把灯效改了 / 一调就变"单点亮" | 同帧另一参数被默认值覆盖；该帧没声明 `memorize`，或能力没声明 `fallback_frame` |
+| 改了 `device.toml` 但界面没变 | 程序用的是**另一个数据目录**（`CROSSHID_DATA_DIR` / `settings.toml` / 旧副本）。先跑 `crosshid settings` 看生效路径 |
+| 安装版提示"没有找到设备包" | 安装包不带设备包；把包构建到 `<数据目录>\devices`（`sync-devices.ps1 -DataDir`） |
 
 ## 关键不变量：USBPcap 与设备协议
 

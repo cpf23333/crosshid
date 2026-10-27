@@ -135,6 +135,17 @@ pub struct Frame {
     pub checksum: Option<String>,
     #[serde(default)]
     pub params: BTreeMap<String, FrameParam>,
+    /// 这一帧属于哪个"状态槽"（如灯光用 `light`）。
+    ///
+    /// 写成功后把「帧名 + 用到的参数」记进 state.toml；后续控制**同一个槽**
+    /// 的能力（例如只改亮度）会沿用槽里那一帧，而不是拿默认值把别的参数覆盖掉。
+    /// 设备只写、读不到当前状态时，这是唯一能保证"改亮度不换灯效"的办法。
+    #[serde(default)]
+    pub memorize: Option<String>,
+    /// 该帧表示"关闭 / 无状态"：不写入状态槽记忆。
+    /// 这样关灯之后仍然记得上次的灯效，开灯能原样恢复。
+    #[serde(default)]
+    pub off: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +157,9 @@ pub struct FrameParam {
     /// 枚举值的显示名（如灯效编号 → 名字）；UI 据此生成菜单
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// 没有调用方参数、也没有记忆时的默认值（不写则用 range.min）
+    #[serde(default)]
+    pub default: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +198,14 @@ pub struct Capability {
     pub flow_write: Option<String>,
     #[serde(default)]
     pub frame: Option<String>,
+    /// 重发状态槽里记下的最后一帧（例：开灯 = 恢复上次的灯效与亮度）。
+    /// 记忆为空时用 `fallback_frame` / `frame`。
+    #[serde(default)]
+    pub restore: Option<String>,
+    /// 记忆为空、或当前帧不含本能力控制的参数时，改用的兜底帧。
+    /// 例：从没用过灯光时调亮度 → 直接发"静态恒亮 + 该亮度"，而不是猜灯效编号。
+    #[serde(default)]
+    pub fallback_frame: Option<String>,
     #[serde(default)]
     pub allowed_offsets: Vec<usize>,
     #[serde(default)]
@@ -341,44 +363,155 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
                 errs.push(format!("capabilities.{name}.frame 引用了不存在的 frames.{f}"));
             }
         }
+        if let Some(f) = &cap.fallback_frame {
+            if !p.frames.contains_key(f) {
+                errs.push(format!(
+                    "capabilities.{name}.fallback_frame 引用了不存在的 frames.{f}"
+                ));
+            }
+        }
+        if let Some(slot) = &cap.restore {
+            if slot.is_empty() {
+                errs.push(format!("capabilities.{name}.restore 不能为空"));
+            }
+            if cap.frame.is_none() && cap.fallback_frame.is_none() {
+                errs.push(format!(
+                    "capabilities.{name} 是 restore 能力，但没有 fallback_frame（记忆为空时无帧可发）"
+                ));
+            }
+            if cap.param.is_some() {
+                errs.push(format!(
+                    "capabilities.{name} 同时声明了 restore 和 param（前者整帧恢复，后者改单个参数，语义冲突）"
+                ));
+            }
+        }
+    }
+    // 状态槽声明
+    for (name, fr) in &p.frames {
+        if let Some(slot) = &fr.memorize {
+            if slot.is_empty() {
+                errs.push(format!("frames.{name}.memorize 不能为空"));
+            }
+        }
     }
     errs
 }
 
-/// 自动发现设备包目录（CLI 与 GUI 共用）。
+/// 设备包目录：**只从数据目录下的 `devices/` 读**。
 ///
-/// 查找顺序：当前工作目录 → exe 同级 → 从 exe 目录逐级向上 5 层。
-/// 都是找 `devices/` 下的子目录（含 device.toml 的）。
+/// 这是刻意的：设备包是外部资源，安装包不携带、程序不复制、更不"猜哪份新"。
+/// 数据目录的位置由 [`crate::settings`] 决定（默认 `%APPDATA%\crosshid`），
+/// 所以同一台机器上只可能有一个生效的设备包目录，不会出现
+/// "exe 旁边有个旧副本、仓库里有个新副本，读了旧的那份"这种问题。
 pub fn discover_dirs() -> Vec<String> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
+    discover_dirs_verbose().0
+}
+
+/// 同 [`discover_dirs`]，额外返回来源目录（供界面显示"这次读的是哪"）。
+pub fn discover_dirs_verbose() -> (Vec<String>, String) {
+    let base = crate::settings::devices_dir();
+    let hint = base.to_string_lossy().to_string();
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return (Vec::new(), hint);
+    };
+    let mut found: Vec<String> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.join("device.toml").is_file() {
+            if let Some(s) = p.to_str() {
+                found.push(s.to_string());
+            }
+        }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..5 {
-            let Some(d) = dir else { break };
-            roots.push(d.clone());
-            dir = d.parent().map(|p| p.to_path_buf());
+    found.sort();
+    (found, hint)
+}
+
+// ---------------------------------------------------------------- 数据目录扫描
+
+/// 单个设备包的扫描结果（设置界面「校验」与 `crosshid settings --scan` 共用）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackScan {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// 解析或 schema 校验失败时的错误（成功为 None）
+    pub error: Option<String>,
+}
+
+/// 扫描一个数据目录，回答"这个目录里有什么"。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanOutcome {
+    pub data_dir: String,
+    pub devices_dir: String,
+    pub packs: Vec<PackScan>,
+    /// `<数据目录>/state.toml` 是否已存在（改目录时会被复制过去）
+    pub state_file: bool,
+    pub error: Option<String>,
+}
+
+/// 扫描 `<dir>/devices/` 下的设备包。不修改任何文件。
+pub fn scan_data_dir(raw: &str) -> ScanOutcome {
+    let dir = std::path::PathBuf::from(raw.trim());
+    let devices = dir.join("devices");
+    let mut packs: Vec<PackScan> = Vec::new();
+    let mut error: Option<String> = None;
+
+    if !dir.exists() {
+        error = Some(format!("目录不存在：{}（应用时会自动创建）", dir.display()));
+    } else if !devices.is_dir() {
+        error = Some(format!(
+            "目录下没有 devices 子目录：{}（应用时会自动创建）",
+            devices.display()
+        ));
+    } else if let Ok(rd) = std::fs::read_dir(&devices) {
+        let mut subdirs: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("device.toml").is_file())
+            .collect();
+        subdirs.sort();
+        for d in subdirs {
+            let toml_path = d.join("device.toml");
+            let Some(toml_str) = toml_path.to_str() else {
+                continue;
+            };
+            match load(toml_str) {
+                Ok(p) => {
+                    let errs = validate(&p);
+                    packs.push(PackScan {
+                        id: p.pack.id.clone(),
+                        name: p.pack.name.clone(),
+                        version: p.pack.version.clone().unwrap_or_default(),
+                        error: if errs.is_empty() { None } else { Some(errs.join("；")) },
+                    });
+                }
+                Err(e) => packs.push(PackScan {
+                    id: d
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    name: String::new(),
+                    version: String::new(),
+                    error: Some(e),
+                }),
+            }
+        }
+        if packs.is_empty() {
+            error = Some(format!(
+                "{} 下没有找到设备包（每个设备应是一个含 device.toml 的子目录）",
+                devices.display()
+            ));
         }
     }
 
-    for root in roots {
-        let base = root.join("devices");
-        let Ok(rd) = std::fs::read_dir(&base) else { continue };
-        let mut found: Vec<String> = Vec::new();
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.join("device.toml").is_file() {
-                if let Some(s) = p.to_str() {
-                    found.push(s.to_string());
-                }
-            }
-        }
-        if !found.is_empty() {
-            found.sort();
-            return found;
-        }
+    ScanOutcome {
+        data_dir: dir.to_string_lossy().to_string(),
+        devices_dir: devices.to_string_lossy().to_string(),
+        packs,
+        state_file: dir.join("state.toml").is_file(),
+        error,
     }
-    Vec::new()
 }

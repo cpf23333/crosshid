@@ -10,12 +10,46 @@
   <header>
     <h1>CrossHid</h1>
     <span class="sub">跨品牌键鼠配置 · 设备知识全部来自设备包</span>
+    <button id="open-settings" class="ghost" title="数据目录设置">设置</button>
   </header>
 
   <main>
     <aside id="devices"></aside>
     <section id="panel">
-      <p class="empty">从左侧选择一个设备</p>
+      <!-- 设备区：通用面板或设备自带界面（子 Webview 嵌入到这里的区域） -->
+      <div id="device-view">
+        <p class="empty">从左侧选择一个设备</p>
+      </div>
+
+      <!-- 设置区：数据目录（设备包、state.toml、backup 都在它下面） -->
+      <div id="settings-view" hidden>
+        <h2>设置 · 数据目录</h2>
+
+        <label class="field">
+          <span>数据目录</span>
+          <input id="settings-path" type="text" spellcheck="false" autocomplete="off" />
+        </label>
+        <p class="hint">
+          设备包放在 <code>&lt;数据目录&gt;\devices\</code>（每个设备一个含 device.toml 的子目录）；
+          <code>state.toml</code> 与 <code>backup\</code> 也在这个目录下。
+        </p>
+        <p class="hint" id="settings-source"></p>
+
+        <div class="row">
+          <button id="settings-scan">校验</button>
+          <button id="settings-open">打开目录</button>
+          <button id="settings-reset">恢复默认</button>
+        </div>
+
+        <pre id="settings-result" class="result" hidden></pre>
+
+        <p class="hint" id="settings-note"></p>
+
+        <div class="row end">
+          <button id="settings-cancel">返回</button>
+          <button id="settings-apply" class="primary">应用</button>
+        </div>
+      </div>
     </section>
   </main>
 

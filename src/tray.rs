@@ -100,7 +100,24 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
             continue;
         }
 
+        // (b0) restore 能力（开灯）：没有帧，直接调 run_action 恢复上次灯光状态
         let Some(frame_name) = cap.frame.clone() else {
+            if cap.restore.is_some() {
+                entries.push(Entry {
+                    title: title.clone(),
+                    order,
+                    items: vec![(
+                        title.clone(),
+                        Action::Frame {
+                            pack: pi,
+                            cap: cname.clone(),
+                            vars: BTreeMap::new(),
+                        },
+                    )],
+                    group: cap.group.clone(),
+                    inline: true,
+                });
+            }
             continue;
         };
         let Some(fr) = p.frames.get(&frame_name) else {
@@ -113,29 +130,9 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
                 continue;
             };
 
-            // 同帧里其它带 labels 的参数（如"灯效"）若还没记录过，就先不给入口，
-            // 避免"第一次点亮度就顺手把灯效改成默认值"
-            let blocking = fr.params.iter().find(|(k, v)| {
-                k.as_str() != param
-                    && !v.labels.is_empty()
-                    && crate::state::peek(&format!("{}:{}", p.pack.id, k)).is_none()
-            });
-            if let Some((_, ospec)) = blocking {
-                let hint = ospec
-                    .labels
-                    .values()
-                    .next()
-                    .cloned()
-                    .unwrap_or_else(|| "其它参数".to_string());
-                entries.push(Entry {
-                    title: format!("{title}：请先选择{hint}"),
-                    order,
-                    items: Vec::new(),
-                    group: None,
-                    inline: true,
-                });
-                continue;
-            }
+            // 这里曾经有一道"没选过灯效就不给亮度入口"的拦截，防止第一次点亮度
+            // 顺手把灯效改成 range 下限。现在引擎按状态槽记忆处理：槽为空时
+            // 用 fallback_frame（不需要猜的参数形状），不会再污染灯效，故去掉。
 
             let values: Vec<(String, i64)> = if spec.labels.is_empty() {
                 match &spec.range {
@@ -237,6 +234,13 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
 /// 无头验证：把菜单计划打印成文本（`crosshid menu`）。
 pub fn dump_menu(pack_dirs: &[String]) -> Result<String, String> {
     let mut out = String::new();
+    if pack_dirs.is_empty() {
+        let dir = crate::settings::devices_dir();
+        return Ok(format!(
+            "没有找到设备包。设备包目录: {}\n（把设备包放进去，或用 `crosshid settings --data-dir <路径>` 改数据目录）\n",
+            dir.display()
+        ));
+    }
     for dir in pack_dirs {
         let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
         let p = pack::load(&path).map_err(|e| format!("{path}: {e}"))?;

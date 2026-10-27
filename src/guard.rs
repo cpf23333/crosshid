@@ -160,6 +160,8 @@ pub fn selftest() -> i32 {
             range: None,
             unit: None,
             ui_hint: None,
+            restore: None,
+            fallback_frame: None,
         }
     }
 

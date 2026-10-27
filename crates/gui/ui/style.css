@@ -64,3 +64,39 @@ footer {
   color: var(--muted); font-size: 12px;
 }
 footer.error { color: var(--danger); }
+
+/* ---- 设置弹层 ---- */
+button.ghost {
+  margin-left: auto; background: transparent; color: var(--muted);
+  border: 1px solid var(--line); padding: 4px 10px; border-radius: 6px; font-size: 12px;
+}
+button.ghost:hover { color: var(--text); border-color: var(--accent); }
+
+.modal {
+  position: fixed; inset: 0; background: rgba(8, 10, 12, .6);
+  display: flex; align-items: center; justify-content: center; z-index: 20;
+}
+.modal[hidden] { display: none; }
+.modal-box {
+  width: min(720px, calc(100vw - 48px)); max-height: calc(100vh - 60px);
+  overflow-y: auto; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; padding: 20px 22px; box-shadow: 0 18px 48px rgba(0,0,0,.45);
+}
+.modal-box h2 { margin: 0 0 14px; font-size: 15px; }
+.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.field > span { font-size: 12px; color: var(--muted); }
+.field input {
+  background: #232830; color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 8px 10px; font-family: Consolas, monospace; font-size: 13px;
+}
+.modal .row { display: flex; gap: 8px; margin: 10px 0; }
+.modal .row.end { justify-content: flex-end; margin-top: 16px; }
+.modal code { color: var(--accent); }
+.result {
+  background: #11141a; border: 1px solid var(--line); border-radius: 6px;
+  padding: 10px 12px; font-size: 12px; line-height: 1.6; white-space: pre-wrap;
+  max-height: 220px; overflow-y: auto; margin: 8px 0;
+}
+.result .ok { color: var(--accent); }
+.result .bad { color: var(--danger); }
+button.primary { border-color: var(--accent); color: var(--accent); }

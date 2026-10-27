@@ -9,7 +9,7 @@
 > 通道均已在纯用户态读通、写通（不装官方驱动、不用内核驱动、不反编译）；Tauri 托盘
 > 工具与独立安装包已跑通；设备支持由独立仓库的描述文件声明，**容器里不含任何设备知识**。
 >
-> 贡献/二次开发前请先读 [AGENTS.md](./AGENTS.md)（硬性约束 + 验证矩阵 + 已知陷阱）。
+> 贡献/二次开发前请先读 [AGENTS.md](./AGENTS.md)（**授权规则** + 硬性约束 + 验证矩阵 + 已知陷阱）。
 
 ---
 
@@ -18,7 +18,10 @@
 需要 Rust 工具链（`cargo`）。**不需要 Python，也不需要官方驱动。**
 
 ```powershell
-# 1. 把设备库仓库编译成 devices\（开发时用，含抓包夹具）
+# 0. 设备包和数据都放"数据目录"里；开发模式下直接用仓库根（设备包落在 .\devices）
+$env:CROSSHID_DATA_DIR = $PWD
+
+# 1. 把设备库仓库编译成 <数据目录>\devices（开发用，含抓包夹具）
 pwsh tools\sync-devices.ps1
 
 # 2. 扫描所有 HID 设备，找出厂商自定义通道
@@ -33,6 +36,9 @@ cargo run -- action --pack devices\langtu.t88 --cap light_off
 # 5. 托盘工具（产品形态，双击 crosshid-gui.exe 同效）
 cargo run -p crosshid-gui
 ```
+
+> 安装版没有"程序目录里的设备包"：设备包、`state.toml`、备份都在数据目录
+> （默认 `%APPDATA%\crosshid`）。看当前生效路径：`crosshid settings`。
 
 离线回归（不需要硬件，改代码后必跑）：
 
@@ -62,13 +68,14 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 │   ├── pack.rs               device.toml 模型与校验
 │   ├── build.rs              设备库 → devices/ 构建
 │   ├── tray.rs               托盘菜单规划（纯逻辑，可单测）
-│   ├── state.rs              状态文件（%APPDATA%\crosshid）
+│   ├── settings.rs           数据目录解析（settings.toml）
+│   ├── state.rs              参数记忆 + 状态槽（<数据目录>/state.toml）
 │   └── checksum.rs           内置校验和算法
 ├── crates/gui/               ★ Tauri 托盘应用（crosshid-gui.exe）
 │   ├── src/lib.rs            命令层：能力级桥 + 设备界面嵌入
 │   ├── src/sandbox.rs        crosshid:// 自定义协议 + 路径穿越防护
 │   └── ui/                   主窗口前端
-├── devices/                  ⚠ 构建产物（已 gitignore）
+├── devices/                  ⚠ 设备包（= 数据目录/devices，gitignore）
 │                             源码在独立仓库 crosshid-devices，
 │                             用 tools/sync-devices.ps1 生成
 ├── docs/
@@ -150,6 +157,8 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 - **设备自带界面**：设备包可以带 `ui/`（HTML/JS）。它被嵌进一个**独立子 Webview**，
   通过 `crosshid://` 自定义协议加载，路径穿越会被拦，能力也按窗口受限；
   没有 `ui/` 的设备用通用面板（按 `capability` 的 `kind` / `range` / `labels` 自动渲染）。
+- **设置**：右上角「设置」/托盘「设置…」可以改**数据目录**（设备包、状态、备份都在它下面），
+  带「校验」（列出现有设备包）和「打开目录」，改完自动重启。
 - **边界**：设备界面**只能调能力级接口**（读能力、读值、写值、执行动作），
   拿不到原始帧构造能力——所以设备包里写的界面即使有 bug 也伤不到别的设备。
 
@@ -197,12 +206,19 @@ $ crosshid set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
 $ crosshid action --pack devices/langtu.t88 --cap light_off
 ✓ light_off 执行成功
 
+$ crosshid action --pack devices/langtu.t88 --cap light_on
+✓ light_on 执行成功         # 开灯 = 恢复上次的灯效与亮度
+
 $ crosshid action --pack devices/langtu.t88 --cap light_effect --var effect=7
 ✓ light_effect 执行成功     # 灯效 7 = 动态呼吸
 
 $ crosshid action --pack devices/langtu.t88 --cap brightness --var level=3
 ✓ brightness 执行成功       # 只改亮度，灯效保持
 ```
+
+> 键盘是**只写设备**：读不到当前灯效，所以"现在是什么状态"由程序记在
+> 状态槽里（`langtu.t88:mem:light`）。这解决了两个实测 bug：一调亮度就把灯效
+> 改成默认值、以及关灯后没法开回来。机制见 [设备描述规范 §3.9.2](./docs/设备描述规范.md)。
 
 T88 协议和雷柏**完全没有相似之处**（32 字节 + `sum & 0xFF` 校验和 + `aa 55` 魔数，
 必须用同步句柄；雷柏是 33 字节无校验、必须用 OVERLAPPED），

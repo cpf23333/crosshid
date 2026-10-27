@@ -6,7 +6,7 @@
 const invoke = window.__TAURI__.core.invoke;
 
 const devicesEl = document.getElementById("devices");
-const panelEl = document.getElementById("panel");
+const panelEl = document.getElementById("device-view");
 const statusEl = document.getElementById("status");
 
 let currentPack = null;
@@ -15,6 +15,17 @@ function setStatus(text, isError = false) {
   statusEl.textContent = text;
   statusEl.classList.toggle("error", isError);
 }
+
+// 前端出错要能看见：写状态栏并把错误放进窗口标题（截图/无人值守时也能看到）
+window.addEventListener("error", (e) => {
+  setStatus("JS 错误: " + e.message, true);
+  document.title = "ERR: " + e.message;
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const msg = e.reason && e.reason.message ? e.reason.message : String(e.reason);
+  setStatus("JS 异常: " + msg, true);
+  document.title = "ERR: " + msg;
+});
 
 async function loadDevices() {
   let packs = [];
@@ -26,8 +37,19 @@ async function loadDevices() {
   }
   devicesEl.innerHTML = "";
   if (packs.length === 0) {
+    let dir = "";
+    try {
+      dir = await invoke("devices_dir");
+    } catch (_) {
+      /* 忽略 */
+    }
     devicesEl.innerHTML = '<p class="empty">没有找到设备包</p>';
-    setStatus("未发现设备包：请把 devices/ 放在程序目录或用 --pack 指定", true);
+    setStatus(
+      dir
+        ? `未发现设备包：请把设备包放到 ${dir}（每个设备一个子目录，含 device.toml）`
+        : "未发现设备包：请先在设置里指定数据目录",
+      true
+    );
     return;
   }
   for (const p of packs) {
@@ -174,6 +196,16 @@ async function applyChoice(pack, cap, value, sel) {
 
 async function applyNumber(pack, cap, value, out) {
   try {
+    // 固定帧的参数（如键盘亮度）走 action 路径：这类能力要在帧里带上别的参数，
+    // 不能当成"读寄存器 → 改字节 → 写回"的 set 处理（那个路径只适用于可读设备）
+    if ((cap.kind === "write" || cap.kind === "read_write") && cap.param) {
+      const vars = {};
+      vars[cap.param] = value;
+      await invoke("do_action", { packId: pack.id, cap: cap.key, vars });
+      out.textContent = String(value);
+      setStatus(`${cap.name} → ${value}`);
+      return;
+    }
     const v = await invoke("set_value", { packId: pack.id, cap: cap.key, value });
     out.textContent = v;
     setStatus(`${cap.name} → ${v}`);
@@ -213,3 +245,132 @@ async function pollListen() {
 setInterval(pollListen, 2000);
 
 loadDevices();
+
+// ---- 设置：数据目录 ----
+// 设备包、state.toml、backup 都在数据目录下。
+// 用面板内视图而不是弹层：设备界面是**原生子 Webview**，DOM 弹层会被它盖住。
+const deviceView = document.getElementById("device-view");
+const settingsView = document.getElementById("settings-view");
+const sPath = document.getElementById("settings-path");
+const sSource = document.getElementById("settings-source");
+const sResult = document.getElementById("settings-result");
+const sNote = document.getElementById("settings-note");
+const sApply = document.getElementById("settings-apply");
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function renderResult(lines) {
+  sResult.hidden = lines.length === 0;
+  sResult.innerHTML = lines.map(([cls, text]) => `<div class="${cls}">${escapeHtml(text)}</div>`).join("");
+}
+
+async function openSettings() {
+  try {
+    // 先关掉设备子 Webview，否则它会盖在设置面板上面
+    await invoke("close_device_ui").catch(() => {});
+    settingsView.hidden = false;
+    deviceView.hidden = true;
+    const s = await invoke("settings_get");
+    sPath.value = s.dataDir;
+    sSource.textContent = `来源：${s.source} · 设备包 ${s.packCount} 个 · 配置文件 ${s.settingsFile}`;
+    sNote.textContent = s.envOverride
+      ? "⚠ 环境变量 CROSSHID_DATA_DIR 正在覆盖配置，这里保存的路径不会生效。"
+      : "";
+    sApply.disabled = !!s.envOverride;
+    renderResult([]);
+    sPath.focus();
+    setStatus("设置：修改数据目录后需要重启程序");
+  } catch (e) {
+    setStatus("读取设置失败: " + e, true);
+  }
+}
+
+async function closeSettings() {
+  settingsView.hidden = true;
+  deviceView.hidden = false;
+  const card = [...devicesEl.children].find((el) => el.classList.contains("active"));
+  if (currentPack && card) {
+    await selectPack(currentPack, card);
+  } else {
+    deviceView.innerHTML = '<p class="empty">从左侧选择一个设备</p>';
+    setStatus("就绪");
+  }
+}
+
+// 托盘「设置…」通过标志位 + 轮询触发（CSP 禁止 eval）
+window.__openSettings = openSettings;
+document.getElementById("open-settings").onclick = openSettings;
+document.getElementById("settings-cancel").onclick = closeSettings;
+
+document.getElementById("settings-scan").onclick = async () => {
+  renderResult([["hint", "正在校验…"]]);
+  try {
+    const r = await invoke("settings_scan", { path: sPath.value });
+    const lines = [];
+    if (r.packs.length > 0) lines.push(["ok", `找到 ${r.packs.length} 个设备包`]);
+    if (r.error) lines.push(["bad", r.error]);
+    for (const p of r.packs) {
+      lines.push(
+        p.error
+          ? ["bad", `✗ ${p.id || "(无法解析)"}  ${p.error}`]
+          : ["ok", `✓ ${p.name}  ${p.id}  v${p.version}`]
+      );
+    }
+    lines.push(["hint", `设备包目录：${r.devicesDir}`]);
+    lines.push([
+      "hint",
+      r.stateFile
+        ? "该目录已有 state.toml（沿用，不会被覆盖）"
+        : "该目录还没有 state.toml（应用时会从当前目录复制一份，原文件保留）",
+    ]);
+    renderResult(lines);
+  } catch (e) {
+    renderResult([["bad", String(e)]]);
+  }
+};
+
+document.getElementById("settings-open").onclick = async () => {
+  try {
+    await invoke("settings_open_dir", { path: sPath.value });
+  } catch (e) {
+    renderResult([["bad", String(e)]]);
+  }
+};
+
+async function applySettings(applyFn) {
+  try {
+    const r = await applyFn();
+    const lines = [["ok", `已保存：数据目录 ${r.dataDir}`]];
+    if (r.migratedState) lines.push(["hint", r.migratedState]);
+    lines.push(["hint", `设备包 ${r.packCount} 个`]);
+    if (r.changed) {
+      lines.push(["hint", "目录已变更，正在重启以重新加载设备包…"]);
+      renderResult(lines);
+      setTimeout(() => {
+        invoke("app_restart").catch(() => {});
+      }, 900);
+    } else {
+      renderResult(lines);
+      sNote.textContent = "目录没变，无需重启。";
+    }
+  } catch (e) {
+    renderResult([["bad", String(e)]]);
+  }
+}
+
+sApply.onclick = () => applySettings(() => invoke("settings_apply", { path: sPath.value }));
+document.getElementById("settings-reset").onclick = () => applySettings(() => invoke("settings_reset"));
+
+// 托盘「设置…」→ 后端置标志位，这里定时取走
+async function pollUiRequest() {
+  try {
+    const req = await invoke("ui_take_request");
+    if (req === "settings") openSettings();
+  } catch (e) {
+    setStatus("设置轮询失败: " + e, true);
+    document.title = "POLLERR: " + e;
+  }
+}
+setInterval(pollUiRequest, 700);

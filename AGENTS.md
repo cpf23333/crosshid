@@ -1,0 +1,126 @@
+# AGENTS.md
+
+给在本仓库工作的 AI/人类协作者的速查。**规则比说明重要，先看「硬性约束」。**
+
+## 这是什么
+
+跨品牌鼠标键盘配置工具。核心设计：**容器不含任何设备知识**，设备支持全部由
+另一个仓库的 `device.toml` 声明；所有协议行为必须能在抓包上验证。
+
+| 仓库 | 位置 | 内容 |
+|---|---|---|
+| **容器**（本仓库） | `D:/code/crosshid` | Rust 引擎、Tauri GUI、CLI、文档 |
+| **设备库** | `D:/code/crosshid-devices` | 每个设备的 `device.toml` + `ui/` + `fixtures/` |
+
+本仓库的 `devices/` 是设备库的**构建产物**（已 gitignore），不是源码。
+
+## 硬性约束（违反即为 bug）
+
+1. **容器零设备知识。** 容器代码里出现设备型号、厂商名、VID/PID、报告 ID、
+   寄存器地址、字段偏移 —— 都是抽象泄漏。注释里举例可以，**逻辑里不行**。
+   自查：`grep -ri "rapoo\|langtu\|雷柏\|狼途\|0x0888" src/ crates/`
+   命中必须全是注释。
+
+2. **设备包不能构造原始字节。** 帧只能由 `[wire.*]` token / `[frames.*]` 声明，
+   校验和只能按算法名声明。写入必须经 `guard.rs` 的 L0–L3。
+
+3. **设备自带界面必须是独立 Webview，不能用 iframe。** Tauri 的权限按窗口授，
+   init script 会注入子 frame，iframe 里的不可信代码能拿到 IPC。
+
+4. **设备界面只能调能力级桥**（`dev_caps` / `dev_listen` / `dev_get` / `dev_set` /
+   `dev_action`），目标设备由窗口 label 绑定，调用方无法指定。
+
+5. **改设备包必须跑 verify + replay。** 只跑其中一个不够：verify 验证"帧写得对不对"，
+   replay 验证"流程对不对"。
+
+## 常用命令
+
+```bash
+# 编译
+cargo build                     # CLI（控制台程序）+ 引擎库
+cargo build -p crosshid-gui     # GUI（Tauri，首次编译较慢）
+
+# 同步设备库 → 本仓库 devices/（开发用，含抓包夹具）
+pwsh tools/sync-devices.ps1
+
+# 全量离线回归（不需要硬件）
+crosshid verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
+crosshid verify --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap
+crosshid replay --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
+crosshid replay --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap --var effect=6 --var level=5
+crosshid guard-selftest
+
+# 真机
+crosshid read   --pack devices/rapoo.vt9pro --cap dpi_gear
+crosshid action --pack devices/langtu.t88  --cap light_effect --var effect=7
+
+# 打包（Windows NSIS，产物在 crates/gui/target/release/bundle/nsis/）
+pwsh tools/build-installer.ps1
+```
+
+> `crosshid.exe` 是**控制台**程序；`crosshid-gui.exe` 是 GUI 程序（双击入口）。
+> 不要把 CLI 编成 GUI 子系统——PowerShell 不会等待 GUI 程序，输出和退出码全丢。
+
+## 验证矩阵：改了什么，必须跑什么
+
+| 改动 | 必须验证 |
+|---|---|
+| 设备包（`device.toml` / `ui/`） | `verify` + `replay` + 真机 `read`/`action` |
+| 引擎（`src/wire.rs` `flow.rs` `checksum.rs`） | 两个设备的 `verify` + `replay` 全绿 |
+| 传输层（`src/hid.rs` `transport.rs`） | 真机读写（离线测试**测不到**传输问题） |
+| 写闸门（`src/guard.rs`） | `guard-selftest` 9/9 + 真机写入 |
+| GUI（`crates/gui/`） | 启动冒烟 + 设备界面嵌入 + 截图确认（`PrintWindow`） |
+| 打包配置 | 重新构建安装包并**实际安装**验证目录结构 |
+
+**传输层 bug 只有真机能暴露。** 历史上轮询节奏、接口选择、前缀剥离三个 bug
+在 verify/replay 全绿时依然存在。
+
+## 已知陷阱（都踩过）
+
+| 现象 | 原因 |
+|---|---|
+| 只解析出几十条 pcap 记录 | 遇到 `incl<28` 的短记录 `break` 了，应 `continue` |
+| 设备一直回"处理中" | 轮询太密，设备需要 ~10ms；要按 timeout 分摊并 sleep |
+| 提示"设备无应答" | T88 低功耗时**只回心跳**；发送失败后先发心跳唤醒再重试 |
+| `current webview is not a WebviewWindow` | 子 Webview 的命令参数类型是 `tauri::Webview` |
+| 创建 Webview 卡死 | 同步命令跑在主线程，`add_child` 要回主线程 → 必须 `async` |
+| `Window labels must only include...` | label 不允许 `.`；设备包 id 是 `vendor.model`，用序号 + 映射表 |
+| 状态文件写不生效 | 多实例并发读改写；`state.toml` 无锁 |
+| `cargo build` 报资源路径不存在 | `crates/gui/resources/` 被 gitignore，需保留 `.gitkeep` 占位 |
+| PowerShell 跑命令没输出 | 二进制被编成 GUI 子系统 |
+| `git add` 报 `'app/' does not have a commit` | 子目录里有嵌套 `.git` |
+
+## 关键不变量：USBPcap 与设备协议
+
+- **USBPcap 包头 27 字节**（`packed`），**控制传输 28 字节**（多 1 字节 `stage`）。
+  永远读记录开头的 `headerLen`，不要硬编码。
+- 抓包里有 `incl=27` 的短记录，跳过而不是中断。
+- T88 灯光帧的 `byte3` 是**灯效编号**（驱动列表顺序，1–20），不是寄存器号。
+
+## 加新设备/新能力
+
+见 `docs/架构设计.md` §6 与 `docs/设备描述规范.md`。要点：
+
+1. 抓包（`tools/capture_raw.ps1`，需管理员 + USBPcap）
+2. `crosshid pcap --file <抓包>` 看清厂商驱动发了什么（**不需要设备包**）
+3. 在设备库仓库写 `device.toml`，放进 `fixtures/`
+4. `verify` → `replay` → 真机 `read`/`action`
+5. 需要自定义界面再写 `ui/`（跑在沙箱子 Webview）
+
+## 文档地图
+
+| 文档 | 什么时候看 |
+|---|---|
+| `docs/架构设计.md` | 改代码前：分层、决策、边界、已知缺口 |
+| `docs/设备描述规范.md` | 写/改设备包：每个字段的含义与用法 |
+| `docs/验证记录.md` | 质疑某个结论、复现问题、看历史踩坑 |
+| `docs/容器使用.md` | 构建、运行、打包、界面与沙箱 |
+| `docs/技术方案.md` | 可行性论证（历史文档，架构部分已被取代）|
+
+## 提交前检查
+
+- [ ] `cargo build` 通过（无新 warning 更佳）
+- [ ] 按验证矩阵跑完对应回归，并在提交信息里写结果
+- [ ] 没有把 `devices/`、`target/`、`out/`、生成资源提交进去
+- [ ] 新增的结论/踩坑写进了 `docs/验证记录.md`
+- [ ] 改了架构或约定，同步更新 `docs/架构设计.md` / 规范

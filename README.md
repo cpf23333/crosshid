@@ -1,29 +1,45 @@
 # crosshid
 
-跨品牌鼠标/键盘统一配置工具的**可行性验证**与原型工具集。
+跨品牌鼠标/键盘统一配置工具：**一个容器 + N 个设备描述文件**。
 
 目标不是"一款软件支持所有品牌"（做不到），而是「**一个框架 + N 个设备描述文件**」：
 核心统一，设备支持逐步积累，像 OpenRGB / libratbag 那样长起来。
 
-> **当前状态：可行性验证 Day 1 完成。**
-> 雷柏 VT9 PRO 的私有 HID 通道在纯用户态下已实际读通；T88 通道可写可读，
-> 但协议不是 QMK/VIA，需要抓包继续。
+> **当前状态：Windows 端到端打通。** 雷柏 VT9 PRO、狼途 T88 两个品牌的私有 HID
+> 通道均已在纯用户态读通、写通（不装官方驱动、不用内核驱动、不反编译）；Tauri 托盘
+> 工具与独立安装包已跑通；设备支持由独立仓库的描述文件声明，**容器里不含任何设备知识**。
+>
+> 贡献/二次开发前请先读 [AGENTS.md](./AGENTS.md)（硬性约束 + 验证矩阵 + 已知陷阱）。
 
 ---
 
 ## 快速开始
 
-无需安装任何依赖（纯 Python 标准库 + `ctypes`），需要 Windows + Python 3.10+。
+需要 Rust 工具链（`cargo`）。**不需要 Python，也不需要官方驱动。**
 
 ```powershell
-# 1. 扫描所有 HID 设备，找出厂商自定义通道
-crosshid hidscan
+# 1. 把设备库仓库编译成 devices\（开发时用，含抓包夹具）
+pwsh tools\sync-devices.ps1
 
-# 2. 对 Feature 通道做只读探测（完全不写设备）
-crosshid read --pack devices\rapoo.vt9pro --cap dpi_gear
+# 2. 扫描所有 HID 设备，找出厂商自定义通道
+cargo run -- hidscan
 
-# 3. 对中断 OUT/IN 通道发命令（会写设备，先 --dry-run）
-crosshid action --pack devices\langtu.t88 --cap light_off
+# 3. 只读探测（完全不写设备）
+cargo run -- read --pack devices\rapoo.vt9pro --cap dpi_gear
+
+# 4. 发命令（会写设备；先看清楚要写什么）
+cargo run -- action --pack devices\langtu.t88 --cap light_off
+
+# 5. 托盘工具（产品形态，双击 crosshid-gui.exe 同效）
+cargo run -p crosshid-gui
+```
+
+离线回归（不需要硬件，改代码后必跑）：
+
+```powershell
+cargo run -- verify --pack devices\rapoo.vt9pro --fixture devices\rapoo.vt9pro\fixtures\*.pcap
+cargo run -- replay --pack devices\rapoo.vt9pro --fixture devices\rapoo.vt9pro\fixtures\*.pcap
+cargo run -- guard-selftest
 ```
 
 ---
@@ -31,52 +47,77 @@ crosshid action --pack devices\langtu.t88 --cap light_off
 ## 目录结构
 
 ```
-crosshid/
+crosshid/                     ★ 容器仓库（Rust workspace，仓库根即主 crate）
+├── src/                      引擎 + CLI（crosshid.exe，控制台程序）
+│   ├── capture.rs            USBPcap 解析、命令/应答成组配对
+│   ├── pcap.rs               原始抓包转储（头部长度自适应：27 / 28 字节）
+│   ├── wire.rs               token 展开（模式 / 真实帧）+ 校验和
+│   ├── flow.rs               谓词 / exchange 轮询 / 字段提取
+│   ├── transport.rs          传输抽象 + 抓包回放实现
+│   ├── hid.rs                真机 HID 传输（Feature / 中断两种调用方式）
+│   ├── device.rs             read / set / action / 推送监听
+│   ├── guard.rs              写闸门 L0–L3 + 自检
+│   ├── verify.rs             静态校验
+│   ├── replay.rs             执行引擎 + 回放
+│   ├── pack.rs               device.toml 模型与校验
+│   ├── build.rs              设备库 → devices/ 构建
+│   ├── tray.rs               托盘菜单规划（纯逻辑，可单测）
+│   ├── state.rs              状态文件（%APPDATA%\crosshid）
+│   └── checksum.rs           内置校验和算法
+├── crates/gui/               ★ Tauri 托盘应用（crosshid-gui.exe）
+│   ├── src/lib.rs            命令层：能力级桥 + 设备界面嵌入
+│   ├── src/sandbox.rs        crosshid:// 自定义协议 + 路径穿越防护
+│   └── ui/                   主窗口前端
+├── devices/                  ⚠ 构建产物（已 gitignore）
+│                             源码在独立仓库 crosshid-devices，
+│                             用 tools/sync-devices.ps1 生成
 ├── docs/
-│   ├── 架构设计.md      ★ 已落地的架构：分层、职责、决策、边界、已知缺口
-│   ├── 设备描述规范.md  device.toml 怎么写（v0.2：协议完全数据化）
-│   ├── 技术方案.md      可行性论证（实现前文档，架构部分已被取代）
-│   └── 验证记录.md      全部实测数据、协议解析、踩坑记录
-├── devices/             ⚠ 构建产物（已 gitignore）
-│                        源码在独立仓库 crosshid-devices，
-│                        用 tools/sync-devices.ps1 生成
-├──                  ★ Rust 容器
-│   ├── src/capture.rs     USBPcap 解析、命令/应答成组配对
-│   ├── src/wire.rs        token 展开（模式 / 真实帧）+ 校验和
-│   ├── src/flow.rs        谓词 / exchange 轮询 / 字段提取
-│   ├── src/transport.rs   传输抽象 + 抓包回放实现
-│   ├── src/verify.rs      静态校验
-│   ├── src/replay.rs      执行引擎 + 回放
-│   └── src/checksum.rs    内置校验和算法
-├── tools/               逆向工作台（现在只剩抓包）
-│   ├── capture_usb.ps1  一键 USB 抓包（需管理员，USBPcap）
-│   └── capture_raw.ps1  简化抓包：指定 hub / 时长 / 输出
-└── out/                 抓包、备份、构建产物
+│   ├── 架构设计.md           ★ 已落地的架构：分层、职责、决策、边界、已知缺口
+│   ├── 设备描述规范.md       device.toml 怎么写（v0.2：协议完全数据化）
+│   ├── 容器使用.md           构建、运行、打包、界面与沙箱
+│   ├── 技术方案.md           可行性论证（实现前文档，架构部分已被取代）
+│   └── 验证记录.md           全部实测数据、协议解析、踩坑记录
+├── tools/                    逆向工作台 + 构建脚本（无 Python）
+│   ├── capture_usb.ps1       一键 USB 抓包（需管理员，USBPcap）
+│   ├── capture_raw.ps1       简化抓包：指定 hub / 时长 / 输出
+│   ├── sync-devices.ps1      设备库 → devices/（含夹具）
+│   └── build-installer.ps1   三件套：设备 → CLI → NSIS 安装包
+└── out/                      抓包、备份、临时产物
 ```
 
 > **Python 工具已在 v0.3 删除。** 它们完成了历史使命——验证"纯用户态配置
-> 这些设备"这条路走得通；之后协议知识与安全逻辑全部迁进了
-> 仓库根 和 `devices/`。抓包分析现在是 `crosshid pcap`，不再依赖 Python。
+> 这些设备"这条路走得通；之后协议知识与安全逻辑全部迁进了 Rust 容器和设备包。
+> 抓包分析现在是 `crosshid pcap`，不再依赖 Python。
 > 详见 [tools/README.md](./tools/README.md)。
 
 ---
 
-## 容器（仓库根）当前能力
+## 容器当前能力
 
 ```bash
- cargo build --release     # 1.64 MB 单文件，无运行时依赖
+cargo build --release                   # CLI：单文件，无运行时依赖
+cargo build --release -p crosshid-gui   # 托盘 + 设备界面（Tauri）
 ```
+
+两个二进制分工固定：`crosshid.exe` 是**控制台**程序（脚本/终端用），
+`crosshid-gui.exe` 是**产品入口**（托盘图标，双击启动）。混用会导致 PowerShell
+既拿不到输出也拿不到退出码——原因见 [架构设计 §5.4](./docs/架构设计.md)。
 
 | 子命令 | 作用 |
 |---|---|
 | `hidscan` | 枚举 HID 设备 |
 | `read` | 真机读取（HID 传输层） |
-| `set` | 真机写入（过 L0-L3 闸门，带备份/回读/回滚） |
+| `set` | 真机写入（过 L0–L3 闸门，带备份/回读/回滚） |
 | `action` | 固定帧动作（键盘开灯/关灯/亮度） |
-| `tray` | 托盘 UI（电量 + 切 DPI + 开关灯） |
+| `tray` | 从 CLI 起托盘（产品形态见 `crosshid-gui.exe`） |
+| `menu` | 只打印托盘菜单会是什么（纯离线、可单测） |
 | `verify` | 静态校验（离线，不需要硬件） |
 | `replay` | 执行引擎 + 抓包回放（离线） |
 | `guard-selftest` | 写闸门回归测试 |
+| `pcap` | 解析 USBPcap 抓包（**不需要设备包**，逆向第一步） |
+| `build` | 设备库源码 → `devices/`（含 schema 校验） |
+| `promote-icon` | 把托盘图标从 Win11 折叠区固定到任务栏 |
+| `algos` | 列出内置校验和算法 |
 
 **真机实测（本文档写作时的实际输出）：**
 
@@ -97,6 +138,22 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 ```
 
 **离线回归（不需要硬件）：** verify ×2、replay ×2、guard-selftest 全绿。
+
+---
+
+## 托盘工具（产品形态）
+
+`crosshid-gui.exe` 是日常使用的入口，不是 CLI 的套壳：
+
+- **主窗口**：左侧设备列表（来自 `devices/`，插上/拔掉自动刷新），右侧是当前设备的面板。
+- **托盘**：电量、DPI 档位、灯光开关直接放菜单里，不打开窗口也能操作。
+- **设备自带界面**：设备包可以带 `ui/`（HTML/JS）。它被嵌进一个**独立子 Webview**，
+  通过 `crosshid://` 自定义协议加载，路径穿越会被拦，能力也按窗口受限；
+  没有 `ui/` 的设备用通用面板（按 `capability` 的 `kind` / `range` / `labels` 自动渲染）。
+- **边界**：设备界面**只能调能力级接口**（读能力、读值、写值、执行动作），
+  拿不到原始帧构造能力——所以设备包里写的界面即使有 bug 也伤不到别的设备。
+
+细节见 [容器使用.md](./docs/容器使用.md)。
 
 ---
 
@@ -168,11 +225,13 @@ T88 协议和雷柏**完全没有相似之处**（32 字节 + `sum & 0xFF` 校�
 
 ## 设计原则
 
-1. **默认只读。** 任何写操作前先 `--dry-run`，写后回读校验。
+1. **默认只读。** 读不写设备；写操作必须显式 `--yes`，并过 L0–L3 闸门、先备份、
+   写完回读校验、失败自动回滚。
 2. **禁止暴力枚举命令字。** 向未知 Report ID 发随机负载是变砖的常见原因。
 3. **区分"不支持"和"打不开"。** 前者是设备没能力，后者是驱动占用。
-4. **能声明就不写代码。** 80% 的设备应该用 YAML 描述文件覆盖。
-5. **不碰固件。** 永不做刷写。
+4. **能声明就不写代码。** 协议全部写在设备包的 `device.toml` 里，容器里没有设备知识。
+5. **每个结论都要能被抓包复现。** verify → replay → 真机，跳过任何一步都不算验证过。
+6. **不碰固件。** 永不做刷写。
 
 ## 明确不做
 

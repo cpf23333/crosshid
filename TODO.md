@@ -44,7 +44,7 @@
 | 3 | `[safety]` 字段被解析但从不读取 | `src/device.rs::run_set` | 架构缺口 #1 |
 | 4 | `run_set` 假设读应答有 4 字节状态头 | `src/device.rs::run_set` | 缺口 #2，设备包应声明 `read_prefix_len` |
 | 5 | 没有"看清楚要发什么"的手段 | `src/main.rs` | `action` 加 `--print-frame` |
-| 6 | 托盘菜单不显示当前状态 | `src/tray.rs` | 开/关哪个亮着不确定 |
+| 6 | 托盘菜单不显示当前状态 | `src/tray.rs` | 设备界面已回显；托盘菜单还没有勾选标记 |
 | 7 | 覆盖率检查只警告不失败 | `src/verify.rs` | 加 `--strict` 供 CI |
 | 8 | `replay --var` 必须是抓包里出现过的值 | `src/replay.rs` | 错误信息里提示"可用值" |
 | 9 | 数据目录只能用**一个** | `src/settings.rs` | 要不要支持多目录（工作区概念）待定 |
@@ -85,6 +85,16 @@
 ---
 
 ## 已完成（近期）
+
+- [x] **`readable` 落到应用与校验收**：只写设备禁止声明读能力（`verify` 拦截）；
+      设备界面改用 `dev_info` 生成文案；扫描/设置页校验列表标注 只写/可回读
+
+- [x] **设备包初始状态**：`[initial.<slot>]`（帧 + 参数 + schema 校验）；
+      界面三态回显（上次设置 / 设备包默认值 / 未设置）；
+      显式重置入口 `crosshid reset --slot` + 界面「恢复初始」
+
+- [x] **设备界面状态回显**：`dev_caps` 暴露 `value`/`selected`；关灯时灯效磁贴压暗；
+      新增 `mem:<slot>:off` 标志（修用户报告的"打开后配置全空"）
 
 - [x] **设置界面落地**：主窗口/托盘入口、数据目录校验与迁移、自动重启
 - [x] **安装版验证**：安装包不含设备包，设备包构建到 `%APPDATA%\crosshid\devices`，

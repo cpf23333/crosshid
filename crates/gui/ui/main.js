@@ -57,7 +57,7 @@ async function loadDevices() {
     card.className = "device";
     card.innerHTML = `
       <span class="d-name">${p.name}</span>
-      <span class="d-meta">${p.vendor} ${p.model} · ${p.readable ? "可回读" : "只写"}</span>
+      <span class="d-meta" title="${p.readable ? "设备可回读：显示实时值" : "设备只写：读不到当前状态，显示本程序上次设置"}">${p.vendor} ${p.model} · ${p.readable ? "可回读" : "只写 · 显示上次设置"}</span>
     `;
     card.onclick = () => selectPack(p, card);
     devicesEl.appendChild(card);
@@ -315,7 +315,10 @@ document.getElementById("settings-scan").onclick = async () => {
       lines.push(
         p.error
           ? ["bad", `✗ ${p.id || "(无法解析)"}  ${p.error}`]
-          : ["ok", `✓ ${p.name}  ${p.id}  v${p.version}`]
+          : [
+              "ok",
+              `✓ ${p.name}  ${p.id}  v${p.version}  ${p.readable ? "可回读" : "只写"}`,
+            ]
       );
     }
     lines.push(["hint", `设备包目录：${r.devicesDir}`]);

@@ -196,6 +196,7 @@ pub fn selftest() -> i32 {
         channels: Default::default(),
         safety: None,
         ui: None,
+        initial: Default::default(),
     };
 
     let mut passed = 0;

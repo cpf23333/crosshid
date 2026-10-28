@@ -69,6 +69,12 @@
    声明方式：帧上 `memorize = "<槽>"`（关闭帧再加 `off = true`），
    单参数能力加 `fallback_frame`，开灯这类"恢复上次状态"的能力用 `restore = "<槽>"`。
    规则见 `docs/设备描述规范.md` §3.9.2，实现见 `src/device.rs::pick_frame`。
+   关/开状态单独存 `<pack>:mem:<slot>:off`，界面通过 `dev_caps` 的
+   `value`/`selected`/`fromInitial` 回显，**不要把原始帧字节给前端**。
+   没有记忆时的"初始状态"写在设备包 `[initial.<slot>]`（帧 + 参数），
+   容器只回显和兜底，**不自动写设备**；重置只能由用户显式触发（`crosshid reset`）。
+   **设备必须如实声明 `[device] readable`**：只写设备不得声明 read/read_write 能力
+   （`verify` 会拦），界面文案要按它生成（`dev_info`），不能写死"设备只写"。
 
 7. **设备包只从数据目录读，不要新增任何"携带副本"的路径。** 数据目录默认
    `%APPDATA%\crosshid`，可用 `CROSSHID_DATA_DIR` / `settings.toml` 改（见
@@ -93,6 +99,8 @@ pwsh tools/sync-devices.ps1
 crosshid settings
 crosshid settings --scan [目录]
 crosshid settings --data-dir <路径>
+# 把设备包声明的初始状态发给设备（显式操作，不会自动执行）
+crosshid reset --pack devices/langtu.t88 --slot light
 
 # 全量离线回归（不需要硬件）
 crosshid verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap

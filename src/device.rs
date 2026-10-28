@@ -634,6 +634,37 @@ fn mem_load(pack_id: &str, slot: &str) -> Option<(String, BTreeMap<String, u8>)>
     mem_decode(&crate::state::get_str(&mem_key(pack_id, slot))?)
 }
 
+/// 状态槽的 `key`：记录"当前是不是关着"，与"上次灯效"分开存。
+///
+/// 为什么分开：关灯不覆盖"上次灯效"（开灯要能恢复），但界面又需要知道
+/// 现在是开还是关，所以用一个独立标志位。
+fn off_key(pack_id: &str, slot: &str) -> String {
+    format!("{pack_id}:mem:{slot}:off")
+}
+
+/// 设备包为某个状态槽声明的**初始状态**（`[initial.<slot>]`）。
+///
+/// 语义：没有本程序记忆时，界面按它回显、引擎按它兜底。
+/// 它不是设备真值，也**不会自动写给设备**——只有用户显式"恢复初始状态"才会发。
+pub fn initial_state(pack: &DevicePack, slot: &str) -> Option<(String, BTreeMap<String, u8>)> {
+    let init = pack.initial.get(slot)?;
+    let mut vars = BTreeMap::new();
+    for (k, v) in &init.params {
+        vars.insert(k.clone(), (*v).clamp(0, 255) as u8);
+    }
+    Some((init.frame.clone(), vars))
+}
+
+/// 读状态槽记忆（供界面回显"本程序上次设置"）。返回 `(帧名, 参数)`。
+pub fn remembered_state(pack_id: &str, slot: &str) -> Option<(String, BTreeMap<String, u8>)> {
+    mem_load(pack_id, slot)
+}
+
+/// 状态槽当前是否处于"关闭"状态（由写了 `off = true` 的帧置位）。
+pub fn remembered_off(pack_id: &str, slot: &str) -> bool {
+    crate::state::get(&off_key(pack_id, slot), 0) == 1
+}
+
 /// 写入状态槽（只记成功发送过的帧）。
 fn mem_save(pack_id: &str, slot: &str, frame: &str, vars: &BTreeMap<String, u8>) {
     crate::state::set_str(&mem_key(pack_id, slot), &mem_encode(frame, vars));
@@ -664,6 +695,10 @@ fn pick_frame_with(
             if pack.frames.contains_key(&frame) {
                 return Ok((frame, vars));
             }
+        }
+        // 没有记忆：优先设备包声明的 initial，再退到 fallback_frame / 主帧
+        if let Some(init) = initial_state(pack, slot) {
+            return Ok(init);
         }
         let fallback = cap
             .fallback_frame
@@ -697,11 +732,24 @@ fn pick_frame_with(
                 Ok((primary, BTreeMap::new()))
             }
         }
-        // 从没用过这个槽：宁可换一帧"不需要猜未知参数"的，也不瞎猜
-        None => match &cap.fallback_frame {
-            Some(fb) => Ok((fb.clone(), BTreeMap::new())),
-            None => Ok((primary, BTreeMap::new())),
-        },
+        // 从没用过这个槽：优先设备包声明的 initial（前提是它真的带这个参数），
+        // 其次 fallback_frame（"不需要猜未知参数"的帧），最后才用主帧。
+        None => {
+            if let Some((frame, vars)) = initial_state(pack, &slot) {
+                let carries = pack
+                    .frames
+                    .get(&frame)
+                    .map(|f| f.params.contains_key(param))
+                    .unwrap_or(false);
+                if carries {
+                    return Ok((frame, vars));
+                }
+            }
+            match &cap.fallback_frame {
+                Some(fb) => Ok((fb.clone(), BTreeMap::new())),
+                None => Ok((primary, BTreeMap::new())),
+            }
+        }
     }
 }
 
@@ -753,16 +801,47 @@ pub fn run_action(
         .get(&frame_name)
         .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
 
+    fill_vars(&fr, &mut vars, &remembered, &|pname, def| {
+        crate::state::get(&format!("{}:{pname}", pack.pack.id), def)
+    });
+
+    send_frame(&pack, &frame_name, &vars)?;
+
+    // 成功后记住这次用到的参数，供下次补全
+    for (pname, v) in &vars {
+        if fr.params.contains_key(pname) {
+            crate::state::set(&format!("{}:{}", pack.pack.id, pname), *v as i64);
+        }
+    }
+    // 记住"当前灯光状态"，供调亮度 / 开灯 / 界面回显使用。
+        // 关灯帧（off）不覆盖记忆：关灯后仍记得上次的灯效。
+        if let Some(slot) = &fr.memorize {
+            if fr.off {
+                crate::state::set(&off_key(&pack.pack.id, slot), 1);
+            } else {
+                crate::state::set(&off_key(&pack.pack.id, slot), 0);
+                mem_save(&pack.pack.id, slot, &frame_name, &vars);
+            }
+        }
+    Ok(())
+}
+
+/// 发一帧：查引用它的 flow、开设备、发、无应答时先唤醒再重试。
+fn send_frame(
+    pack: &DevicePack,
+    frame_name: &str,
+    vars: &BTreeMap<String, u8>,
+) -> Result<(), String> {
+    let fr = pack
+        .frames
+        .get(frame_name)
+        .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
     let win = pack.transport.get("windows").ok_or("缺少 transport")?;
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
 
-    fill_vars(&fr, &mut vars, &remembered, &|pname, def| {
-        crate::state::get(&format!("{}:{pname}", pack.pack.id), def)
-    });
-
-    let cs = cs_of(&pack, &fr.checksum)?;
+    let cs = cs_of(pack, &fr.checksum)?;
     let frame = wire::build_bytes(
         &format!("frames.{frame_name}"),
         &fr.bytes,
@@ -776,7 +855,6 @@ pub fn run_action(
         cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
     )?;
 
-    // 找引用这个帧的 flow
     let flow_name = pack
         .flows
         .iter()
@@ -786,20 +864,19 @@ pub fn run_action(
                 .and_then(|s| s.as_table())
                 .and_then(|t| t.get("frame"))
                 .and_then(|v| v.as_str())
-                == Some(frame_name.as_str())
+                == Some(frame_name)
         })
         .map(|(name, _)| name.clone())
-        .or_else(|| cap.flow_write.clone())
         .ok_or("找不到引用该帧的 flow")?;
 
-    let spec = recv_spec(&pack, &flow_name)?;
-    let mut tx = HidTransport::open(&pack)?;
+    let spec = recv_spec(pack, &flow_name)?;
+    let mut tx = HidTransport::open(pack)?;
 
     // 设备空闲后会进入低功耗：实测 T88 此时只回心跳、不回灯光帧。
     // 对策：先发唤醒帧（优先 heartbeat，其次 handshake），再重试业务帧。
     let mut resp = flow::exchange(&mut tx, &frame, &spec)?;
     if resp.is_none() {
-        for wake in build_wake_frames(&pack, body_len, report_id) {
+        for wake in build_wake_frames(pack, body_len, report_id) {
             let _ = tx.send(&wake);
             let _ = tx.recv(spec.timeout_ms);
             resp = flow::exchange(&mut tx, &frame, &spec)?;
@@ -808,26 +885,39 @@ pub fn run_action(
             }
         }
     }
-
     match resp {
-        Some(_) => {
-            // 成功后记住这次用到的参数，供下次补全
-            for (pname, v) in &vars {
-                if fr.params.contains_key(pname) {
-                    crate::state::set(&format!("{}:{}", pack.pack.id, pname), *v as i64);
-                }
-            }
-            // 记住"当前灯光状态"，供调亮度 / 开灯使用。
-            // 关灯帧（off）不覆盖记忆：关灯后仍记得上次的灯效。
-            if let Some(slot) = &fr.memorize {
-                if !fr.off {
-                    mem_save(&pack.pack.id, slot, &frame_name, &vars);
-                }
-            }
-            Ok(())
-        }
+        Some(_) => Ok(()),
         None => Err("设备无应答".into()),
     }
+}
+
+/// 「恢复初始状态」：把设备包 `[initial.<slot>]` 声明的帧与参数发给设备，
+/// 并把它记为当前状态。**只有用户显式请求才会调用**，不会自动执行。
+pub fn apply_initial(pack_dir: &str, slot: &str) -> Result<(), String> {
+    let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
+    let pack = pack::load(&toml_path)?;
+    let (frame_name, vars) = initial_state(&pack, slot)
+        .ok_or_else(|| format!("设备包没有声明 initial.{slot}"))?;
+    send_frame(&pack, &frame_name, &vars)?;
+
+    let fr = pack
+        .frames
+        .get(&frame_name)
+        .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
+    for (pname, v) in &vars {
+        if fr.params.contains_key(pname) {
+            crate::state::set(&format!("{}:{}", pack.pack.id, pname), *v as i64);
+        }
+    }
+    if let Some(s) = &fr.memorize {
+        if fr.off {
+            crate::state::set(&off_key(&pack.pack.id, s), 1);
+        } else {
+            crate::state::set(&off_key(&pack.pack.id, s), 0);
+            mem_save(&pack.pack.id, s, &frame_name, &vars);
+        }
+    }
+    Ok(())
 }
 
 // ================================================================ listen 能力
@@ -989,6 +1079,10 @@ checksum = "body"
 memorize = "light"
 params = { effect = { type = "u8", range = { min = 2, max = 20 } }, level = { type = "u8", range = { min = 1, max = 5 }, default = 3 } }
 
+[initial.light]
+frame = "static"
+params = { level = 2 }
+
 [capabilities.brightness]
 kind = "write"
 frame = "dyn"
@@ -1036,12 +1130,28 @@ frame = "off"
         pick_frame_with(&p, cap, &mem).expect("应能选出帧")
     }
 
-    /// 从未设过灯光就调亮度：不能猜灯效编号（否则会变成"单点亮"），用兜底帧。
+    /// 从未设过灯光就调亮度：用设备包声明的 initial（静态恒亮 + 亮度 2），
+    /// 不能猜灯效编号（否则会变成"单点亮"）。
     #[test]
-    fn brightness_without_memory_uses_fallback_frame() {
+    fn brightness_without_memory_uses_initial() {
         let (frame, vars) = pick("brightness", memory(vec![]));
         assert_eq!(frame, "static");
-        assert!(vars.is_empty());
+        assert_eq!(vars.get("level"), Some(&2));
+    }
+
+    /// initial 只对"带该参数"的帧生效：灯效能力没有 initial 参数时回主帧。
+    #[test]
+    fn initial_ignored_when_it_lacks_param() {
+        let (frame, _) = pick("effect", memory(vec![]));
+        assert_eq!(frame, "dyn");
+    }
+
+    /// 有记忆时以记忆为准，initial 不覆盖。
+    #[test]
+    fn memory_wins_over_initial() {
+        let (frame, vars) = pick("brightness", memory(vec![("light", "static", vec![("level", 4)])]));
+        assert_eq!(frame, "static");
+        assert_eq!(vars.get("level"), Some(&4));
     }
 
     /// 当前是静态恒亮，调亮度必须还发静态恒亮那一帧（只换亮度字节）。
@@ -1090,11 +1200,12 @@ frame = "off"
         assert_eq!(vars.get("effect"), Some(&6));
     }
 
-    /// 从没用过灯光就点开灯：退到兜底帧。
+    /// 从没用过灯光就点开灯：用设备包声明的 initial。
     #[test]
-    fn restore_without_memory_uses_fallback_frame() {
-        let (frame, _) = pick("on", memory(vec![]));
+    fn restore_without_memory_uses_initial() {
+        let (frame, vars) = pick("on", memory(vec![]));
         assert_eq!(frame, "static");
+        assert_eq!(vars.get("level"), Some(&2));
     }
 
     /// 参数优先级：调用方 > 状态槽记忆 > 上次同类参数 > 默认值。

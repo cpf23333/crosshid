@@ -26,6 +26,7 @@ crosshid —— 跨品牌键鼠配置工具
   crosshid action  --pack <设备包目录> --cap <能力名> [--var k=v]...
   crosshid tray [--pack <设备包目录>]...
   crosshid settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
+  crosshid reset --pack <设备包目录> --slot <状态槽>
   crosshid hidscan [--page 0xFF00]
   crosshid algos
 
@@ -33,6 +34,7 @@ crosshid —— 跨品牌键鼠配置工具
   verify    校验设备包（schema / 帧匹配 / 校验和 / 覆盖率）——离线静态检查
   replay    用抓包回放，跑设备包的流程——验证引擎行为与官方驱动一致
   settings  查看/修改数据目录（设备包、状态、备份都在它下面）
+  reset     把设备包的初始状态（[initial.<slot>]）发给设备——用户显式重置
   algos     列出内置校验和算法
 
 数据目录:
@@ -207,7 +209,13 @@ fn run_settings(args: &[String]) -> ExitCode {
                     "  ✗ {}  {e}",
                     if p.id.is_empty() { "(无法解析)" } else { p.id.as_str() }
                 ),
-                None => println!("  ✓ {}  {}  v{}", p.name, p.id, p.version),
+                None => println!(
+                    "  ✓ {}  {}  v{}  {}",
+                    p.name,
+                    p.id,
+                    p.version,
+                    if p.readable { "可回读" } else { "只写（显示上次设置）" }
+                ),
             }
         }
         println!(
@@ -544,6 +552,42 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        "reset" => {
+            let mut pack_dir = None;
+            let mut slot = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--slot" => {
+                        slot = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(pack_dir), Some(slot)) = (pack_dir, slot) else {
+                eprintln!("用法: crosshid reset --pack <设备包目录> --slot <状态槽>");
+                return ExitCode::from(2);
+            };
+            match device::apply_initial(&pack_dir, &slot) {
+                Ok(()) => {
+                    println!("✓ 已恢复 initial.{slot}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
         "settings" => run_settings(&args[1..]),
 
         other => {

@@ -27,7 +27,7 @@ use crosshid::pack::{self, DevicePack};
 
 mod sandbox;
 use crosshid::tray::{Action, MenuNode};
-use crosshid::{device, listener, settings};
+use crosshid::{device, listener, settings, state as mem};
 
 // ---------------------------------------------------------------- 状态
 
@@ -297,6 +297,7 @@ pub struct PackInfo {
 }
 
 #[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct CapInfo {
     pub pack: String,
     pub key: String,
@@ -314,8 +315,12 @@ pub struct CapInfo {
     pub choices: Vec<Choice>,
     pub min: Option<i64>,
     pub max: Option<i64>,
-    /// 当前值（仅 listen / read 能力可自动取到）
+    /// 当前值：listen 取设备推送、read 真机读、写能力取"上次设置"记忆
     pub value: Option<i64>,
+    /// 整帧动作/开关是否就是记忆里的当前状态（UI 用来高亮）
+    pub selected: bool,
+    /// 上面的值来自设备包 `[initial.<slot>]` 而不是本程序记忆（界面要注明）
+    pub from_initial: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -441,7 +446,39 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
             max = Some(r.max);
         }
 
-        // 当前值：listen 能力从监听表取；read 能力尝试真机读一次
+        // 状态槽记忆：设备只写、读不到当前状态，界面要回显"本程序上次设置"。
+        // 槽名来自帧的 memorize，或能力自己的 restore。
+        let slot = cap
+            .frame
+            .as_ref()
+            .and_then(|f| p.frames.get(f))
+            .and_then(|f| f.memorize.clone())
+            .or_else(|| cap.restore.clone());
+        let mut memo_frame: Option<String> = None;
+        let mut memo_vars: std::collections::BTreeMap<String, u8> = Default::default();
+        let mut memo_off = false;
+        if let Some(slot) = &slot {
+            memo_off = device::remembered_off(&p.pack.id, slot);
+            if let Some((f, v)) = device::remembered_state(&p.pack.id, slot) {
+                memo_frame = Some(f);
+                memo_vars = v;
+            }
+        }
+
+        // 没有记忆时，用设备包声明的 initial 回显（并标记来源，界面要注明"默认值"）
+        let mut from_initial = false;
+        let mut init_frame: Option<String> = None;
+        let mut init_vars: std::collections::BTreeMap<String, u8> = Default::default();
+        if memo_frame.is_none() {
+            if let Some(slot) = &slot {
+                if let Some((f, v)) = device::initial_state(&p, slot) {
+                    init_frame = Some(f);
+                    init_vars = v;
+                }
+            }
+        }
+
+        // 当前值：listen 从监听表；read 真机读；写能力取记忆（含参数级兜底）
         let value = if cap.kind == "listen" {
             state
                 .values
@@ -450,8 +487,47 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
                 .and_then(|m| m.get(&format!("{}:{}", p.pack.id, key)).copied())
         } else if matches!(cap.kind.as_str(), "read" | "read_write") {
             device::read_value(&loaded.dir, key).ok()
+        } else if let Some(param) = &cap.param {
+            match memo_vars.get(param).map(|v| *v as i64) {
+                Some(v) => Some(v),
+                None => match mem::peek(&format!("{}:{}", p.pack.id, param)) {
+                    Some(v) => Some(v),
+                    None => init_vars.get(param).map(|v| *v as i64),
+                },
+            }
         } else {
             None
+        };
+        if value.is_some() && memo_frame.is_none() && init_vars.contains_key(
+            cap.param.as_deref().unwrap_or(""),
+        ) {
+            from_initial = true;
+        }
+
+        // 整帧动作/开关：当前记忆落在哪一帧（关灯帧不写记忆，用 off 标志判断）
+        let frame_is_off = cap
+            .frame
+            .as_ref()
+            .and_then(|f| p.frames.get(f))
+            .map(|f| f.off)
+            .unwrap_or(false);
+        let selected = if frame_is_off {
+            memo_off
+        } else if cap.restore.is_some() {
+            !memo_off && !memo_vars.is_empty()
+        } else {
+            match (&cap.frame, &memo_frame) {
+                (Some(f), Some(m)) => f == m,
+                (Some(f), None) => {
+                    // 没有记忆但有 initial：高亮"设备包默认值"那一帧
+                    let hit = init_frame.as_deref() == Some(f.as_str());
+                    if hit {
+                        from_initial = true;
+                    }
+                    hit
+                }
+                _ => false,
+            }
         };
 
         out.push(CapInfo {
@@ -468,6 +544,8 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
             min,
             max,
             value,
+            selected,
+            from_initial,
         });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -568,6 +646,46 @@ fn dev_action(
     let pack_id = caller_pack(&webview, &state)?;
     let dir = pack_dir_of(&state, &pack_id)?;
     device::run_action(&dir, &cap, vars.into_iter().collect())
+}
+
+/// 「恢复初始状态」：把设备包 [initial.<slot>] 发给设备（设备界面调用）。
+/// 只有用户点击时才会执行，和"打开应用不写设备"不冲突。
+#[tauri::command]
+fn dev_reset(webview: tauri::Webview, slot: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let pack_id = caller_pack(&webview, &state)?;
+    let dir = pack_dir_of(&state, &pack_id)?;
+    device::apply_initial(&dir, &slot)
+}
+
+/// 设备包声明的设备元信息（设备界面用它决定"显示实时值还是上次设置"）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevInfo {
+    pub pack_id: String,
+    pub name: String,
+    pub vendor: String,
+    pub model: String,
+    /// 设备能否读回真实状态
+    pub readable: bool,
+    pub has_ui: bool,
+}
+
+#[tauri::command]
+fn dev_info(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Result<DevInfo, String> {
+    let pack_id = caller_pack(&webview, &state)?;
+    let packs = state.packs.lock().map_err(|_| "状态锁失败".to_string())?;
+    let p = packs
+        .iter()
+        .find(|x| x.pack.pack.id == pack_id)
+        .ok_or_else(|| format!("找不到设备包 {pack_id}"))?;
+    Ok(DevInfo {
+        pack_id: p.pack.pack.id.clone(),
+        name: p.pack.pack.name.clone(),
+        vendor: p.pack.device.vendor.clone(),
+        model: p.pack.device.model.clone(),
+        readable: p.pack.device.readable,
+        has_ui: std::path::Path::new(&p.dir).join("ui").join("index.html").is_file(),
+    })
 }
 
 // ---------------------------------------------------------------- 打开设备界面
@@ -993,7 +1111,9 @@ pub fn run() {
             dev_listen,
             dev_get,
             dev_set,
-            dev_action
+            dev_action,
+            dev_reset,
+            dev_info
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 启动失败");

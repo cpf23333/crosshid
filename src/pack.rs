@@ -29,6 +29,20 @@ pub struct DevicePack {
     pub safety: Option<Safety>,
     #[serde(default)]
     pub ui: Option<UiSpec>,
+    /// 状态槽的初始状态：没有本程序记忆时，界面按它回显、引擎按它兜底。
+    /// 它不是设备真值，只是设备包声明的"推荐起点"；**不会自动写给设备**。
+    #[serde(default)]
+    pub initial: BTreeMap<String, InitialState>,
+}
+
+/// `[initial.<slot>]`：某个状态槽的初始状态。
+#[derive(Debug, Deserialize)]
+pub struct InitialState {
+    /// 初始帧（必须属于同一个状态槽，即 `frames.<frame>.memorize == <slot>`）
+    pub frame: String,
+    /// 该帧的参数初值
+    #[serde(default)]
+    pub params: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,6 +360,19 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
             }
         }
     }
+    // `readable` 是给应用和用户的承诺：声明只写，就不能有"读能力"，
+    // 否则运行期只会得到一句"读失败"，用户也不知道该信谁。
+    if !p.device.readable {
+        for (name, cap) in &p.capabilities {
+            if matches!(cap.kind.as_str(), "read" | "read_write") {
+                errs.push(format!(
+                    "capabilities.{name} 是 {} 能力，但 [device] readable = false（设备读不回状态）",
+                    cap.kind
+                ));
+            }
+        }
+    }
+
     // 写能力必须声明授权偏移（否则写闸门无从执行）
     for (name, cap) in &p.capabilities {
         if cap.kind == "write" || cap.kind == "read_write" {
@@ -386,6 +413,47 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
             }
         }
     }
+    // 初始状态：[initial.<slot>] 必须和帧的状态槽一致，参数必须在帧里、值在区间内
+    for (slot, init) in &p.initial {
+        match p.frames.get(&init.frame) {
+            None => errs.push(format!(
+                "initial.{slot}.frame 引用了不存在的 frames.{}",
+                init.frame
+            )),
+            Some(fr) => {
+                match &fr.memorize {
+                    Some(m) if m == slot => {}
+                    Some(m) => errs.push(format!(
+                        "initial.{slot}.frame = frames.{}，但该帧的 memorize = \"{m}\"（槽名不一致）",
+                        init.frame
+                    )),
+                    None => errs.push(format!(
+                        "initial.{slot}.frame = frames.{}，但该帧没有声明 memorize",
+                        init.frame
+                    )),
+                }
+                for (pname, pv) in &init.params {
+                    match fr.params.get(pname) {
+                        None => errs.push(format!(
+                            "initial.{slot}.params.{pname} 不在 frames.{}.params 里",
+                            init.frame
+                        )),
+                        Some(spec) => {
+                            if let Some(r) = &spec.range {
+                                if *pv < r.min || *pv > r.max {
+                                    errs.push(format!(
+                                        "initial.{slot}.params.{pname} = {pv} 超出区间 {}..{}",
+                                        r.min, r.max
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 状态槽声明
     for (name, fr) in &p.frames {
         if let Some(slot) = &fr.memorize {
@@ -436,6 +504,9 @@ pub struct PackScan {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// 设备能否读回真实状态（`[device] readable`）：应用与用户据此决定
+    /// "显示的是实时值还是本程序上次设置"
+    pub readable: bool,
     /// 解析或 schema 校验失败时的错误（成功为 None）
     pub error: Option<String>,
 }
@@ -485,6 +556,7 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
                         id: p.pack.id.clone(),
                         name: p.pack.name.clone(),
                         version: p.pack.version.clone().unwrap_or_default(),
+                        readable: p.device.readable,
                         error: if errs.is_empty() { None } else { Some(errs.join("；")) },
                     });
                 }
@@ -495,6 +567,7 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
                         .unwrap_or_default(),
                     name: String::new(),
                     version: String::new(),
+                    readable: false,
                     error: Some(e),
                 }),
             }
@@ -513,5 +586,141 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
         packs,
         state_file: dir.join("state.toml").is_file(),
         error,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base(initial: &str) -> String {
+        format!(
+            r#"
+[pack]
+id = "test.initial"
+name = "测试"
+
+[device]
+vendor = "T"
+model = "L"
+
+[match]
+vid = 0x1234
+pid = 0x5678
+product_regex = "^T"
+usage_pages = [0xFF60]
+
+[transport.windows]
+frame_len = 32
+recv_mode = "interrupt"
+status = "unverified"
+
+[checksums.body]
+algo = "sum8"
+span = "0..31"
+target = 31
+
+[frames.static]
+bytes = "05 10 00 01 ff ff ff 00 00 00 00 00 {{level}} 03 00 00 00 aa 55"
+checksum = "body"
+memorize = "light"
+params = {{ level = {{ type = "u8", range = {{ min = 1, max = 5 }} }} }}
+
+[frames.plain]
+bytes = "05 10 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 aa 55"
+checksum = "body"
+
+[frames.off]
+bytes = "05 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 aa 55"
+checksum = "body"
+memorize = "light"
+off = true
+
+{initial}
+"#
+        )
+    }
+
+    fn validate_with(initial: &str) -> Vec<String> {
+        let p: DevicePack = toml::from_str(&base(initial)).expect("TOML 应能解析");
+        validate(&p)
+    }
+
+    #[test]
+    fn initial_ok() {
+        let errs = validate_with("[initial.light]\nframe = \"static\"\nparams = { level = 3 }");
+        assert!(errs.is_empty(), "不应有错误: {errs:?}");
+    }
+
+    #[test]
+    fn initial_frame_must_belong_to_slot() {
+        let errs = validate_with("[initial.light]\nframe = \"plain\"");
+        assert!(errs.iter().any(|e| e.contains("memorize")), "槽名不一致应报错: {errs:?}");
+    }
+
+    #[test]
+    fn initial_param_must_exist_in_frame() {
+        let errs = validate_with("[initial.light]\nframe = \"static\"\nparams = { effect = 3 }");
+        assert!(errs.iter().any(|e| e.contains("effect")), "未知参数应报错: {errs:?}");
+    }
+
+    #[test]
+    fn initial_param_must_be_in_range() {
+        let errs = validate_with("[initial.light]\nframe = \"static\"\nparams = { level = 9 }");
+        assert!(errs.iter().any(|e| e.contains("超出区间")), "越界应报错: {errs:?}");
+    }
+
+    #[test]
+    fn initial_frame_must_exist() {
+        let errs = validate_with("[initial.light]\nframe = \"nope\"");
+        assert!(errs.iter().any(|e| e.contains("nope")), "不存在的帧应报错: {errs:?}");
+    }
+
+    fn minimal_pack(readable: bool, kind: &str) -> DevicePack {
+        let text = format!(
+            r#"
+[pack]
+id = "test.readable"
+name = "测试"
+
+[device]
+vendor = "T"
+model = "L"
+readable = {readable}
+
+[match]
+vid = 0x1234
+pid = 0x5678
+product_regex = "^T"
+usage_pages = [0xFF60]
+
+[transport.windows]
+frame_len = 32
+recv_mode = "interrupt"
+status = "unverified"
+
+[capabilities.x]
+kind = "{kind}"
+"#
+        );
+        toml::from_str(&text).expect("应能解析")
+    }
+
+    /// 声明只写，就不能有读能力：否则用户看到的"只写"是假的。
+    #[test]
+    fn write_only_must_not_declare_read_capability() {
+        let errs = validate(&minimal_pack(false, "read"));
+        assert!(
+            errs.iter().any(|e| e.contains("readable = false")),
+            "只写设备声明读能力应报错: {errs:?}"
+        );
+    }
+
+    /// 可回读设备声明读能力：合法。
+    #[test]
+    fn readable_device_may_declare_read_capability() {
+        let errs = validate(&minimal_pack(true, "read"));
+        assert!(errs.is_empty(), "不应有错误: {errs:?}");
     }
 }

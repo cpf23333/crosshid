@@ -19,6 +19,8 @@ use crate::wire::{self, DeclaredPattern};
 pub struct Options {
     pub pack_dir: String,
     pub fixtures: Vec<String>,
+    /// 覆盖率不足也算失败（CI 用）。默认只警告，方便逐步补设备包。
+    pub strict: bool,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -229,6 +231,10 @@ pub fn run(opts: &Options) -> i32 {
             println!("      … 共 {} 种", seen.len());
         }
         println!("  （提示：抓包里可能包含本包未打算覆盖的功能）");
+        if opts.strict {
+            println!("  ✗ --strict：覆盖率不足即视为失败");
+            failed = true;
+        }
     }
 
     println!("\n{}", if failed { "结果: 未通过" } else { "结果: 通过" });

@@ -25,6 +25,10 @@ impl Pattern {
         self.slots.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// 用真实帧匹配模式。成功时返回通配槽取到的值。
     pub fn matches(&self, frame: &[u8]) -> Option<Vec<(String, u8)>> {
         if frame.len() < self.slots.len() {

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use crate::capture;
 use crate::flow::{self, RecvSpec};
 use crate::pack::{self, DevicePack};
-use crate::transport::{ReplayTransport, Transport};
+use crate::transport::ReplayTransport;
 use crate::wire::{self, FrameParams};
 
 pub struct Options {
@@ -65,6 +65,41 @@ fn cs_of<'a>(pack: &'a DevicePack, name: &Option<String>) -> Result<Option<(&'a 
     let target = cs.target.unwrap_or(0);
     // span 用 String，转成 'static 不方便；这里返回 owned，调用处再借用
     Ok(Some((Box::leak(cs.algo.clone().into_boxed_str()), Box::leak(span.into_boxed_str()), target)))
+}
+
+/// 从 wire 的报错里取出缺失的参数名：`... 缺少参数 \`level\`（用 --var ...）`
+fn missing_param(err: &str) -> Option<String> {
+    let marker = "缺少参数 `";
+    let start = err.find(marker)? + marker.len();
+    let rest = &err[start..];
+    let end = rest.find('`')?;
+    Some(rest[..end].to_string())
+}
+
+/// 抓包里该帧的该参数出现过哪些值（升序、去重）。
+fn suggested_values(
+    patterns: &[wire::DeclaredPattern],
+    frame_name: &str,
+    param: &str,
+    cmds: &[Vec<u8>],
+) -> Option<String> {
+    let label = format!("frames.{frame_name}");
+    let dp = patterns.iter().find(|p| p.label == label)?;
+    let mut vals: Vec<u8> = Vec::new();
+    for c in cmds {
+        if let Some(got) = dp.pattern.matches(c) {
+            for (k, v) in got {
+                if k == param && !vals.contains(&v) {
+                    vals.push(v);
+                }
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    Some(vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "))
 }
 
 pub fn run(opts: &Options) -> i32 {
@@ -141,6 +176,10 @@ pub fn run(opts: &Options) -> i32 {
         return 1;
     }
 
+    // 抓包里的命令帧（提示可用值时要用，ReplayTransport 会消费 groups）
+    let all_cmds: Vec<Vec<u8>> = groups.iter().map(|(c, _)| c.clone()).collect();
+    let patterns = wire::collect_patterns(&pack, body_len);
+
     let mut tx = ReplayTransport::new(groups);
     let mut failures = 0usize;
 
@@ -189,7 +228,16 @@ pub fn run(opts: &Options) -> i32 {
         ) {
             Ok(f) => f,
             Err(e) => {
-                println!("  ✗ capabilities.{cname}: {e}");
+                let mut msg = e.clone();
+                if let Some(param) = missing_param(&e) {
+                    if let Some(sugg) = suggested_values(&patterns, frame_name, &param, &all_cmds) {
+                        msg.push_str(&format!(
+                            "
+      抓包里 {param} 出现过: {sugg}（用 --var {param}=<值> 指定）"
+                        ));
+                    }
+                }
+                println!("  ✗ capabilities.{cname}: {msg}");
                 failures += 1;
                 continue;
             }

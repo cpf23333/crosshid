@@ -359,11 +359,12 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         return 1;
     }
     let old_payload = resp[4..4 + write_len].to_vec();
-    let current = match flow::extract(&resp, cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
-                                      cap.field.as_ref().map(|f| f.r#type.as_str()).unwrap_or("u16le")) {
-        Ok(v) => v,
-        Err(_) => -1,
-    };
+    let current = flow::extract(
+        &resp,
+        cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
+        cap.field.as_ref().map(|f| f.r#type.as_str()).unwrap_or("u16le"),
+    )
+    .unwrap_or(-1);
     say!("    当前 {} = {}", opts.cap, current);
     if current == opts.value {
         say!("    目标值相同，无需写入（闸门会按「无操作写」拒绝）");
@@ -683,12 +684,15 @@ fn pick_frame(
     pick_frame_with(pack, cap, &|slot| mem_load(&pack.pack.id, slot))
 }
 
+/// 状态槽记忆：`(帧名, 参数)`
+type MemoryEntry = (String, BTreeMap<String, u8>);
+
 /// [`pick_frame`] 的可注入版本：记忆从 `mem` 取，便于单测（不碰真实状态文件）。
 fn pick_frame_with(
     pack: &DevicePack,
     cap: &pack::Capability,
-    mem: &dyn Fn(&str) -> Option<(String, BTreeMap<String, u8>)>,
-) -> Result<(String, BTreeMap<String, u8>), String> {
+    mem: &dyn Fn(&str) -> Option<MemoryEntry>,
+) -> Result<MemoryEntry, String> {
     // 1. restore：恢复上次的灯光状态
     if let Some(slot) = &cap.restore {
         if let Some((frame, vars)) = mem(slot) {
@@ -801,7 +805,7 @@ pub fn run_action(
         .get(&frame_name)
         .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
 
-    fill_vars(&fr, &mut vars, &remembered, &|pname, def| {
+    fill_vars(fr, &mut vars, &remembered, &|pname, def| {
         crate::state::get(&format!("{}:{pname}", pack.pack.id), def)
     });
 
@@ -954,7 +958,7 @@ pub fn poll_value(pack: &DevicePack, cap_name: &str) -> Result<i64, String> {
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
-    let cs = cs_of(&pack, &fr.checksum)?;
+    let cs = cs_of(pack, &fr.checksum)?;
     let frame = wire::build_bytes(
         &format!("frames.{frame_name}"),
         &fr.bytes,

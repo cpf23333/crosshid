@@ -141,15 +141,14 @@ pub fn run(opts: &Options) -> i32 {
         }
 
         println!(
-            "  ✓ {name:<20} {} v{}  {}{}",
+            "  ✓ {name:<20} {} v{}  {}",
             pack.pack.name,
             pack.pack.version.clone().unwrap_or_else(|| "?".into()),
             if extras.is_empty() {
                 String::new()
             } else {
                 format!("附带: {}", extras.join(", "))
-            },
-            ""
+            }
         );
         built += 1;
     }

@@ -1,0 +1,70 @@
+# 离线可跑的 CI：这些步骤都不需要真实设备。
+#
+# 注意：仓库还没有配置 rustfmt（一次性格式化会产生很大 diff），所以 CI 暂不跑
+# `cargo fmt --check`；等统一格式化后再加。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy（零 warning 是基线）
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 单元测试（含假的设备包，不需要硬件）
+        run: cargo test --lib
+
+      - name: 构建 CLI（release）
+        run: cargo build --release -p crosshid --bin crosshid
+
+  # 设备包相关的离线校验：需要 crosshid-devices 仓库的抓包夹具。
+  # 该仓库目前是本地独立仓库，没有远程；配好 repository variable CROSSHID_DEVICES_REPO
+  # 与 secret CROSSHID_DEVICES_TOKEN 后这一步才会真正跑。
+  packs:
+    runs-on: windows-latest
+    if: ${{ vars.CROSSHID_DEVICES_REPO != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 取设备库（含 fixtures）
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.CROSSHID_DEVICES_REPO }}
+          token: ${{ secrets.CROSSHID_DEVICES_TOKEN }}
+          path: devices-src
+
+      - name: 构建设备包到临时数据目录
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'crosshid-data'
+          cargo run --quiet -- build --src devices-src --out (Join-Path $data 'devices') --with-fixtures
+
+      - name: verify + replay（离线）
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'crosshid-data'
+          $env:CROSSHID_DATA_DIR = $data
+          $cli = 'target/debug/crosshid.exe'
+          foreach ($p in Get-ChildItem (Join-Path $data 'devices') -Directory) {
+            $fix = @(Get-ChildItem (Join-Path $p.FullName 'fixtures') -Filter *.pcap | ForEach-Object { '--fixture'; $_.FullName })
+            & $cli verify --pack $p.FullName @fix
+            if ($LASTEXITCODE -ne 0) { throw "verify 失败: $($p.Name)" }
+            & $cli replay --pack $p.FullName @fix --var effect=6 --var level=3
+            if ($LASTEXITCODE -ne 0) { throw "replay 失败: $($p.Name)" }
+          }

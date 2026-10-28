@@ -73,6 +73,45 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
         let title = cap.name.clone().unwrap_or_else(|| cname.clone());
         let order = cap.order.unwrap_or(50);
 
+        // 当前状态（设备只写时来自状态槽记忆），用来在菜单里打 ✓
+        let slot = cap
+            .frame
+            .as_ref()
+            .and_then(|f| p.frames.get(f))
+            .and_then(|f| f.memorize.clone())
+            .or_else(|| cap.restore.clone());
+        let (memo_frame, memo_vars, memo_off) = match &slot {
+            Some(s) => {
+                let off = crate::device::remembered_off(&p.pack.id, s);
+                match crate::device::remembered_state(&p.pack.id, s) {
+                    Some((fr, vars)) => (Some(fr), vars, off),
+                    None => (None, BTreeMap::new(), off),
+                }
+            }
+            None => (None, BTreeMap::new(), false),
+        };
+        let frame_is_off = cap
+            .frame
+            .as_ref()
+            .and_then(|f| p.frames.get(f))
+            .map(|f| f.off)
+            .unwrap_or(false);
+        let cap_selected = if frame_is_off {
+            memo_off
+        } else if cap.restore.is_some() {
+            !memo_off && !memo_vars.is_empty()
+        } else {
+            match (&cap.frame, &memo_frame) {
+                (Some(f), Some(m)) => f == m,
+                _ => false,
+            }
+        };
+        let marked_title = if cap_selected {
+            format!("✓ {title}")
+        } else {
+            title.clone()
+        };
+
         // (a) 带 labels 的能力（鼠标 DPI 档位）
         if !cap.labels.is_empty() {
             let mut sorted: Vec<(&String, &String)> = cap.labels.iter().collect();
@@ -104,10 +143,10 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
         let Some(frame_name) = cap.frame.clone() else {
             if cap.restore.is_some() {
                 entries.push(Entry {
-                    title: title.clone(),
+                    title: marked_title.clone(),
                     order,
                     items: vec![(
-                        title.clone(),
+                        marked_title.clone(),
                         Action::Frame {
                             pack: pi,
                             cap: cname.clone(),
@@ -148,11 +187,22 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
                 v.sort_by_key(|(_, id)| *id);
                 v
             };
+            // 当前值：状态槽记忆优先，其次参数级记忆
+            let current = memo_vars
+                .get(&param)
+                .map(|v| *v as i64)
+                .or_else(|| crate::state::peek(&format!("{}:{}", p.pack.id, param)));
             let items = values
                 .into_iter()
                 .map(|(label, value)| {
                     let mut vars = BTreeMap::new();
                     vars.insert(param.clone(), value as u8);
+                    // 当前项打 ✓（状态槽记忆或参数级记忆）
+                    let label = if Some(value) == current {
+                        format!("✓ {label}")
+                    } else {
+                        label
+                    };
                     (
                         label,
                         Action::Frame {
@@ -180,9 +230,9 @@ pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
             vars: BTreeMap::new(),
         };
         entries.push(Entry {
-            title: title.clone(),
+            title: marked_title.clone(),
             order,
-            items: vec![(title, action)],
+            items: vec![(marked_title, action)],
             group: cap.group.clone(),
             inline: true,
         });

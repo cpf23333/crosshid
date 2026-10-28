@@ -17,6 +17,7 @@ pub mod capture;
 pub mod checksum;
 pub mod console;
 pub mod device;
+pub mod filelock;
 pub mod flow;
 pub mod guard;
 pub mod hid;

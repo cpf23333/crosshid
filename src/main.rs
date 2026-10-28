@@ -13,7 +13,7 @@ const USAGE: &str = "\
 crosshid —— 跨品牌键鼠配置工具
 
 用法:
-  crosshid verify  --pack <设备包目录> [--fixture <抓包.pcap>]...
+  crosshid verify  --pack <设备包目录> [--fixture <抓包.pcap>]... [--strict]
   crosshid replay  --pack <设备包目录> --fixture <抓包.pcap>
                    [--var k=v]... [--addr 0x0400] [--len 0x18] [--payload <hex>]
   crosshid read    --pack <设备包目录> [--cap 能力名] [--addr 0x0400] [--len 0x18]
@@ -26,6 +26,7 @@ crosshid —— 跨品牌键鼠配置工具
   crosshid action  --pack <设备包目录> --cap <能力名> [--var k=v]...
   crosshid tray [--pack <设备包目录>]...
   crosshid settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
+                    [--add-devices-dir <路径>] [--remove-devices-dir <路径>]
   crosshid reset --pack <设备包目录> --slot <状态槽>
   crosshid hidscan [--page 0xFF00]
   crosshid algos
@@ -99,7 +100,7 @@ fn parse_num(s: &str) -> Option<u32> {
 
 fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     let cleaned: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return None;
     }
     (0..cleaned.len() / 2)
@@ -116,6 +117,8 @@ fn run_settings(args: &[String]) -> ExitCode {
     let mut new_portable: Option<bool> = None;
     // Some(None) = 扫描当前数据目录；Some(Some(path)) = 扫描指定目录
     let mut do_scan: Option<Option<String>> = None;
+    let mut add_dir: Option<String> = None;
+    let mut remove_dir: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -140,6 +143,22 @@ fn run_settings(args: &[String]) -> ExitCode {
                     .cloned();
                 i += if next.is_some() { 2 } else { 1 };
                 do_scan = Some(next);
+            }
+            "--add-devices-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("--add-devices-dir 需要一个路径");
+                    return ExitCode::from(2);
+                };
+                add_dir = Some(v.clone());
+                i += 2;
+            }
+            "--remove-devices-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("--remove-devices-dir 需要一个路径");
+                    return ExitCode::from(2);
+                };
+                remove_dir = Some(v.clone());
+                i += 2;
             }
             "--portable" => {
                 match args.get(i + 1).map(|s| s.as_str()) {
@@ -174,6 +193,24 @@ fn run_settings(args: &[String]) -> ExitCode {
         println!("已写入 {}", settings::settings_path().display());
     }
 
+    if add_dir.is_some() || remove_dir.is_some() {
+        let mut st = settings::load();
+        if let Some(d) = &add_dir {
+            let d = d.trim().to_string();
+            if !st.extra_devices_dirs.iter().any(|x| x == &d) {
+                st.extra_devices_dirs.push(d);
+            }
+        }
+        if let Some(d) = &remove_dir {
+            st.extra_devices_dirs.retain(|x| x != d.trim());
+        }
+        if let Err(e) = settings::save(&st) {
+            eprintln!("✗ {e}");
+            return ExitCode::from(1);
+        }
+        println!("已更新额外设备包目录（{} 个）", st.extra_devices_dirs.len());
+    }
+
     if show {
         let sp = settings::settings_path();
         let exists = if sp.is_file() { "存在" } else { "不存在，使用默认值" };
@@ -190,6 +227,14 @@ fn run_settings(args: &[String]) -> ExitCode {
         );
         println!("备份目录  {}", settings::backup_dir().display());
         println!("状态文件  {}", settings::state_path().display());
+        let extras = settings::extra_devices_dirs();
+        if extras.is_empty() {
+            println!("额外目录  （无）");
+        } else {
+            for e in &extras {
+                println!("额外目录  {}/devices", e.display());
+            }
+        }
         if settings::pack_count() == 0 {
             println!("\n提示：把设备包放到上面「设备包」目录下（每个设备一个子目录，含 device.toml）。");
         }
@@ -244,9 +289,14 @@ fn main() -> ExitCode {
         "verify" => {
             let mut pack_dir = None;
             let mut fixtures: Vec<String> = Vec::new();
+            let mut strict = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--strict" => {
+                        strict = true;
+                        i += 1;
+                    }
                     "--pack" => {
                         pack_dir = args.get(i + 1).cloned();
                         i += 2;
@@ -267,7 +317,13 @@ fn main() -> ExitCode {
                 eprintln!("缺少 --pack <设备包目录>");
                 return ExitCode::from(2);
             };
-            ExitCode::from(verify::run(&verify::Options { pack_dir, fixtures }) as u8)
+            ExitCode::from(
+                verify::run(&verify::Options {
+                    pack_dir,
+                    fixtures,
+                    strict,
+                }) as u8,
+            )
         }
 
         "replay" => {

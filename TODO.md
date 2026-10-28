@@ -17,8 +17,8 @@
 - [x] **改目录时迁移状态**：复制旧 `state.toml` 到新目录并保留原文件（3 个单测）
 - [x] **应用后自动重启**（托盘菜单与监听线程要按新目录重建，不做热重载）
 - [x] **首次使用引导**：没有设备包时状态栏直接给出应放置的目录
-- [ ] 设置写入加锁（与 P2 #1 同一问题）
-- [ ] 便携模式（`portable = true`；字段已预留，未实现）
+- [x] 设置写入加锁（`filelock.rs`，状态/配置写入都加锁，3 个单测）
+- [x] 便携模式（`portable = true` → 数据目录在 exe 同级 `data/`；路径解析单测）
 
 ## P1 · 待真机确认（T88 灯光修复，代码已完成）
 
@@ -44,10 +44,10 @@
 | 3 | `[safety]` 字段被解析但从不读取 | `src/device.rs::run_set` | 架构缺口 #1 |
 | 4 | `run_set` 假设读应答有 4 字节状态头 | `src/device.rs::run_set` | 缺口 #2，设备包应声明 `read_prefix_len` |
 | 5 | 没有"看清楚要发什么"的手段 | `src/main.rs` | `action` 加 `--print-frame` |
-| 6 | 托盘菜单不显示当前状态 | `src/tray.rs` | 设备界面已回显；托盘菜单还没有勾选标记 |
-| 7 | 覆盖率检查只警告不失败 | `src/verify.rs` | 加 `--strict` 供 CI |
-| 8 | `replay --var` 必须是抓包里出现过的值 | `src/replay.rs` | 错误信息里提示"可用值" |
-| 9 | 数据目录只能用**一个** | `src/settings.rs` | 要不要支持多目录（工作区概念）待定 |
+| 6 | ~~托盘菜单不显示当前状态~~ | `src/tray.rs` | 已用状态槽记忆打 ✓（`crosshid menu` 可断言） |
+| 7 | ~~覆盖率只警告~~ | `src/verify.rs` | 已加 `--strict`（覆盖率不足即失败） |
+| 8 | ~~replay 缺参数提示~~ | `src/replay.rs` | 已列出抓包里该参数出现过的值 |
+| 9 | ~~数据目录只能一个~~ | `src/settings.rs` | 已支持 `extra_devices_dirs`（`settings --add-devices-dir`） |
 | 10 | 安装版首次启动没有可直接点的入口 | `crates/gui` | 归到 P0 首次启动引导 |
 
 ---
@@ -85,6 +85,13 @@
 ---
 
 ## 已完成（近期）
+
+- [x] **离线工程化**：clippy 零 warning（10 项 lint 修完）、`.github/workflows/ci.yml`、
+      `verify --strict`、`replay` 缺参数时列出可用值
+- [x] **并发安全**：`filelock.rs`（原子创建 + 超时 + 陈旧锁抢占）；state/settings 写入加锁
+- [x] **便携模式**：`portable = true` → 数据目录在 exe 同级 `data/`，优先级 单测覆盖
+- [x] **托盘状态标记**：菜单用状态槽记忆打 ✓（灯效/亮度/开关）
+- [x] **多设备包目录**：`settings --add-devices-dir`，发现逻辑合并去重
 
 - [x] **`readable` 落到应用与校验收**：只写设备禁止声明读能力（`verify` 拦截）；
       设备界面改用 `dev_info` 生成文案；扫描/设置页校验列表标注 只写/可回读

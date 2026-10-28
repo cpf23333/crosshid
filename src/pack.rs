@@ -375,12 +375,13 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
 
     // 写能力必须声明授权偏移（否则写闸门无从执行）
     for (name, cap) in &p.capabilities {
-        if cap.kind == "write" || cap.kind == "read_write" {
-            if cap.allowed_offsets.is_empty() && cap.frame.is_none() {
-                errs.push(format!(
-                    "capabilities.{name} 是写能力，但没有 allowed_offsets（写闸门无法执行）"
-                ));
-            }
+        if (cap.kind == "write" || cap.kind == "read_write")
+            && cap.allowed_offsets.is_empty()
+            && cap.frame.is_none()
+        {
+            errs.push(format!(
+                "capabilities.{name} 是写能力，但没有 allowed_offsets（写闸门无法执行）"
+            ));
         }
     }
     // frame 名称引用必须存在
@@ -477,21 +478,44 @@ pub fn discover_dirs() -> Vec<String> {
 
 /// 同 [`discover_dirs`]，额外返回来源目录（供界面显示"这次读的是哪"）。
 pub fn discover_dirs_verbose() -> (Vec<String>, String) {
-    let base = crate::settings::devices_dir();
-    let hint = base.to_string_lossy().to_string();
-    let Ok(rd) = std::fs::read_dir(&base) else {
-        return (Vec::new(), hint);
-    };
-    let mut found: Vec<String> = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.join("device.toml").is_file() {
-            if let Some(s) = p.to_str() {
-                found.push(s.to_string());
+    /// 扫一个根目录下的 `devices/`
+    fn scan(base: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(base) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.join("device.toml").is_file() {
+                if let Some(s) = p.to_str() {
+                    out.push(s.to_string());
+                }
             }
         }
     }
+
+    let main = crate::settings::devices_dir();
+    let mut found: Vec<String> = Vec::new();
+    let mut bases = vec![main.clone()];
+    bases.extend(
+        crate::settings::extra_devices_dirs()
+            .into_iter()
+            .map(|root| root.join("devices")),
+    );
+    for base in &bases {
+        scan(base, &mut found);
+    }
     found.sort();
+    found.dedup();
+
+    let hint = if bases.len() > 1 {
+        format!(
+            "{}（另有 {} 个额外设备包目录）",
+            main.to_string_lossy(),
+            bases.len() - 1
+        )
+    } else {
+        main.to_string_lossy().to_string()
+    };
     (found, hint)
 }
 

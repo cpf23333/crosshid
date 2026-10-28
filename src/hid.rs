@@ -32,7 +32,7 @@ pub enum RecvMode {
 }
 
 impl RecvMode {
-    pub fn from_str(s: &str) -> RecvMode {
+    pub fn parse(s: &str) -> RecvMode {
         if s.eq_ignore_ascii_case("interrupt") {
             RecvMode::Interrupt
         } else {
@@ -62,7 +62,7 @@ impl HidTransport {
         let frame_len = win.frame_len.unwrap_or(0);
         let usage = win.usage.map(|v| v as u16);
         let api_prefix = win.api_prefix.map(|v| v as u8);
-        let mode = RecvMode::from_str(win.recv_mode.as_deref().unwrap_or("control"));
+        let mode = RecvMode::parse(win.recv_mode.as_deref().unwrap_or("control"));
         let read_len = frame_len + usize::from(api_prefix.is_some());
 
         let api = HidApi::new().map_err(|e| format!("hidapi 初始化失败: {e}"))?;
@@ -146,13 +146,6 @@ impl HidTransport {
         }
     }
 
-    fn strip_prefix(&self, buf: Vec<u8>) -> Vec<u8> {
-        if self.api_prefix.is_some() && !buf.is_empty() {
-            buf[1..].to_vec()
-        } else {
-            buf
-        }
-    }
 }
 
 impl Transport for HidTransport {

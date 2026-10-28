@@ -30,6 +30,10 @@ pub struct Settings {
     /// 预留：配置与数据都放 exe 同级（暂未实现，仅解析）
     #[serde(default)]
     pub portable: bool,
+    /// 额外的设备包目录（每个目录下同样按 `<根>/devices/<pack>` 组织）。
+    /// 用于"工作区"：内置设备库 + 自己改的包可以分开放。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_devices_dirs: Vec<String>,
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -74,23 +78,47 @@ pub fn save(s: &Settings) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let text = toml::to_string(s).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let _lock = crate::filelock::FileLock::acquire(&path, std::time::Duration::from_millis(500)).ok();
     std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
 }
 
-/// 当前数据目录（环境变量 → settings.toml → 默认）。
-pub fn data_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("CROSSHID_DATA_DIR") {
+/// 数据目录解析（纯函数，便于单测）：
+/// 环境变量 `CROSSHID_DATA_DIR` → `settings.data_dir` → 便携模式（exe 同级 `data/`）→ 默认。
+pub(crate) fn resolve_data_dir(
+    env: Option<&str>,
+    s: &Settings,
+    exe_dir_path: Option<&std::path::Path>,
+    default: &std::path::Path,
+) -> PathBuf {
+    if let Some(v) = env {
         let t = v.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
         }
     }
-    if let Some(d) = load().data_dir {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d.trim());
+    if let Some(d) = &s.data_dir {
+        let t = d.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
         }
     }
-    default_data_dir()
+    if s.portable {
+        if let Some(dir) = exe_dir_path {
+            return dir.join("data");
+        }
+    }
+    default.to_path_buf()
+}
+
+/// 当前数据目录（环境变量 → settings.toml → 便携模式 → 默认）。
+pub fn data_dir() -> PathBuf {
+    let env = std::env::var("CROSSHID_DATA_DIR").ok();
+    resolve_data_dir(
+        env.as_deref(),
+        &load(),
+        exe_dir().as_deref(),
+        &default_data_dir(),
+    )
 }
 
 /// 数据目录里放设备包的位置。
@@ -125,12 +153,27 @@ pub fn data_dir_source() -> &'static str {
     }
     let path = settings_path();
     if path.is_file() {
-        if load().data_dir.map(|d| !d.trim().is_empty()).unwrap_or(false) {
+        let s = load();
+        if s.data_dir.map(|d| !d.trim().is_empty()).unwrap_or(false) {
             return "settings.toml";
+        }
+        if s.portable {
+            return "便携模式（exe 同级 data/）";
         }
         return "默认值（settings.toml 未设置 data_dir）";
     }
     "默认值（没有 settings.toml）"
+}
+
+/// 额外设备包根目录（过滤空串）。
+pub fn extra_devices_dirs() -> Vec<PathBuf> {
+    load()
+        .extra_devices_dirs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// 现有设备包数量（只数目录里带 device.toml 的子目录）。
@@ -223,4 +266,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
     }
+
+
+    fn tmp_settings(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let run = std::env::temp_dir().join(format!("crosshid-settings-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&run);
+        let exe = run.join("app");
+        std::fs::create_dir_all(&exe).unwrap();
+        let default = run.join("appdata").join("crosshid");
+        (exe, default)
+    }
+
+    /// 优先级：环境变量 > settings.data_dir > 便携模式 > 默认。
+    #[test]
+    fn resolve_data_dir_precedence() {
+        let (exe, default) = tmp_settings("prec");
+        let mut s = Settings::default();
+
+        assert_eq!(
+            resolve_data_dir(None, &s, Some(&exe), &default),
+            default,
+            "什么都没配 → 默认"
+        );
+
+        s.portable = true;
+        assert_eq!(
+            resolve_data_dir(None, &s, Some(&exe), &default),
+            exe.join("data"),
+            "便携模式 → exe 同级 data/"
+        );
+
+        s.data_dir = Some("D:/chosen".into());
+        assert_eq!(
+            resolve_data_dir(None, &s, Some(&exe), &default),
+            std::path::PathBuf::from("D:/chosen"),
+            "显式 data_dir 覆盖便携模式"
+        );
+
+        assert_eq!(
+            resolve_data_dir(Some(" D:/from-env "), &s, Some(&exe), &default),
+            std::path::PathBuf::from("D:/from-env"),
+            "环境变量优先级最高"
+        );
+
+        let _ = std::fs::remove_dir_all(default.parent().unwrap());
+    }
+
+    /// 环境变量为空字符串视为没设置。
+    #[test]
+    fn empty_env_is_ignored() {
+        let (exe, default) = tmp_settings("emptyenv");
+        let s = Settings::default();
+        assert_eq!(
+            resolve_data_dir(Some("   "), &s, Some(&exe), &default),
+            default
+        );
+        let _ = std::fs::remove_dir_all(default.parent().unwrap());
+    }
+
 }

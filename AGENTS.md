@@ -99,6 +99,8 @@ pwsh tools/sync-devices.ps1
 crosshid settings
 crosshid settings --scan [目录]
 crosshid settings --data-dir <路径>
+# 多设备包目录（工作区）
+crosshid settings --add-devices-dir <根> / --remove-devices-dir <根>
 # 把设备包声明的初始状态发给设备（显式操作，不会自动执行）
 crosshid reset --pack devices/langtu.t88 --slot light
 
@@ -128,7 +130,8 @@ pwsh tools/build-installer.ps1
 | 引擎（`src/wire.rs` `flow.rs` `checksum.rs`） | 两个设备的 `verify` + `replay` 全绿 |
 | 传输层（`src/hid.rs` `transport.rs`） | 真机读写（离线测试**测不到**传输问题） |
 | 写闸门（`src/guard.rs`） | `guard-selftest` 9/9 + 真机写入 |
-| 状态槽 / 记忆逻辑（`device.rs` `state.rs`） | `cargo test --lib`（10 个用例）+ 真机每一步对照 `state.toml` |
+| 状态槽 / 记忆逻辑（`device.rs` `state.rs`） | `cargo test --lib`（27 个用例）+ 真机每一步对照 `state.toml` |
+| 代码质量 | `cargo clippy --all-targets -- -D warnings`（当前零 warning）|
 | 数据目录 / 打包（`settings.rs` `tauri.conf.json` `tools/*.ps1`） | `crosshid settings` 三个路径正确 + 构建后 `target/` 里**不应出现** `devices/` |
 | GUI（`crates/gui/`） | 启动冒烟 + 设备界面嵌入 + 截图确认（`PrintWindow`） |
 | 打包配置 | 重新构建安装包并**实际安装**验证目录结构 |

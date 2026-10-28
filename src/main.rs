@@ -28,6 +28,8 @@ crosshid —— 跨品牌键鼠配置工具
   crosshid settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
                     [--add-devices-dir <路径>] [--remove-devices-dir <路径>]
   crosshid reset --pack <设备包目录> --slot <状态槽>
+  crosshid restore --pack <设备包目录> --cap <能力名> [--yes]
+  crosshid lock --check [--devices <设备包目录>]
   crosshid hidscan [--page 0xFF00]
   crosshid algos
 
@@ -36,6 +38,8 @@ crosshid —— 跨品牌键鼠配置工具
   replay    用抓包回放，跑设备包的流程——验证引擎行为与官方驱动一致
   settings  查看/修改数据目录（设备包、状态、备份都在它下面）
   reset     把设备包的初始状态（[initial.<slot>]）发给设备——用户显式重置
+  restore   把 <数据目录>/backup 里的备份载荷写回设备（回滚）
+  lock      校验 devices.lock 与实际设备包是否一致（可复现构建）
   algos     列出内置校验和算法
 
 数据目录:
@@ -608,6 +612,90 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        "lock" => {
+            let mut check = false;
+            let mut devices: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--check" => {
+                        check = true;
+                        i += 1;
+                    }
+                    "--devices" => {
+                        devices = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            if !check {
+                eprintln!("用法: crosshid lock --check [--devices <设备包目录>]");
+                return ExitCode::from(2);
+            }
+            let dir = devices.unwrap_or_else(|| {
+                crosshid::settings::devices_dir().to_string_lossy().to_string()
+            });
+            match build::check_lock(std::path::Path::new(&dir)) {
+                Ok(problems) if problems.is_empty() => {
+                    println!("✓ devices.lock 与设备包一致（{dir}）");
+                    ExitCode::SUCCESS
+                }
+                Ok(problems) => {
+                    println!("✗ 发现 {} 处不一致:", problems.len());
+                    for p in problems {
+                        println!("    {p}");
+                    }
+                    ExitCode::from(1)
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        "restore" => {
+            let mut pack_dir = None;
+            let mut cap = None;
+            let mut yes = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--cap" => {
+                        cap = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(pack_dir), Some(cap)) = (pack_dir, cap) else {
+                eprintln!("用法: crosshid restore --pack <设备包目录> --cap <能力名> [--yes]");
+                return ExitCode::from(2);
+            };
+            ExitCode::from(
+                device::run_restore(&device::RestoreOptions {
+                    pack_dir,
+                    cap,
+                    yes,
+                }) as u8,
+            )
+        }
+
         "reset" => {
             let mut pack_dir = None;
             let mut slot = None;

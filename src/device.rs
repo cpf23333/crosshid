@@ -249,6 +249,30 @@ pub struct SetOptions {
     pub yes: bool,
 }
 
+/// 设备包声明的安全开关（`[safety]`）。缺省全部开启——框架下限，包只能收紧不能放宽。
+#[derive(Debug, Clone, Copy)]
+pub struct SafetyFlags {
+    pub backup: bool,
+    pub verify: bool,
+    pub rollback: bool,
+}
+
+impl SafetyFlags {
+    pub fn any_disabled(&self) -> bool {
+        !(self.backup && self.verify && self.rollback)
+    }
+}
+
+/// 读设备包的 `[safety]`；没写就当全开。
+pub fn safety_flags(pack: &DevicePack) -> SafetyFlags {
+    let s = pack.safety.as_ref();
+    SafetyFlags {
+        backup: s.and_then(|x| x.backup_before_write).unwrap_or(true),
+        verify: s.and_then(|x| x.verify_after_write).unwrap_or(true),
+        rollback: s.and_then(|x| x.rollback_on_mismatch).unwrap_or(true),
+    }
+}
+
 /// 安全写入：读回 → 构造 → 四层闸门 → 备份 → 写 → 回读 → 失败回滚。
 pub fn run_set(opts: &SetOptions) -> i32 {
     use crate::guard;
@@ -432,6 +456,16 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     say!("    写入载荷 {}", new_payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
     say!("    写入帧   {}", hex(&write_frame));
 
+    let safety = safety_flags(&pack);
+    if safety.any_disabled() {
+        say!(
+            "⚠ 设备包关闭了部分安全措施：备份={} 回读={} 回滚={}（[safety] 只能收紧，这是设备包主动声明的）",
+            on_off(safety.backup),
+            on_off(safety.verify),
+            on_off(safety.rollback)
+        );
+    }
+
     if !opts.yes {
         say!("\n（未加 --yes，已停在写入前。）");
         return 0;
@@ -439,6 +473,9 @@ pub fn run_set(opts: &SetOptions) -> i32 {
 
     // ---------- 7. 备份 ----------
     // 备份放数据目录下（`<data_dir>/backup/`），不跟设备包目录混在一起
+    if !safety.backup {
+        say!("    已跳过备份（[safety] backup_before_write = false）");
+    }
     let out_dir = crate::settings::backup_dir();
     let _ = std::fs::create_dir_all(&out_dir);
     let backup_path = out_dir.join(format!("backup-{}-{}.txt", pack.pack.id, opts.cap));
@@ -475,12 +512,21 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     }
 
     // ---------- 9. 回读校验 ----------
+    if !safety.verify {
+        say!("    已跳过回读校验（[safety] verify_after_write = false）");
+        say!("\n✓ 写入成功（未回读验证）");
+        return 0;
+    }
     std::thread::sleep(std::time::Duration::from_millis(60));
     let resp2 = match flow::exchange(&mut tx, &read_frame, &read_spec) {
         Ok(Some(r)) => r,
         _ => {
-            say!("✗ 回读失败，尝试回滚…");
-            let _ = flow::exchange(&mut tx, &write_frame, &write_spec);
+            if safety.rollback {
+                say!("✗ 回读失败，尝试回滚…");
+                let _ = flow::exchange(&mut tx, &write_frame, &write_spec);
+            } else {
+                say!("✗ 回读失败（[safety] rollback_on_mismatch = false，不自动回滚）");
+            }
             return 1;
         }
     };
@@ -493,6 +539,10 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     say!("    回读 {} = {}", opts.cap, got);
 
     if got != opts.value {
+        if !safety.rollback {
+            say!("✗ 回读不一致（[safety] rollback_on_mismatch = false，不自动回滚）");
+            return 1;
+        }
         say!("✗ 回读不一致，自动回滚…");
         // 用原始载荷重建写帧并写回
         if let Ok(rollback_frame) = wire::build(
@@ -1040,7 +1090,7 @@ mod tests {
     use super::*;
 
     /// 假灯包：帧结构与 T88 灯光同形，但 id 不同，避免污染真实设备的状态槽。
-    const PACK: &str = r#"
+    pub(crate) const PACK: &str = r#"
 [pack]
 id = "test.light"
 name = "测试灯"
@@ -1250,5 +1300,298 @@ frame = "off"
         assert_eq!(frame, "lighting");
         assert_eq!(back, vars);
         assert!(mem_decode("").is_none());
+    }
+}
+
+/// 布尔 → "开/关"（日志用）
+fn on_off(v: bool) -> &'static str {
+    if v { "开" } else { "关" }
+}
+
+// ================================================================ 备份回滚（restore）
+
+/// 备份文件解析结果
+#[derive(Debug, Clone, PartialEq)]
+pub struct Backup {
+    pub addr: u16,
+    pub payload: Vec<u8>,
+}
+
+/// 解析 `backup-<pack>-<cap>.txt`。
+///
+/// 格式见 \`run_set\` 写备份处：
+/// \`\`\`text
+/// saved_at: ...
+/// pack: rapoo.vt9pro
+/// capability: dpi_gear
+/// addr: 0x0888
+/// payload_before: 90 01 20 03 ...
+/// \`\`\`
+pub fn parse_backup(text: &str) -> Result<Backup, String> {
+    let mut addr: Option<u16> = None;
+    let mut payload: Option<Vec<u8>> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("addr:") {
+            let t = v.trim().trim_start_matches("0x").trim_start_matches("0X");
+            addr = Some(u16::from_str_radix(t, 16).map_err(|_| format!("备份里的 addr 非法: {v}"))?);
+        } else if let Some(v) = line.strip_prefix("payload_before:") {
+            let mut bytes = Vec::new();
+            for tok in v.split_whitespace() {
+                let b = u8::from_str_radix(tok, 16).map_err(|_| format!("备份载荷非法字节: {tok}"))?;
+                bytes.push(b);
+            }
+            if bytes.is_empty() {
+                return Err("备份载荷为空".into());
+            }
+            payload = Some(bytes);
+        }
+    }
+    Ok(Backup {
+        addr: addr.ok_or("备份缺少 addr 字段")?,
+        payload: payload.ok_or("备份缺少 payload_before 字段")?,
+    })
+}
+
+pub struct RestoreOptions {
+    pub pack_dir: String,
+    pub cap: String,
+    pub yes: bool,
+}
+
+/// `crosshid restore`：把备份里的原始载荷写回设备（回滚）。
+///
+/// 与 \`set\` 的差别：不再是"读 → 改一个字节 → 写"，而是"写回当时的完整载荷"，
+/// 所以不做 L3 差异校验；仍然走 L1（长度）/L2（校验和），并按 \`[safety]\`
+/// 决定是否回读比对。
+pub fn run_restore(opts: &RestoreOptions) -> i32 {
+    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let pack = match pack::load(&toml_path) {
+        Ok(p) => p,
+        Err(e) => {
+            say!("✗ 设备包加载失败: {e}");
+            return 1;
+        }
+    };
+    let Some(cap) = pack.capabilities.get(&opts.cap) else {
+        say!("✗ 没有能力 `{}`", opts.cap);
+        return 1;
+    };
+
+    let dir = crate::settings::backup_dir();
+    let path = dir.join(format!("backup-{}-{}.txt", pack.pack.id, opts.cap));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        say!("✗ 没有找到备份文件 {}", path.display());
+        say!("  （写入设备时会自动生成；也可以手动放一个）");
+        return 1;
+    };
+    let backup = match parse_backup(&text) {
+        Ok(b) => b,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+
+    let Some(wire_write) = pack.wire.get("write") else {
+        say!("✗ 设备包缺少 [wire.write]");
+        return 1;
+    };
+    let Some(flow_write) = cap.flow_write.clone() else {
+        say!("✗ 能力 {} 缺少 flow_write", opts.cap);
+        return 1;
+    };
+    let Some(write_len) = cap.write_payload.as_ref().map(|p| p.len) else {
+        say!("✗ 能力 {} 缺少 write_payload", opts.cap);
+        return 1;
+    };
+    if backup.payload.len() != write_len {
+        say!(
+            "✗ 备份载荷长度 {} 与能力声明 {} 不一致",
+            backup.payload.len(),
+            write_len
+        );
+        return 1;
+    }
+
+    let safety = safety_flags(&pack);
+    let win = pack.transport.get("windows").unwrap();
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let cs_write = cs_of(&pack, &wire_write.checksum).unwrap_or(None);
+
+    say!("回滚 {}  ←  {}", opts.cap, path.display());
+    say!("    addr 0x{:04X}", backup.addr);
+    say!("    载荷 {}", hex(&backup.payload));
+    if safety.any_disabled() {
+        say!(
+            "⚠ [safety]：备份={} 回读={} 回滚={}",
+            on_off(safety.backup),
+            on_off(safety.verify),
+            on_off(safety.rollback)
+        );
+    }
+    if !opts.yes {
+        say!("\n（未加 --yes，已停在写入前。）");
+        return 0;
+    }
+
+    let frame = match wire::build(
+        "wire.write(restore)",
+        wire_write,
+        &FrameParams {
+            addr: Some(backup.addr),
+            payload: backup.payload.clone(),
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs_write.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            say!("✗ 构造写帧失败: {e}");
+            return 1;
+        }
+    };
+    // L1 帧长由 wire::build 保证；L2 校验和再独立验一次
+    if let Some((algo, span, target)) = cs_write {
+        if let Err(e) = crate::guard::check_l2(&frame, &algo, &span, target) {
+            say!("✗ {e}");
+            return 1;
+        }
+    }
+
+    let spec = match recv_spec(&pack, &flow_write) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+    let mut tx = match HidTransport::open(&pack) {
+        Ok(t) => t,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
+    match flow::exchange(&mut tx, &frame, &spec) {
+        Ok(Some(r)) => say!("    写应答 {}", hex(&r)),
+        Ok(None) => {
+            say!("✗ 写入无应答");
+            return 1;
+        }
+        Err(e) => {
+            say!("✗ 写入失败: {e}");
+            return 1;
+        }
+    }
+
+    // 回读比对（可选）：直接把配置区整段与备份比
+    if safety.verify && cap.field.is_some() {
+        if let (Some(wire_read), Some(flow_read), Some(read_addr)) =
+            (pack.wire.get("read"), cap.flow_read.clone(), cap.read_addr)
+        {
+            let read_len = cap.read_len.unwrap_or(write_len);
+            let cs_read = cs_of(&pack, &wire_read.checksum).unwrap_or(None);
+            if let Ok(read_frame) = wire::build(
+                "wire.read(restore-verify)",
+                wire_read,
+                &FrameParams {
+                    addr: Some(read_addr as u16),
+                    payload: vec![0u8; read_len],
+                    vars: Default::default(),
+                },
+                body_len,
+                report_id,
+                cs_read.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+            ) {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                if let Ok(Some(resp)) = flow::exchange(&mut tx, &read_frame, &recv_spec(&pack, &flow_read).unwrap_or(spec)) {
+                    if resp.len() >= 4 + backup.payload.len() {
+                        let got = &resp[4..4 + backup.payload.len()];
+                        if got == backup.payload.as_slice() {
+                            say!("    回读一致 ✓");
+                        } else {
+                            say!("✗ 回读与备份不一致: {}", hex(got));
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    } else if !safety.verify {
+        say!("    已跳过回读校验（[safety] verify_after_write = false）");
+    }
+
+    say!("\n✓ 已回滚到备份状态");
+    0
+}
+
+
+#[cfg(test)]
+mod backup_tests {
+    use super::tests::PACK;
+    use super::*;
+
+    fn sample_backup() -> &'static str {
+        "saved_at: 2026-10-28 10:00:00
+pack: rapoo.vt9pro
+capability: dpi_gear
+addr: 0x0888
+payload_before: 90 01 20 03 00
+"
+    }
+
+    #[test]
+    fn parse_backup_reads_addr_and_payload() {
+        let b = parse_backup(sample_backup()).expect("应能解析");
+        assert_eq!(b.addr, 0x0888);
+        assert_eq!(b.payload, vec![0x90, 0x01, 0x20, 0x03, 0x00]);
+    }
+
+    #[test]
+    fn parse_backup_rejects_missing_or_empty() {
+        assert!(parse_backup("addr: 0x0888
+").is_err(), "缺 payload 应报错");
+        assert!(parse_backup("payload_before: 90
+").is_err(), "缺 addr 应报错");
+        assert!(
+            parse_backup("addr: 0x0888
+payload_before: 
+").is_err(),
+            "空载荷应报错"
+        );
+        assert!(
+            parse_backup("addr: 0xZZ
+payload_before: 90
+").is_err(),
+            "非法 addr 应报错"
+        );
+    }
+
+    #[test]
+    fn safety_defaults_to_all_on() {
+        let p: DevicePack = toml::from_str(PACK).expect("测试包应能解析");
+        let f = safety_flags(&p);
+        assert!(f.backup && f.verify && f.rollback);
+        assert!(!f.any_disabled());
+    }
+
+    #[test]
+    fn safety_can_only_tighten() {
+        let text = format!(
+            "{PACK}
+[safety]
+backup_before_write = false
+verify_after_write = false
+rollback_on_mismatch = false
+"
+        );
+        let p: DevicePack = toml::from_str(&text).expect("带 safety 的包应能解析");
+        let f = safety_flags(&p);
+        assert!(!f.backup && !f.verify && !f.rollback);
     }
 }

@@ -45,6 +45,110 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// FNV-1a 64 位（只用于"同一份 device.toml 是否变了"，不是安全哈希）
+fn hash64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 设备库源码的 git HEAD（不是 git 仓库/没装 git 时返回 None）
+fn git_head(repo: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() || s.contains(' ') {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// 生成/更新 `<out>/devices.lock`：记录设备库 commit 与每个包的版本/哈希。
+///
+/// 目的：让"容器 + 设备包"的组合可复现——出了问题能查出当时用的是哪个 commit、
+/// 哪个版本的包；也让 `build` 能在包被手改后被发现。
+pub fn write_lock(src: &Path, out: &Path, entries: &[(String, String, String)]) -> Result<PathBuf, String> {
+    let path = out.join("devices.lock");
+    let mut text = String::from("# 由 crosshid build 生成，用来锁定设备包版本；不要手改。\n");
+    text.push_str("schema = 1\n");
+    if let Some(h) = git_head(src) {
+        text.push_str(&format!("devices_repo_commit = \"{h}\"\n"));
+    }
+    text.push_str(&format!(
+        "devices_dir = \"{}\"\n",
+        out.to_string_lossy().replace('\\', "/")
+    ));
+    for (id, version, hash) in entries {
+        text.push_str(&format!(
+            "\n[pack.\"{id}\"]\nversion = \"{version}\"\nhash64 = \"{hash}\"\n"
+        ));
+    }
+    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// 校验 `<out>/devices.lock` 与实际包是否一致（`crosshid lock --check`）。
+pub fn check_lock(out: &Path) -> Result<Vec<String>, String> {
+    let path = out.join("devices.lock");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取 {} 失败: {e}（先跑一次 crosshid build）", path.display()))?;
+
+    let mut problems = Vec::new();
+    let mut current: Option<String> = None;
+    let mut expect: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("[pack.\"") {
+            if let Some(id) = rest.strip_suffix("\"]") {
+                current = Some(id.to_string());
+                expect.entry(id.to_string()).or_insert((String::new(), String::new()));
+            }
+        } else if line.starts_with("version = ") {
+            if let Some(id) = &current {
+                let v = line.trim_start_matches("version = ").trim_matches('"').to_string();
+                if let Some(e) = expect.get_mut(id) {
+                    e.0 = v;
+                }
+            }
+        } else if line.starts_with("hash64 = ") {
+            if let Some(id) = &current {
+                let v = line.trim_start_matches("hash64 = ").trim_matches('"').to_string();
+                if let Some(e) = expect.get_mut(id) {
+                    e.1 = v;
+                }
+            }
+        }
+    }
+
+    for (id, (version, hash)) in &expect {
+        let toml = out.join(id).join("device.toml");
+        let Ok(bytes) = std::fs::read(&toml) else {
+            problems.push(format!("{id}: 锁里有，但 {} 不存在", toml.display()));
+            continue;
+        };
+        let actual = format!("{:016x}", hash64(&bytes));
+        if &actual != hash {
+            problems.push(format!(
+                "{id}: device.toml 与锁不一致（锁 {hash}，实际 {actual}；版本 {version}）"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
 pub fn run(opts: &Options) -> i32 {
     let src = PathBuf::from(&opts.src);
     let out = PathBuf::from(&opts.out);
@@ -55,6 +159,8 @@ pub fn run(opts: &Options) -> i32 {
 
     println!("设备库源码  {}", src.display());
     println!("输出目录    {}", out.display());
+
+    let mut lock_entries: Vec<(String, String, String)> = Vec::new();
 
     let rd = match std::fs::read_dir(&src) {
         Ok(r) => r,
@@ -150,7 +256,21 @@ pub fn run(opts: &Options) -> i32 {
                 format!("附带: {}", extras.join(", "))
             }
         );
+        // 记录锁条目：包 id / 版本 / device.toml 哈希
+        let toml_bytes = std::fs::read(&toml).unwrap_or_default();
+        lock_entries.push((
+            pack.pack.id.clone(),
+            pack.pack.version.clone().unwrap_or_default(),
+            format!("{:016x}", hash64(&toml_bytes)),
+        ));
         built += 1;
+    }
+
+    if failed == 0 {
+        match write_lock(&src, &out, &lock_entries) {
+            Ok(p) => println!("  锁文件    {}", p.display()),
+            Err(e) => println!("  ! 写锁文件失败: {e}"),
+        }
     }
 
     println!("\n构建完成: {built} 成功, {failed} 失败");

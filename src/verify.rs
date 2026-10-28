@@ -100,6 +100,15 @@ pub fn run(opts: &Options) -> i32 {
     let errs = pack::validate(&pack);
     if errs.is_empty() {
         println!("  ✓ schema 校验通过");
+        let safety = crate::device::safety_flags(&pack);
+        if safety.any_disabled() {
+            println!(
+                "  ⚠ 设备包关闭了部分安全措施：备份={} 回读={} 回滚={}（L0-L2 始终强制）",
+                if safety.backup { "开" } else { "关" },
+                if safety.verify { "开" } else { "关" },
+                if safety.rollback { "开" } else { "关" }
+            );
+        }
     } else {
         println!("  ✗ schema 校验失败:");
         for e in &errs {

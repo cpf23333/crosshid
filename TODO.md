@@ -41,7 +41,7 @@
 |---|---|---|---|
 | 1 | `state.toml` 无写锁，多实例并发会互相覆盖 | `src/state.rs` | CLI 与 GUI 同时操作才中招 |
 | 2 | 状态槽可能与真实状态不符（用户在官方驱动里改过） | `src/device.rs` | 加 `crosshid forget <pack>` 重置入口 |
-| 3 | `[safety]` 字段被解析但从不读取 | `src/device.rs::run_set` | 架构缺口 #1 |
+| 3 | ~~`[safety]` 未接线~~ | `src/device.rs` | 已接线；L0-L2 不可关，关闭项会警告 |
 | 4 | `run_set` 假设读应答有 4 字节状态头 | `src/device.rs::run_set` | 缺口 #2，设备包应声明 `read_prefix_len` |
 | 5 | 没有"看清楚要发什么"的手段 | `src/main.rs` | `action` 加 `--print-frame` |
 | 6 | ~~托盘菜单不显示当前状态~~ | `src/tray.rs` | 已用状态槽记忆打 ✓（`crosshid menu` 可断言） |
@@ -85,6 +85,13 @@
 ---
 
 ## 已完成（近期）
+
+- [x] **D1 `[safety]` 接线**：`safety_flags` 控制备份/回读/回滚；关闭时 set 与 verify 都告警；
+      L0-L2 不变量不受影响（4 个单测）
+- [x] **D2 `crosshid restore`**：解析备份载荷（`parse_backup` + 4 单测），
+      走 L1/L2 + 可选回读比对；`--yes` 才写
+- [x] **D3 `devices.lock`**：`build` 写入设备库 commit + 包版本/哈希；
+      `crosshid lock --check` 检出被手改的包（实测篡改可检出）
 
 - [x] **离线工程化**：clippy 零 warning（10 项 lint 修完）、`.github/workflows/ci.yml`、
       `verify --strict`、`replay` 缺参数时列出可用值

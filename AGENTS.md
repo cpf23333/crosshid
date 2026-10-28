@@ -103,6 +103,9 @@ crosshid settings --data-dir <路径>
 crosshid settings --add-devices-dir <根> / --remove-devices-dir <根>
 # 把设备包声明的初始状态发给设备（显式操作，不会自动执行）
 crosshid reset --pack devices/langtu.t88 --slot light
+# 回滚（先不加 --yes 预览）与设备包一致性校验
+crosshid restore --pack devices/rapoo.vt9pro --cap dpi_gear
+crosshid lock --check --devices devices
 
 # 全量离线回归（不需要硬件）
 crosshid verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap

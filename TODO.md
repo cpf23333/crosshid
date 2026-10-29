@@ -70,10 +70,48 @@
 - [ ] T88 未知字节：`byte10` / `byte13` 含义未确认（`byte13=03` 疑似速度）
 - [ ] Rapoo 能力扩展：回报率、按键映射、灯效（目前只有 DPI/电量/监听）
 - [ ] 第三个设备（换品牌再验证方法论）
+- [ ] **手柄**：等 T88 按键帧解出、`table` 原语拿到真机验证后，先选一款有 HID 配置面的
+      （Switch Pro / 8BitDo）验证；XInput 纯输入设备（无配置面）不需要支持
 
 ---
 
-## P5 · 文档
+## P5 · 蓝牙（三模）——待实测与后续
+
+> 传输维度的**代码已就位**（`[match] bus` / `[transport.*] buses` / `hidscan --bus` /
+> 设备界面连接提示），但"蓝牙下能不能配置、怎么配"取决于设备事实。
+> 下面按顺序做，**前两项没有结果之前不要改 schema**。
+
+- [ ] **① 实测 BT 下的 HID 枚举**（需把设备切到蓝牙）
+  ```powershell
+  crosshid hidscan --bus bluetooth
+  ```
+  记录：VID/PID 是否变化、product string、暴露哪些 collection（是否还有 0xFF60/0xFF59、
+  usage 0x61）、interface_number 与端点是否与 USB 相同。
+  结果决定 `[match] bus` 和 `[transport.windows] buses` 怎么写；PID 若变了，`pid = [...]` 要加一项。
+- [ ] **② 判定 BT 下配置通道是否存在**
+  - 能打开厂商 collection：试 `crosshid read --cap …` / `action`，能通就补 BT 实测记录；
+  - 打不到：设备包声明 `buses = ["usb"]`，界面明确提示"蓝牙模式不支持配置，请切到 2.4G/有线"；
+  - 配置只在 **BLE GATT 自定义服务**里（不在 HID report）：当前 hidapi 路径打不到，
+    需要 BLE GATT 客户端（如 btleplug）——属于新传输实现，**先探测再决定，别提前引依赖**。
+- [ ] **③ 按传输区分 transport 参数（条件触发）**
+  若同一设备 USB 与 BT 的 `frame_len` / `report_id` / `recv_mode` / 接口号不同，
+  单份 `[transport.windows]` 就不够，需要扩展为 `[transport.windows.usb]` /
+  `[transport.windows.bluetooth]`。涉及 `hid::open`、`verify`/`replay` 选 frame_len、
+  `hidscan` 展示——**先有 ① 的实测数据再动 schema**。
+- [ ] **④ 切换传输后的状态记忆**
+  现在状态槽按 pack id 记。需实测：切到 BT 改一个值、切回 USB 后是否复位？
+  若两种模式状态独立，要考虑 `mem:<pack>:<bus>:…` 或按"设备实例"记录，
+  否则会出现"回显与真实设备不一致"（就是 §30/§33 修过的那类问题）。
+- [ ] **⑤ BT 的抓包与验证链**
+  - Linux：`btmon` / btsnoop → 新增 `crosshid btlog` 解析器，`verify`/`replay` 才能覆盖 BT；
+  - Windows：没有公开的 BLE 抓包，只能"真机读写 + 文档标注"；
+  - 结论：BT 的离线验证主要能在 Linux 侧做，README 里要写清楚这个限制。
+- [ ] **⑥ UI 与文档**：设备列表/设置页也显示连接方式（设备界面已有）；
+      文档补"三模设备的配置通道常见限制"（很多厂商只在 2.4G/有线暴露私有通道）。
+
+---
+
+## P6 · 文档
 
 - [x] `AGENTS.md`（授权规则 / 约束 / 验证矩阵 / 陷阱）
 - [x] 状态槽机制：规范 §3.9.2 + 架构 §3.6 + 验证记录 §30
@@ -86,6 +124,11 @@
 
 ## 已完成（近期）
 
+- [x] **三模支持（传输维度）**：`hidapi` 的 `BusType` → `[match] bus` / `[transport.*] buses`；
+  `hidscan --bus`、打开设备时的传输过滤与明确报错；设备界面显示"已连接·USB/2.4G"
+  或"蓝牙（该模式不支持配置）"
+- [x] **表格型能力（table）**：schema（item_len/count/columns）、L0/L3 自动推导、
+  整表回读比对、`crosshid table` 读/改；10 个新单测
 - [x] **代码风格基线**：`rustfmt.toml`（max_width=100 默认风格）+ 一次性 `cargo fmt --all`
       （20 文件）；CI 加 `cargo fmt --all -- --check`；本地 `.githooks`（pre-commit 查格式、
       pre-push 查 clippy）；`git config core.hooksPath .githooks` 已启用

@@ -1692,3 +1692,329 @@ rollback_on_mismatch = false
         assert!(!f.backup && !f.verify && !f.rollback);
     }
 }
+
+// ================================================================ 表格型能力（table）
+//
+// 一段固定长度的配置区（item_len × count），按列解释。
+// 典型场景：手柄按键映射、摇杆曲线、多套 profile。
+// 容器只知道"每行多少字节、每列在哪、什么类型"，不知道列的业务含义。
+
+fn col_width(c: &pack::Column) -> usize {
+    c.len.max(1)
+}
+
+fn col_type(c: &pack::Column) -> &str {
+    c.r#type.as_deref().unwrap_or("u8")
+}
+
+/// 把整段载荷解成一张表（行 → 列名 → 值）。
+pub fn decode_table(t: &pack::TableSpec, blob: &[u8]) -> Vec<BTreeMap<String, i64>> {
+    let mut rows = Vec::with_capacity(t.count);
+    for row in 0..t.count {
+        let mut m = BTreeMap::new();
+        for (name, c) in &t.columns {
+            let off = row * t.item_len + c.offset;
+            if off + col_width(c) > blob.len() {
+                continue;
+            }
+            let v = match col_type(c) {
+                "u16le" => u16::from_le_bytes([blob[off], blob[off + 1]]) as i64,
+                _ => blob[off] as i64,
+            };
+            m.insert(name.clone(), v);
+        }
+        rows.push(m);
+    }
+    rows
+}
+
+/// 把一行的若干列写进载荷，返回被改动的字节偏移（交给 L3 校验）。
+pub fn apply_table_updates(
+    t: &pack::TableSpec,
+    blob: &mut [u8],
+    row: usize,
+    updates: &BTreeMap<String, i64>,
+) -> Result<Vec<usize>, String> {
+    if row >= t.count {
+        return Err(format!("行号 {row} 越界（有效范围 0..{}）", t.count));
+    }
+    let mut allowed = Vec::new();
+    for (name, value) in updates {
+        let Some(c) = t.columns.get(name) else {
+            let names: Vec<&str> = t.columns.keys().map(|s| s.as_str()).collect();
+            return Err(format!("没有列 {name}（可选：{}）", names.join(", ")));
+        };
+        let off = row * t.item_len + c.offset;
+        let width = col_width(c);
+        if off + width > blob.len() {
+            return Err(format!("列 {name} 的偏移超出配置区"));
+        }
+        match col_type(c) {
+            "u16le" => {
+                if *value < 0 || *value > 0xFFFF {
+                    return Err(format!("{name} 超出 u16 范围: {value}"));
+                }
+                blob[off..off + 2].copy_from_slice(&(*value as u16).to_le_bytes());
+            }
+            _ => {
+                if *value < 0 || *value > 0xFF {
+                    return Err(format!("{name} 超出 u8 范围: {value}"));
+                }
+                blob[off] = *value as u8;
+            }
+        }
+        allowed.extend(off..off + width);
+    }
+    allowed.sort_unstable();
+    allowed.dedup();
+    Ok(allowed)
+}
+
+/// 读一段 table 能力的配置区。
+fn read_table_blob(
+    pack_dir: &str,
+    cap_name: &str,
+) -> Result<(DevicePack, pack::TableSpec, Vec<u8>), String> {
+    let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
+    let pack = pack::load(&toml_path)?;
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let spec = cap
+        .table
+        .clone()
+        .ok_or_else(|| format!("能力 {cap_name} 不是 table 类型"))?;
+    let (Some(wire_read), Some(flow_read), Some(read_addr)) =
+        (pack.wire.get("read"), cap.flow_read.clone(), cap.read_addr)
+    else {
+        return Err(format!(
+            "能力 {cap_name} 缺少 wire.read / flow_read / read_addr"
+        ));
+    };
+    let len = cap.read_len.unwrap_or_else(|| spec.bytes());
+
+    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let cs = cs_of(&pack, &wire_read.checksum)?;
+    let frame = wire::build(
+        "wire.read(table)",
+        wire_read,
+        &FrameParams {
+            addr: Some(read_addr as u16),
+            payload: vec![0u8; len],
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    )?;
+    let spec_recv = recv_spec(&pack, &flow_read)?;
+    let mut tx = HidTransport::open(&pack)?;
+    let resp =
+        flow::exchange(&mut tx, &frame, &spec_recv)?.ok_or_else(|| "读配置区无应答".to_string())?;
+    if resp.len() < 4 + spec.bytes() {
+        return Err(format!(
+            "应答长度不足：{} 字节（需要 4 + {}）",
+            resp.len(),
+            spec.bytes()
+        ));
+    }
+    let blob = resp[4..4 + spec.bytes()].to_vec();
+    Ok((pack, spec, blob))
+}
+
+/// 读一张表（CLI: crosshid table --pack … --cap …）。
+pub fn table_read(pack_dir: &str, cap_name: &str) -> Result<Vec<BTreeMap<String, i64>>, String> {
+    let (_pack, spec, blob) = read_table_blob(pack_dir, cap_name)?;
+    Ok(decode_table(&spec, &blob))
+}
+
+/// 改一行里的若干列：读整表 → 只改目标字节（L3）→ 写回 → 回读整表比对。
+pub fn table_set(
+    pack_dir: &str,
+    cap_name: &str,
+    row: usize,
+    updates: &BTreeMap<String, i64>,
+) -> Result<(), String> {
+    let (pack, spec, old_blob) = read_table_blob(pack_dir, cap_name)?;
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let (Some(wire_write), Some(flow_write), Some(write_addr)) = (
+        pack.wire.get("write"),
+        cap.flow_write.clone(),
+        cap.write_addr,
+    ) else {
+        return Err(format!(
+            "能力 {cap_name} 缺少 wire.write / flow_write / write_addr"
+        ));
+    };
+    let len = spec.bytes();
+    let mut new_blob = old_blob.clone();
+    let allowed = apply_table_updates(&spec, &mut new_blob, row, updates)?;
+
+    // L0：地址与长度必须在设备包声明范围内（table 能力已纳入 L0 白名单）
+    if let Err(e) = crate::guard::check_l0(&pack, write_addr as u16, len) {
+        return Err(format!("L0 {e}"));
+    }
+    // L3：只允许改动目标行目标列覆盖的字节
+    match crate::guard::check_l3(&old_blob, &new_blob, &allowed) {
+        Ok(changed) => say!("    L3 差异校验通过：改动字节 {:?}", changed),
+        Err(e) => return Err(format!("L3 {e}")),
+    }
+
+    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let cs = cs_of(&pack, &wire_write.checksum)?;
+    let frame = wire::build(
+        "wire.write(table)",
+        wire_write,
+        &FrameParams {
+            addr: Some(write_addr as u16),
+            payload: new_blob.clone(),
+            vars: Default::default(),
+        },
+        body_len,
+        report_id,
+        cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    )?;
+    if let Err(e) = crate::guard::check_l1(&frame, frame_len) {
+        return Err(format!("L1 {e}"));
+    }
+    if let Some((algo, span, target)) = cs_of(&pack, &wire_write.checksum).unwrap_or(None) {
+        if let Err(e) = crate::guard::check_l2(&frame, &algo, &span, target) {
+            return Err(format!("L2 {e}"));
+        }
+    }
+
+    let spec_recv = recv_spec(&pack, &flow_write)?;
+    let mut tx = HidTransport::open(&pack)?;
+    match flow::exchange(&mut tx, &frame, &spec_recv)? {
+        Some(_) => say!("    写应答已收到"),
+        None => return Err("写入无应答".into()),
+    }
+
+    // 回读整表比对（[safety] verify_after_write）
+    let safety = safety_flags(&pack);
+    if safety.verify {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let (_p, _s, got) = read_table_blob(pack_dir, cap_name)?;
+        if got != new_blob {
+            if safety.rollback {
+                say!("    ✗ 回读不一致，尝试回滚…");
+                if let Ok(rb) = wire::build(
+                    "wire.write(table-rollback)",
+                    wire_write,
+                    &FrameParams {
+                        addr: Some(write_addr as u16),
+                        payload: old_blob,
+                        vars: Default::default(),
+                    },
+                    body_len,
+                    report_id,
+                    cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+                ) {
+                    let _ = flow::exchange(&mut tx, &rb, &spec_recv);
+                }
+                return Err("回读不一致，已回滚".into());
+            }
+            return Err("回读不一致".into());
+        }
+        say!("    回读整表一致 ✓");
+    } else {
+        say!("    已跳过回读校验（[safety] verify_after_write = false）");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod table_decode_tests {
+    use super::*;
+    use crate::pack::{Column, TableSpec};
+
+    fn spec() -> TableSpec {
+        let mut cols = std::collections::BTreeMap::new();
+        cols.insert(
+            "key".to_string(),
+            Column {
+                offset: 0,
+                len: 1,
+                r#type: None,
+                labels: Default::default(),
+            },
+        );
+        cols.insert(
+            "action".to_string(),
+            Column {
+                offset: 1,
+                len: 2,
+                r#type: Some("u16le".into()),
+                labels: Default::default(),
+            },
+        );
+        TableSpec {
+            item_len: 4,
+            count: 2,
+            columns: cols,
+        }
+    }
+
+    #[test]
+    fn decode_rows() {
+        let blob: Vec<u8> = (0..8).collect();
+        let rows = decode_table(&spec(), &blob);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["key"], 0);
+        assert_eq!(rows[0]["action"], 0x0201);
+        assert_eq!(rows[1]["key"], 4);
+        assert_eq!(rows[1]["action"], 0x0605);
+    }
+
+    #[test]
+    fn apply_updates_only_touches_target_row() {
+        let mut blob: Vec<u8> = (0..8).collect();
+        let mut updates = std::collections::BTreeMap::new();
+        updates.insert("key".to_string(), 0xAB_i64);
+        updates.insert("action".to_string(), 0x1234_i64);
+        let allowed = apply_table_updates(&spec(), &mut blob, 1, &updates).expect("应成功");
+        assert_eq!(allowed, vec![4, 5, 6]);
+        assert_eq!(blob[0..4], [0, 1, 2, 3], "第 0 行不能被改动");
+        assert_eq!(blob[4], 0xAB);
+        assert_eq!(u16::from_le_bytes([blob[5], blob[6]]), 0x1234);
+        assert_eq!(blob[7], 7, "列之外的字节不能被动");
+    }
+
+    #[test]
+    fn rejects_bad_row_column_and_value() {
+        let mut blob = vec![0u8; 8];
+        let mut u = std::collections::BTreeMap::new();
+        assert!(
+            apply_table_updates(&spec(), &mut blob, 2, &u).is_err(),
+            "行越界"
+        );
+
+        u.insert("nope".to_string(), 1);
+        let e = apply_table_updates(&spec(), &mut blob, 0, &u).unwrap_err();
+        assert!(e.contains("没有列"), "未知列应报错: {e}");
+
+        let mut u = std::collections::BTreeMap::new();
+        u.insert("action".to_string(), 0x1_0000);
+        assert!(
+            apply_table_updates(&spec(), &mut blob, 0, &u).is_err(),
+            "u16 越界"
+        );
+
+        let mut u = std::collections::BTreeMap::new();
+        u.insert("key".to_string(), 256);
+        assert!(
+            apply_table_updates(&spec(), &mut blob, 0, &u).is_err(),
+            "u8 越界"
+        );
+    }
+}

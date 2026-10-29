@@ -29,7 +29,9 @@ crosshid —— 跨品牌键鼠配置工具
   crosshid reset --pack <设备包目录> --slot <状态槽>
   crosshid restore --pack <设备包目录> --cap <能力名> [--yes]
   crosshid lock --check [--devices <设备包目录>]
-  crosshid hidscan [--page 0xFF00]
+  crosshid table --pack <设备包目录> --cap <能力名>
+                 [--row <行号> --set <列>=<值>... --yes]
+  crosshid hidscan [--page 0xFF00] [--bus usb|bluetooth]
   crosshid algos
 
 子命令:
@@ -39,6 +41,7 @@ crosshid —— 跨品牌键鼠配置工具
   reset     把设备包的初始状态（[initial.<slot>]）发给设备——用户显式重置
   restore   把 <数据目录>/backup 里的备份载荷写回设备（回滚）
   lock      校验 devices.lock 与实际设备包是否一致（可复现构建）
+  table     读/改表格型能力（按键映射、曲线、profile 等）
   algos     列出内置校验和算法
 
 数据目录:
@@ -709,16 +712,20 @@ fn main() -> ExitCode {
 
         "hidscan" => {
             let mut page = None;
+            let mut bus: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--page" {
                     page = args.get(i + 1).and_then(|s| parse_num(s)).map(|v| v as u16);
                     i += 2;
+                } else if args[i] == "--bus" {
+                    bus = args.get(i + 1).cloned();
+                    i += 2;
                 } else {
                     i += 1;
                 }
             }
-            match hid::scan(page) {
+            match hid::scan(page, bus.as_deref()) {
                 Ok(list) => {
                     println!("HID 设备 {} 个:", list.len());
                     for l in list {
@@ -788,6 +795,98 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("✗ {e}");
                     ExitCode::from(1)
+                }
+            }
+        }
+
+        "table" => {
+            let mut pack_dir = None;
+            let mut cap = None;
+            let mut row: Option<usize> = None;
+            let mut updates: BTreeMap<String, i64> = BTreeMap::new();
+            let mut yes = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--cap" => {
+                        cap = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--row" => {
+                        row = args.get(i + 1).and_then(|v| v.parse::<usize>().ok());
+                        i += 2;
+                    }
+                    "--set" => {
+                        if let Some(kv) = args.get(i + 1) {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                match v.parse::<i64>() {
+                                    Ok(n) => {
+                                        updates.insert(k.to_string(), n);
+                                    }
+                                    Err(_) => {
+                                        eprintln!("--set 值非法: {kv}");
+                                        return ExitCode::from(2);
+                                    }
+                                }
+                            } else {
+                                eprintln!("--set 需要 列=值: {kv}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(pack_dir), Some(cap)) = (pack_dir, cap) else {
+                eprintln!("用法: crosshid table --pack <目录> --cap <能力名> [--row N --set 列=值... --yes]");
+                return ExitCode::from(2);
+            };
+            if row.is_some() || !updates.is_empty() {
+                let Some(row) = row else {
+                    eprintln!("写表格需要 --row <行号>");
+                    return ExitCode::from(2);
+                };
+                if !yes {
+                    eprintln!("写操作需要 --yes 确认");
+                    return ExitCode::from(2);
+                }
+                match device::table_set(&pack_dir, &cap, row, &updates) {
+                    Ok(()) => {
+                        println!("✓ 表格 {cap} 第 {row} 行已更新");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("✗ {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match device::table_read(&pack_dir, &cap) {
+                    Ok(rows) => {
+                        println!("表格 {cap}：{} 行", rows.len());
+                        for (idx, r) in rows.iter().enumerate() {
+                            let kv: Vec<String> =
+                                r.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            println!("  [{idx}] {}", kv.join("  "));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("✗ {e}");
+                        ExitCode::from(1)
+                    }
                 }
             }
         }

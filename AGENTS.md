@@ -106,6 +106,11 @@ crosshid reset --pack devices/langtu.t88 --slot light
 # 回滚（先不加 --yes 预览）与设备包一致性校验
 crosshid restore --pack devices/rapoo.vt9pro --cap dpi_gear
 crosshid lock --check --devices devices
+# 三模：按传输过滤 / 看设备当前以什么传输连着
+crosshid hidscan --bus bluetooth
+# 表格型能力（按键映射等）
+crosshid table --pack devices/xxx --cap keymap
+crosshid table --pack devices/xxx --cap keymap --row 2 --set action=16 --yes
 
 # 全量离线回归（不需要硬件）
 crosshid verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap

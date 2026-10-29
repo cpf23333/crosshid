@@ -37,7 +37,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, GuardError> {
 pub fn check_l0(pack: &DevicePack, addr: u16, payload_len: usize) -> Result<(), GuardError> {
     let mut known: Vec<(u16, usize)> = Vec::new();
     for cap in pack.capabilities.values() {
-        if !matches!(cap.kind.as_str(), "write" | "read_write") {
+        if !matches!(cap.kind.as_str(), "write" | "read_write" | "table") {
             continue;
         }
         if let (Some(a), Some(p)) = (cap.write_addr, cap.write_payload.as_ref()) {
@@ -157,6 +157,7 @@ pub fn selftest() -> i32 {
             ui_hint: None,
             restore: None,
             fallback_frame: None,
+            table: None,
         }
     }
 
@@ -181,6 +182,7 @@ pub fn selftest() -> i32 {
             pid: crate::pack::PidList::One(1),
             product_regex: Some(".*".into()),
             usage_pages: vec![0xFF00],
+            bus: Vec::new(),
         },
         transport: Default::default(),
         checksums: Default::default(),

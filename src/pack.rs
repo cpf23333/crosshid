@@ -82,6 +82,10 @@ pub struct MatchRule {
     pub product_regex: Option<String>,
     #[serde(default)]
     pub usage_pages: Vec<u32>,
+    /// 允许匹配的传输（`usb` / `bluetooth` / `i2c` / `spi`）。
+    /// 空 = 不限；三模设备可以只放行 usb（4G/有线），蓝牙模式在 UI 里明确提示。
+    #[serde(default)]
+    pub bus: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,7 +125,19 @@ pub struct Transport {
     pub recv_mode: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    /// 该宿主系统下**可配置**的传输；空 = 不限。
+    /// `[match] bus` 决定"认不认这台设备"，这里决定"在这个宿主上能不能配置"。
+    #[serde(default)]
+    pub buses: Vec<String>,
 }
+
+/// 传输名是否在允许列表里（空列表 = 不限）。
+pub fn bus_allowed(allowed: &[String], bus: &str) -> bool {
+    allowed.is_empty() || allowed.iter().any(|b| b.eq_ignore_ascii_case(bus))
+}
+
+/// 合法传输名
+pub const BUS_NAMES: [&str; 4] = ["usb", "bluetooth", "i2c", "spi"];
 
 #[derive(Debug, Deserialize)]
 pub struct Checksum {
@@ -216,6 +232,9 @@ pub struct Capability {
     /// 记忆为空时用 `fallback_frame` / `frame`。
     #[serde(default)]
     pub restore: Option<String>,
+    /// 表格型能力（`kind = "table"`）：一段固定长度的配置区，按行列解释。
+    #[serde(default)]
+    pub table: Option<TableSpec>,
     /// 记忆为空、或当前帧不含本能力控制的参数时，改用的兜底帧。
     /// 例：从没用过灯光时调亮度 → 直接发"静态恒亮 + 该亮度"，而不是猜灯效编号。
     #[serde(default)]
@@ -258,6 +277,51 @@ pub struct PayloadSpec {
     pub len: usize,
     #[serde(default)]
     pub fill: Option<u32>,
+}
+
+/// 表格型能力：一段配置区（`item_len × count` 字节）按行解释。
+///
+/// 典型用途：手柄按键映射、摇杆曲线、多套 profile。容器不知道表里是什么，
+/// 只知道"每行多少字节、每列在哪、什么类型"。
+#[derive(Debug, Clone, Deserialize)]
+pub struct TableSpec {
+    /// 每行字节数
+    pub item_len: usize,
+    /// 行数
+    pub count: usize,
+    #[serde(default)]
+    pub columns: BTreeMap<String, Column>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Column {
+    /// 行内偏移
+    pub offset: usize,
+    /// 字节宽度（1 = u8，2 = u16le；默认 1）
+    #[serde(default = "one")]
+    pub len: usize,
+    /// 类型：`u8`（默认）或 `u16le`
+    #[serde(default)]
+    pub r#type: Option<String>,
+    /// 取值 → 显示名（按键/功能名）
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+fn one() -> usize {
+    1
+}
+
+impl TableSpec {
+    pub fn bytes(&self) -> usize {
+        self.item_len * self.count
+    }
+
+    /// 某一行的字节范围
+    pub fn row_range(&self, row: usize) -> std::ops::Range<usize> {
+        let start = row * self.item_len;
+        start..start + self.item_len
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -360,6 +424,84 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
             }
         }
     }
+    // table 能力必须自洽
+    for (name, cap) in &p.capabilities {
+        if cap.kind != "table" {
+            if cap.table.is_some() {
+                errs.push(format!(
+                    "capabilities.{name} 声明了 table，但 kind = {}（应为 table）",
+                    cap.kind
+                ));
+            }
+            continue;
+        }
+        let Some(t) = &cap.table else {
+            errs.push(format!(
+                "capabilities.{name} 是 table 能力，但缺少 [capabilities.{name}.table]"
+            ));
+            continue;
+        };
+        if t.item_len == 0 || t.count == 0 {
+            errs.push(format!(
+                "capabilities.{name}.table 的 item_len/count 不能为 0"
+            ));
+        }
+        if t.columns.is_empty() {
+            errs.push(format!("capabilities.{name}.table 至少声明一列"));
+        }
+        for (col, spec) in &t.columns {
+            let w = spec.len.max(1);
+            if spec.offset + w > t.item_len {
+                errs.push(format!(
+                    "capabilities.{name}.table.columns.{col} 超出 item_len（offset {} + len {} > {}）",
+                    spec.offset, w, t.item_len
+                ));
+            }
+            if let Some(ty) = &spec.r#type {
+                if !["u8", "u16le"].contains(&ty.as_str()) {
+                    errs.push(format!(
+                        "capabilities.{name}.table.columns.{col}.type 非法: {ty}（可选 u8 / u16le）"
+                    ));
+                }
+                if ty == "u16le" && w != 2 {
+                    errs.push(format!(
+                        "capabilities.{name}.table.columns.{col} 是 u16le 但 len != 2"
+                    ));
+                }
+            }
+        }
+        if cap.flow_read.is_none() || cap.flow_write.is_none() {
+            errs.push(format!(
+                "capabilities.{name} 是 table 能力，必须声明 flow_read 与 flow_write"
+            ));
+        }
+        if cap.write_addr.is_none() || cap.read_addr.is_none() {
+            errs.push(format!(
+                "capabilities.{name} 是 table 能力，必须声明 read_addr / write_addr"
+            ));
+        }
+    }
+
+    // 传输名必须合法
+    for b in &p.matcher.bus {
+        if !BUS_NAMES.iter().any(|x| x.eq_ignore_ascii_case(b)) {
+            errs.push(format!(
+                "match.bus 取值非法: {b}（可选 {}）",
+                BUS_NAMES.join(" / ")
+            ));
+        }
+    }
+    for (os, t) in &p.transport {
+        for b in &t.buses {
+            if !BUS_NAMES.iter().any(|x| x.eq_ignore_ascii_case(b)) {
+                errs.push(format!(
+                    "transport.{os}.buses 取值非法: {b}（可选 {}）",
+                    BUS_NAMES.join(" / ")
+                ));
+            }
+        }
+    }
+
     // `readable` 是给应用和用户的承诺：声明只写，就不能有"读能力"，
     // 否则运行期只会得到一句"读失败"，用户也不知道该信谁。
     if !p.device.readable {
@@ -763,5 +905,136 @@ kind = "{kind}"
     fn readable_device_may_declare_read_capability() {
         let errs = validate(&minimal_pack(true, "read"));
         assert!(errs.is_empty(), "不应有错误: {errs:?}");
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    fn pack_with(table_line: &str, cap_extra: &str) -> String {
+        let template = r#"
+[pack]
+id = "test.table"
+name = "测试表"
+
+[device]
+vendor = "T"
+model = "L"
+
+[match]
+vid = 0x1234
+pid = 0x5678
+product_regex = "^T"
+usage_pages = [0xFF60]
+
+[transport.windows]
+frame_len = 32
+recv_mode = "control"
+status = "unverified"
+
+[checksums.none]
+algo = "none"
+
+[wire.read]
+tokens = [["const", 0xA5]]
+checksum = "none"
+
+[wire.write]
+tokens = [["const", 0xA5], ["payload"]]
+checksum = "none"
+
+[flows.r]
+send = "read"
+recv = { timeout_ms = 1 }
+
+[flows.w]
+send = "write"
+recv = { timeout_ms = 1 }
+
+[capabilities.keymap]
+kind = "table"
+flow_read = "r"
+flow_write = "w"
+read_addr = 0x0400
+write_addr = 0x0400
+read_len = 8
+__TABLE__
+__CAP__
+"#;
+        template
+            .replace("__TABLE__", table_line)
+            .replace("__CAP__", cap_extra)
+    }
+
+    fn validate_text(text: &str) -> Vec<String> {
+        let p: DevicePack = toml::from_str(text).expect("TOML 应能解析");
+        validate(&p)
+    }
+
+    #[test]
+    fn table_ok() {
+        let text = pack_with(
+            r#"table = { item_len = 2, count = 4, columns = { key = { offset = 0 }, action = { offset = 1, labels = { "1" = "左键" } } } }"#,
+            "",
+        );
+        let errs = validate_text(&text);
+        assert!(errs.is_empty(), "不应有错误: {errs:?}");
+    }
+
+    #[test]
+    fn table_kind_requires_spec() {
+        let text = pack_with("", "");
+        let errs = validate_text(&text);
+        assert!(
+            errs.iter().any(|e| e.contains("缺少")),
+            "缺 table 应报错: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn table_column_must_fit_item_len() {
+        let text = pack_with(
+            r#"table = { item_len = 2, count = 4, columns = { key = { offset = 1, len = 2 } } }"#,
+            "",
+        );
+        let errs = validate_text(&text);
+        assert!(
+            errs.iter().any(|e| e.contains("超出 item_len")),
+            "越界应报错: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn table_u16_requires_len_2() {
+        let text = pack_with(
+            r#"table = { item_len = 4, count = 2, columns = { action = { offset = 1, len = 1, type = "u16le" } } }"#,
+            "",
+        );
+        let errs = validate_text(&text);
+        assert!(
+            errs.iter().any(|e| e.contains("len != 2")),
+            "u16le 宽度错应报错: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn table_requires_flows_and_addrs() {
+        let text = pack_with(
+            r#"table = { item_len = 2, count = 2, columns = { key = { offset = 0 } } }"#,
+            "",
+        );
+        let text = text
+            .replace("flow_read = \"r\"\n", "")
+            .replace("read_addr = 0x0400\n", "");
+        let errs = validate_text(&text);
+        assert!(
+            errs.iter().any(|e| e.contains("flow_read")),
+            "缺 flow 应报错: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("read_addr")),
+            "缺 addr 应报错: {errs:?}"
+        );
     }
 }

@@ -682,6 +682,20 @@ pub struct DevInfo {
     /// 设备能否读回真实状态
     pub readable: bool,
     pub has_ui: bool,
+    /// 当前连接情况（不打开设备，只枚举）
+    pub connection: ConnectionInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionInfo {
+    /// connected | wrong_bus | not_found
+    pub state: String,
+    /// 当前传输（usb / bluetooth …）
+    pub bus: Option<String>,
+    pub product: Option<String>,
+    /// 当前传输是否在设备包允许的配置传输里
+    pub configurable: bool,
 }
 
 #[tauri::command]
@@ -692,6 +706,26 @@ fn dev_info(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Resul
         .iter()
         .find(|x| x.pack.pack.id == pack_id)
         .ok_or_else(|| format!("找不到设备包 {pack_id}"))?;
+    let connection = match crosshid::hid::probe(&p.pack) {
+        crosshid::hid::Probe::Connected { bus, product } => ConnectionInfo {
+            state: "connected".into(),
+            bus: Some(bus),
+            product,
+            configurable: true,
+        },
+        crosshid::hid::Probe::WrongBus { bus } => ConnectionInfo {
+            state: "wrong_bus".into(),
+            bus: bus.first().cloned(),
+            product: None,
+            configurable: false,
+        },
+        crosshid::hid::Probe::NotFound => ConnectionInfo {
+            state: "not_found".into(),
+            bus: None,
+            product: None,
+            configurable: false,
+        },
+    };
     Ok(DevInfo {
         pack_id: p.pack.pack.id.clone(),
         name: p.pack.pack.name.clone(),
@@ -702,6 +736,7 @@ fn dev_info(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Resul
             .join("ui")
             .join("index.html")
             .is_file(),
+        connection,
     })
 }
 

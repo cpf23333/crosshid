@@ -105,12 +105,44 @@ impl HidTransport {
         if let Some(u) = usage {
             candidates.retain(|i| i.usage() == u);
         }
-        let Some(info) = candidates.first() else {
+
+        // 传输过滤：`[match] bus`（认不认这台设备）与 `[transport.*] buses`（能不能配置）
+        let allowed: Vec<&str> = candidates
+            .iter()
+            .map(|i| bus_name(i.bus_type()))
+            .filter(|b| {
+                crate::pack::bus_allowed(&pack.matcher.bus, b)
+                    && crate::pack::bus_allowed(&win.buses, b)
+            })
+            .collect();
+        let filtered_out: Vec<&str> = candidates
+            .iter()
+            .map(|i| bus_name(i.bus_type()))
+            .filter(|b| {
+                !(crate::pack::bus_allowed(&pack.matcher.bus, b)
+                    && crate::pack::bus_allowed(&win.buses, b))
+            })
+            .collect();
+        if allowed.is_empty() && !filtered_out.is_empty() {
+            let mut seen = filtered_out.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            return Err(format!(
+                "设备存在，但当前连接方式（{}）不在设备包允许的传输里（[match] bus / [transport.windows] buses）。请切到允许的连接方式再试",
+                seen.join(", ")
+            ));
+        }
+        let Some(info) = candidates.iter().find(|i| {
+            let b = bus_name(i.bus_type());
+            crate::pack::bus_allowed(&pack.matcher.bus, b)
+                && crate::pack::bus_allowed(&win.buses, b)
+        }) else {
             return Err(format!(
                 "找不到设备 {:#06x}:{:?}（usage_page 过滤后无匹配）",
                 pack.matcher.vid, pack.matcher.pid
             ));
         };
+        let info = *info;
 
         if std::env::var("CROSSHID_DEBUG").is_ok() {
             eprintln!(
@@ -249,7 +281,10 @@ impl Transport for HidTransport {
     }
 }
 /// 列出系统里的 HID 设备（`crosshid hidscan`）。
-pub fn scan(filter_usage_page: Option<u16>) -> Result<Vec<String>, String> {
+pub fn scan(
+    filter_usage_page: Option<u16>,
+    filter_bus: Option<&str>,
+) -> Result<Vec<String>, String> {
     let api = HidApi::new().map_err(|e| format!("hidapi 初始化失败: {e}"))?;
     let mut out = Vec::new();
     for info in api.device_list() {
@@ -258,11 +293,18 @@ pub fn scan(filter_usage_page: Option<u16>) -> Result<Vec<String>, String> {
                 continue;
             }
         }
+        let bus = bus_name(info.bus_type());
+        if let Some(b) = filter_bus {
+            if !b.eq_ignore_ascii_case(bus) {
+                continue;
+            }
+        }
         out.push(format!(
-            "{:04x}:{:04x}  if={:<2} page=0x{:04x} usage=0x{:04x}  {}",
+            "{:04x}:{:04x}  if={:<2} bus={:<9} page=0x{:04x} usage=0x{:04x}  {}",
             info.vendor_id(),
             info.product_id(),
             info.interface_number(),
+            bus,
             info.usage_page(),
             info.usage(),
             info.product_string().unwrap_or("<无名称>")
@@ -270,6 +312,70 @@ pub fn scan(filter_usage_page: Option<u16>) -> Result<Vec<String>, String> {
     }
     out.sort();
     Ok(out)
+}
+
+/// hidapi 的传输类型 → 配置里用的名字。
+pub fn bus_name(t: hidapi::BusType) -> &'static str {
+    match t {
+        hidapi::BusType::Usb => "usb",
+        hidapi::BusType::Bluetooth => "bluetooth",
+        hidapi::BusType::I2c => "i2c",
+        hidapi::BusType::Spi => "spi",
+        _ => "unknown",
+    }
+}
+
+/// 设备当前是否以"可配置的传输"连着（供界面显示，不打开设备）。
+pub enum Probe {
+    Connected {
+        bus: String,
+        product: Option<String>,
+    },
+    WrongBus {
+        bus: Vec<String>,
+    },
+    NotFound,
+}
+
+/// 只枚举、不打开：判断设备包对应的设备现在以什么传输连着。
+pub fn probe(pack: &DevicePack) -> Probe {
+    let Ok(api) = HidApi::new() else {
+        return Probe::NotFound;
+    };
+    let win = pack.transport.get("windows");
+    let host_buses: Vec<String> = win.map(|w| w.buses.clone()).unwrap_or_default();
+    let pids: Vec<u16> = match &pack.matcher.pid {
+        crate::pack::PidList::One(v) => vec![*v as u16],
+        crate::pack::PidList::Many(v) => v.iter().map(|x| *x as u16).collect(),
+    };
+    let usage_pages: Vec<u16> = pack.matcher.usage_pages.iter().map(|v| *v as u16).collect();
+
+    let mut other_buses: Vec<String> = Vec::new();
+    for info in api.device_list() {
+        if info.vendor_id() as u32 != pack.matcher.vid || !pids.contains(&info.product_id()) {
+            continue;
+        }
+        if !usage_pages.is_empty() && !usage_pages.contains(&info.usage_page()) {
+            continue;
+        }
+        let b = bus_name(info.bus_type());
+        if crate::pack::bus_allowed(&pack.matcher.bus, b)
+            && crate::pack::bus_allowed(&host_buses, b)
+        {
+            return Probe::Connected {
+                bus: b.to_string(),
+                product: info.product_string().map(|s| s.to_string()),
+            };
+        }
+        if !other_buses.iter().any(|x| x == b) {
+            other_buses.push(b.to_string());
+        }
+    }
+    if other_buses.is_empty() {
+        Probe::NotFound
+    } else {
+        Probe::WrongBus { bus: other_buses }
+    }
 }
 
 /// 打开设备包声明的某个通道（用于 listen 能力）。
@@ -288,11 +394,13 @@ pub fn open_channel(
         .or_else(|| pack.matcher.usage_pages.first().map(|v| *v as u16));
     let usage = chan.usage.map(|v| v as u16);
 
+    let allowed = |b: &str| crate::pack::bus_allowed(&pack.matcher.bus, b);
     let info = api.device_list().find(|i| {
         i.vendor_id() as u32 == pack.matcher.vid
             && pids.contains(&i.product_id())
             && page.map(|p| i.usage_page() == p).unwrap_or(true)
             && usage.map(|u| i.usage() == u).unwrap_or(true)
+            && allowed(bus_name(i.bus_type()))
     });
     let Some(info) = info else {
         return Err(format!("找不到通道 usage=0x{usage:?} 对应的设备"));

@@ -17,6 +17,9 @@
 
 需要 Rust 工具链（`cargo`）。**不需要 Python，也不需要官方驱动。**
 
+> 第一次 clone 后跑一次（启用本地 git hook：提交查格式、推送查 clippy）：
+> `git config core.hooksPath .githooks`
+
 ```powershell
 # 0. 设备包和数据都放"数据目录"里；开发模式下直接用仓库根（设备包落在 .\devices）
 $env:CROSSHID_DATA_DIR = $PWD

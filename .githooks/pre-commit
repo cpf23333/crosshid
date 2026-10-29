@@ -1,0 +1,9 @@
+#!/bin/sh
+# 提交前只检查格式（快）。clippy / 测试放 pre-push 与 CI。
+# 注意：这里只做 --check，绝不自动改写文件——提交时静默改文件是不可接受的。
+if ! cargo fmt --all -- --check; then
+  echo ""
+  echo "✗ rustfmt 检查失败。请先运行: cargo fmt --all"
+  echo "  （不要用 git commit --no-verify 绕过）"
+  exit 1
+fi

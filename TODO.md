@@ -86,6 +86,10 @@
 
 ## 已完成（近期）
 
+- [x] **代码风格基线**：`rustfmt.toml`（max_width=100 默认风格）+ 一次性 `cargo fmt --all`
+      （20 文件）；CI 加 `cargo fmt --all -- --check`；本地 `.githooks`（pre-commit 查格式、
+      pre-push 查 clippy）；`git config core.hooksPath .githooks` 已启用
+
 - [x] **真机补齐**：Rapoo `restore --yes` 回滚闭环、`[safety]` 关闭后的跳过行为、
       T88 菜单 ✓ 标记、安装版 smoke（验证记录 §38）
 

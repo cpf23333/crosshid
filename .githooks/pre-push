@@ -1,0 +1,7 @@
+#!/bin/sh
+# 推送前跑 clippy（零 warning 基线）。失败就修，不要 --no-verify。
+if ! cargo clippy --all-targets --quiet -- -D warnings; then
+  echo ""
+  echo "✗ clippy 有 warning/error，请先修掉再推送"
+  exit 1
+fi

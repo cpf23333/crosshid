@@ -191,8 +191,20 @@ pwsh tools/build-installer.ps1
 | `docs/容器使用.md` | 构建、运行、打包、界面与沙箱 |
 | `docs/技术方案.md` | 可行性论证（历史文档，架构部分已被取代）|
 
+## 代码风格与本地 hook
+
+* 格式基线：仓库根 `rustfmt.toml`（`max_width = 100`，默认风格）；
+  `cargo fmt --all -- --check` 必须通过。
+* 本地 hook（`.githooks/`，启用：`git config core.hooksPath .githooks`）：
+  * `pre-commit`：`cargo fmt --all -- --check`（只检查，**绝不自动改写文件**）
+  * `pre-push`：`cargo clippy --all-targets -- -D warnings`
+* **hook 失败要修，禁止 `--no-verify` 绕过**（这条和 §0 的授权规则一致：
+  `--no-verify` 属于需要授权的 git 操作）。
+
 ## 提交前检查
 
+- [ ] `cargo fmt --all -- --check` 通过
+- [ ] `cargo clippy --all-targets -- -D warnings` 通过（零 warning 基线）
 - [ ] `cargo build` 通过（无新 warning 更佳）
 - [ ] 按验证矩阵跑完对应回归，并在提交信息里写结果
 - [ ] 没有把 `devices/`、`target/`、`out/`、生成资源提交进去

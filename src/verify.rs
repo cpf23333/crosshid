@@ -24,7 +24,10 @@ pub struct Options {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 从抓包里恢复 (bus,device) -> (vid,pid)
@@ -74,12 +77,20 @@ fn frames_from(
         records.len()
     );
     Ok(capture::command_frames(
-        &records, bus, device, recv_mode, frame_len, has_report_id,
+        &records,
+        bus,
+        device,
+        recv_mode,
+        frame_len,
+        has_report_id,
     ))
 }
 
 pub fn run(opts: &Options) -> i32 {
-    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let toml_path = format!(
+        "{}/device.toml",
+        opts.pack_dir.trim_end_matches(['/', '\\'])
+    );
     println!("设备包  {toml_path}");
 
     // ---------- 1. 解析 + schema ----------
@@ -246,6 +257,13 @@ pub fn run(opts: &Options) -> i32 {
         }
     }
 
-    println!("\n{}", if failed { "结果: 未通过" } else { "结果: 通过" });
+    println!(
+        "\n{}",
+        if failed {
+            "结果: 未通过"
+        } else {
+            "结果: 通过"
+        }
+    );
     i32::from(failed)
 }

@@ -22,7 +22,11 @@ pub fn compute(algo: &str, span: &[u8]) -> Option<Vec<u8>> {
             for b in span {
                 crc ^= *b;
                 for _ in 0..8 {
-                    crc = if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
                 }
             }
             Some(vec![crc])
@@ -32,7 +36,11 @@ pub fn compute(algo: &str, span: &[u8]) -> Option<Vec<u8>> {
             for b in span {
                 crc ^= (*b as u16) << 8;
                 for _ in 0..8 {
-                    crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+                    crc = if crc & 0x8000 != 0 {
+                        (crc << 1) ^ 0x1021
+                    } else {
+                        crc << 1
+                    };
                 }
             }
             Some(crc.to_le_bytes().to_vec())
@@ -46,8 +54,14 @@ pub fn parse_span(s: &str, len: usize) -> Result<(usize, usize), String> {
     let (a, b) = s
         .split_once("..")
         .ok_or_else(|| format!("span 格式应为 \"N..M\"，实际 {s}"))?;
-    let a: usize = a.trim().parse().map_err(|_| format!("span 起点非法: {a}"))?;
-    let b: usize = b.trim().parse().map_err(|_| format!("span 终点非法: {b}"))?;
+    let a: usize = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("span 起点非法: {a}"))?;
+    let b: usize = b
+        .trim()
+        .parse()
+        .map_err(|_| format!("span 终点非法: {b}"))?;
     if b > len {
         return Err(format!("span 终点 {b} 超出帧长 {len}"));
     }
@@ -63,8 +77,7 @@ pub fn verify_frame(algo: &str, span: &str, target: usize, frame: &[u8]) -> Resu
         return Ok(());
     }
     let (a, b) = parse_span(span, frame.len())?;
-    let expect = compute(algo, &frame[a..b])
-        .ok_or_else(|| format!("未知算法 {algo}"))?;
+    let expect = compute(algo, &frame[a..b]).ok_or_else(|| format!("未知算法 {algo}"))?;
     if target + expect.len() > frame.len() {
         return Err(format!("target={target} 超出帧长 {}", frame.len()));
     }
@@ -79,5 +92,11 @@ pub fn verify_frame(algo: &str, span: &str, target: usize, frame: &[u8]) -> Resu
 }
 
 pub const ALGOS: &[&str] = &[
-    "none", "sum8", "xor8", "sum16le", "sum16be", "crc8_0x07", "crc16_ccitt",
+    "none",
+    "sum8",
+    "xor8",
+    "sum16le",
+    "sum16be",
+    "crc8_0x07",
+    "crc16_ccitt",
 ];

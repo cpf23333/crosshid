@@ -30,7 +30,10 @@ pub trait Transport {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 type Group = (Vec<u8>, VecDeque<Vec<u8>>);
@@ -49,10 +52,7 @@ pub struct ReplayTransport {
 impl ReplayTransport {
     pub fn new(groups: Vec<(Vec<u8>, Vec<Vec<u8>>)>) -> Self {
         Self {
-            groups: groups
-                .into_iter()
-                .map(|(c, r)| (c, r.into()))
-                .collect(),
+            groups: groups.into_iter().map(|(c, r)| (c, r.into())).collect(),
             cursor: 0,
             current: VecDeque::new(),
             mismatches: Vec::new(),

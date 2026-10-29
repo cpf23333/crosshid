@@ -74,7 +74,11 @@ fn is_stale(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    let Some(ts) = text.split_whitespace().nth(1).and_then(|s| s.parse::<u128>().ok()) else {
+    let Some(ts) = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u128>().ok())
+    else {
         // 内容还没写全（刚被别人创建）→ 不算陈旧，再等一会
         return false;
     };
@@ -109,7 +113,11 @@ mod tests {
     fn stale_lock_can_be_taken_over() {
         let target = tmp("stale");
         let lp = lock_path(&target);
-        fs::write(&lp, format!("999 {}", now_ms().saturating_sub(STALE_MS + 5_000))).unwrap();
+        fs::write(
+            &lp,
+            format!("999 {}", now_ms().saturating_sub(STALE_MS + 5_000)),
+        )
+        .unwrap();
         let lock = FileLock::acquire(&target, Duration::from_millis(200));
         assert!(lock.is_ok(), "陈旧锁应被抢占");
         drop(lock);

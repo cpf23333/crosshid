@@ -388,7 +388,9 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
     for (name, cap) in &p.capabilities {
         if let Some(f) = &cap.frame {
             if !p.frames.contains_key(f) {
-                errs.push(format!("capabilities.{name}.frame 引用了不存在的 frames.{f}"));
+                errs.push(format!(
+                    "capabilities.{name}.frame 引用了不存在的 frames.{f}"
+                ));
             }
         }
         if let Some(f) = &cap.fallback_frame {
@@ -581,7 +583,11 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
                         name: p.pack.name.clone(),
                         version: p.pack.version.clone().unwrap_or_default(),
                         readable: p.device.readable,
-                        error: if errs.is_empty() { None } else { Some(errs.join("；")) },
+                        error: if errs.is_empty() {
+                            None
+                        } else {
+                            Some(errs.join("；"))
+                        },
                     });
                 }
                 Err(e) => packs.push(PackScan {
@@ -612,7 +618,6 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
         error,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -680,25 +685,37 @@ off = true
     #[test]
     fn initial_frame_must_belong_to_slot() {
         let errs = validate_with("[initial.light]\nframe = \"plain\"");
-        assert!(errs.iter().any(|e| e.contains("memorize")), "槽名不一致应报错: {errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("memorize")),
+            "槽名不一致应报错: {errs:?}"
+        );
     }
 
     #[test]
     fn initial_param_must_exist_in_frame() {
         let errs = validate_with("[initial.light]\nframe = \"static\"\nparams = { effect = 3 }");
-        assert!(errs.iter().any(|e| e.contains("effect")), "未知参数应报错: {errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("effect")),
+            "未知参数应报错: {errs:?}"
+        );
     }
 
     #[test]
     fn initial_param_must_be_in_range() {
         let errs = validate_with("[initial.light]\nframe = \"static\"\nparams = { level = 9 }");
-        assert!(errs.iter().any(|e| e.contains("超出区间")), "越界应报错: {errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("超出区间")),
+            "越界应报错: {errs:?}"
+        );
     }
 
     #[test]
     fn initial_frame_must_exist() {
         let errs = validate_with("[initial.light]\nframe = \"nope\"");
-        assert!(errs.iter().any(|e| e.contains("nope")), "不存在的帧应报错: {errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("nope")),
+            "不存在的帧应报错: {errs:?}"
+        );
     }
 
     fn minimal_pack(readable: bool, kind: &str) -> DevicePack {

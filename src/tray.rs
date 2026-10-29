@@ -35,7 +35,11 @@ pub struct TrayOptions {
 #[derive(Clone)]
 pub enum Action {
     /// 通过写闸门设置某个能力（可回读设备，走 run_set）
-    Set { pack: usize, cap: String, value: i64 },
+    Set {
+        pack: usize,
+        cap: String,
+        value: i64,
+    },
     /// 发送固定帧动作（不可回读设备，走 run_action）
     Frame {
         pack: usize,
@@ -392,7 +396,9 @@ impl App {
         let mut packs = Vec::new();
         for dir in &opts.pack_dirs {
             let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
-            packs.push(Arc::new(pack::load(&path).map_err(|e| format!("{path}: {e}"))?));
+            packs.push(Arc::new(
+                pack::load(&path).map_err(|e| format!("{path}: {e}"))?,
+            ));
         }
         if packs.is_empty() {
             return Err("没有加载到任何设备包".into());
@@ -539,7 +545,11 @@ impl App {
                 let ok = crate::win_tray::promote_current_exe();
                 eprintln!(
                     "[tray] 固定到任务栏: {}",
-                    if ok { "成功（下次启动生效）" } else { "失败" }
+                    if ok {
+                        "成功（下次启动生效）"
+                    } else {
+                        "失败"
+                    }
                 );
             }
             Action::Set { pack, cap, value } => {

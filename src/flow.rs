@@ -25,12 +25,8 @@ impl Predicate {
     pub fn matches(&self, frame: &[u8]) -> bool {
         match self {
             Predicate::None => true,
-            Predicate::ByteEq { index, value } => {
-                frame.get(*index).copied() == Some(*value)
-            }
-            Predicate::ByteNe { index, value } => {
-                frame.get(*index).copied() != Some(*value)
-            }
+            Predicate::ByteEq { index, value } => frame.get(*index).copied() == Some(*value),
+            Predicate::ByteNe { index, value } => frame.get(*index).copied() != Some(*value),
             Predicate::ByteIn { index, values } => frame
                 .get(*index)
                 .map(|b| values.contains(b))
@@ -47,9 +43,18 @@ impl Predicate {
             Predicate::ByteNe { index, value } => format!("b[{index}]=0x{value:02x}"),
             Predicate::ByteIn { index, values } => format!(
                 "b[{index}]∈{:?}",
-                values.iter().map(|v| format!("{v:02x}")).collect::<Vec<_>>()
+                values
+                    .iter()
+                    .map(|v| format!("{v:02x}"))
+                    .collect::<Vec<_>>()
             ),
-            Predicate::Prefix(p) => format!("prefix={}", p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")),
+            Predicate::Prefix(p) => format!(
+                "prefix={}",
+                p.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
             Predicate::Len(n) => format!("len=={n}"),
         }
     }
@@ -71,9 +76,7 @@ pub struct RecvSpec {
 }
 
 pub fn parse_recv(v: &toml::Value) -> Result<RecvSpec, String> {
-    let table = v
-        .as_table()
-        .ok_or_else(|| "recv 必须是表".to_string())?;
+    let table = v.as_table().ok_or_else(|| "recv 必须是表".to_string())?;
 
     let timeout_ms = table
         .get("timeout_ms")
@@ -93,15 +96,25 @@ pub fn parse_recv(v: &toml::Value) -> Result<RecvSpec, String> {
             .and_then(|x| x.as_integer())
             .ok_or_else(|| "谓词缺少 index".to_string())? as usize;
         if let Some(v) = t.get("eq").and_then(|x| x.as_integer()) {
-            return Ok(Predicate::ByteEq { index, value: v as u8 });
+            return Ok(Predicate::ByteEq {
+                index,
+                value: v as u8,
+            });
         }
         if let Some(v) = t.get("ne").and_then(|x| x.as_integer()) {
-            return Ok(Predicate::ByteNe { index, value: v as u8 });
+            return Ok(Predicate::ByteNe {
+                index,
+                value: v as u8,
+            });
         }
         if let Some(arr) = t.get("in").and_then(|x| x.as_array()) {
             return Ok(Predicate::ByteIn {
                 index,
-                values: arr.iter().filter_map(|x| x.as_integer()).map(|v| v as u8).collect(),
+                values: arr
+                    .iter()
+                    .filter_map(|x| x.as_integer())
+                    .map(|v| v as u8)
+                    .collect(),
             });
         }
         Err("谓词缺少 eq / ne / in".into())

@@ -145,19 +145,31 @@ impl HidTransport {
             None => frame.to_vec(),
         }
     }
-
 }
 
 impl Transport for HidTransport {
     fn send(&mut self, frame: &[u8]) -> Result<(), String> {
         let buf = self.with_prefix(frame);
         if std::env::var("CROSSHID_DEBUG").is_ok() {
-            eprintln!("[debug] send {} 字节: {}", buf.len(),
-                buf.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+            eprintln!(
+                "[debug] send {} 字节: {}",
+                buf.len(),
+                buf.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         }
         // 实验开关：CROSSHID_SEND=write 强制走中断端点
-        if std::env::var("CROSSHID_SEND").map(|v| v == "write").unwrap_or(false) {
-            return self.dev.write(&buf).map(|_| ()).map_err(|e| format!("write 失败: {e}"));
+        if std::env::var("CROSSHID_SEND")
+            .map(|v| v == "write")
+            .unwrap_or(false)
+        {
+            return self
+                .dev
+                .write(&buf)
+                .map(|_| ())
+                .map_err(|e| format!("write 失败: {e}"));
         }
         match self.mode {
             RecvMode::Control => self
@@ -226,7 +238,12 @@ impl Transport for HidTransport {
 
         if dbg {
             let hx: Vec<String> = buf.iter().map(|b| format!("{b:02x}")).collect();
-            eprintln!("[debug] recv({:?}) {} 字节: {}", self.mode, buf.len(), hx.join(" "));
+            eprintln!(
+                "[debug] recv({:?}) {} 字节: {}",
+                self.mode,
+                buf.len(),
+                hx.join(" ")
+            );
         }
         Ok(Some(buf))
     }
@@ -280,5 +297,6 @@ pub fn open_channel(
     let Some(info) = info else {
         return Err(format!("找不到通道 usage=0x{usage:?} 对应的设备"));
     };
-    info.open_device(&api).map_err(|e| format!("打开通道失败: {e}"))
+    info.open_device(&api)
+        .map_err(|e| format!("打开通道失败: {e}"))
 }

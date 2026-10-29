@@ -76,7 +76,10 @@ impl Record {
 pub fn read_usbpcap(path: &str) -> io::Result<Vec<Record>> {
     let blob = fs::read(path)?;
     if blob.len() < 24 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "文件太短，不是 pcap"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "文件太短，不是 pcap",
+        ));
     }
     let little = match &blob[0..4] {
         [0xd4, 0xc3, 0xb2, 0xa1] => true,
@@ -90,7 +93,11 @@ pub fn read_usbpcap(path: &str) -> io::Result<Vec<Record>> {
     };
     let u32_at = |b: &[u8], off: usize| -> u32 {
         let a = [b[off], b[off + 1], b[off + 2], b[off + 3]];
-        if little { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
+        if little {
+            u32::from_le_bytes(a)
+        } else {
+            u32::from_be_bytes(a)
+        }
     };
 
     let mut out = Vec::new();
@@ -110,7 +117,11 @@ pub fn read_usbpcap(path: &str) -> io::Result<Vec<Record>> {
         }
 
         let header_len = u16::from_le_bytes([rec[0], rec[1]]) as usize;
-        let header_len = if header_len < 20 || header_len > rec.len() { 27 } else { header_len };
+        let header_len = if header_len < 20 || header_len > rec.len() {
+            27
+        } else {
+            header_len
+        };
         let info = rec[16];
         let bus = u16::from_le_bytes([rec[17], rec[18]]);
         let device = u16::from_le_bytes([rec[19], rec[20]]);
@@ -123,7 +134,15 @@ pub fn read_usbpcap(path: &str) -> io::Result<Vec<Record>> {
         let irp = u64::from_le_bytes([
             rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8], rec[9],
         ]);
-        out.push(Record { irp, bus, device, endpoint, transfer, info, data });
+        out.push(Record {
+            irp,
+            bus,
+            device,
+            endpoint,
+            transfer,
+            info,
+            data,
+        });
     }
     Ok(out)
 }
@@ -228,7 +247,6 @@ pub fn response_frames(
     }
     out
 }
-
 
 /// 找出抓包里出现过的 (bus, device) 组合。
 pub fn devices(records: &[Record]) -> Vec<(u16, u16)> {

@@ -27,7 +27,10 @@ pub struct Options {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 找到引用某个固定帧的 flow 名
@@ -55,7 +58,10 @@ fn recv_spec(pack: &DevicePack, flow_name: &str) -> Result<RecvSpec, String> {
 }
 
 /// 从 pack 里取校验和三元组 (algo, span, target)
-fn cs_of<'a>(pack: &'a DevicePack, name: &Option<String>) -> Result<Option<(&'a str, &'a str, usize)>, String> {
+fn cs_of<'a>(
+    pack: &'a DevicePack,
+    name: &Option<String>,
+) -> Result<Option<(&'a str, &'a str, usize)>, String> {
     let Some(n) = name else { return Ok(None) };
     let cs = pack
         .checksums
@@ -64,7 +70,11 @@ fn cs_of<'a>(pack: &'a DevicePack, name: &Option<String>) -> Result<Option<(&'a 
     let span = cs.span.clone().unwrap_or_default();
     let target = cs.target.unwrap_or(0);
     // span 用 String，转成 'static 不方便；这里返回 owned，调用处再借用
-    Ok(Some((Box::leak(cs.algo.clone().into_boxed_str()), Box::leak(span.into_boxed_str()), target)))
+    Ok(Some((
+        Box::leak(cs.algo.clone().into_boxed_str()),
+        Box::leak(span.into_boxed_str()),
+        target,
+    )))
 }
 
 /// 从 wire 的报错里取出缺失的参数名：`... 缺少参数 \`level\`（用 --var ...）`
@@ -99,11 +109,19 @@ fn suggested_values(
         return None;
     }
     vals.sort_unstable();
-    Some(vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "))
+    Some(
+        vals.iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 pub fn run(opts: &Options) -> i32 {
-    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let toml_path = format!(
+        "{}/device.toml",
+        opts.pack_dir.trim_end_matches(['/', '\\'])
+    );
     println!("设备包  {toml_path}");
     let pack = match pack::load(&toml_path) {
         Ok(p) => p,
@@ -112,7 +130,11 @@ pub fn run(opts: &Options) -> i32 {
             return 1;
         }
     };
-    println!("  {}  v{}", pack.pack.name, pack.pack.version.clone().unwrap_or_default());
+    println!(
+        "  {}  v{}",
+        pack.pack.name,
+        pack.pack.version.clone().unwrap_or_default()
+    );
 
     let errs = pack::validate(&pack);
     if !errs.is_empty() {
@@ -154,9 +176,8 @@ pub fn run(opts: &Options) -> i32 {
             continue;
         };
         found_device = true;
-        let mut pairs = capture::command_response_pairs(
-            &records, bus, device, &recv_mode, frame_len, body_len,
-        );
+        let mut pairs =
+            capture::command_response_pairs(&records, bus, device, &recv_mode, frame_len, body_len);
         let n_cmds = pairs.len();
         let n_resp: usize = pairs.iter().map(|(_, r)| r.len()).sum();
         println!(
@@ -186,7 +207,9 @@ pub fn run(opts: &Options) -> i32 {
     // ---------- 跑固定帧类能力 ----------
     println!("\n执行（固定帧 / action）:");
     for (cname, cap) in &pack.capabilities {
-        let Some(frame_name) = &cap.frame else { continue };
+        let Some(frame_name) = &cap.frame else {
+            continue;
+        };
         let Some(fr) = pack.frames.get(frame_name) else {
             println!("  ✗ capabilities.{cname}: 找不到 frames.{frame_name}");
             failures += 1;
@@ -243,11 +266,7 @@ pub fn run(opts: &Options) -> i32 {
             }
         };
         match flow::exchange(&mut tx, &frame, &spec) {
-            Ok(Some(resp)) => println!(
-                "  ✓ {cname:<28} 发送 {}  应答 {}",
-                hex(&frame),
-                hex(&resp)
-            ),
+            Ok(Some(resp)) => println!("  ✓ {cname:<28} 发送 {}  应答 {}", hex(&frame), hex(&resp)),
             Ok(None) => {
                 println!("  ✗ {cname:<28} 发送 {}  无应答", hex(&frame));
                 failures += 1;
@@ -265,7 +284,9 @@ pub fn run(opts: &Options) -> i32 {
         if !matches!(cap.kind.as_str(), "read" | "read_write") {
             continue;
         }
-        let Some(flow_name) = cap.flow_read.clone() else { continue };
+        let Some(flow_name) = cap.flow_read.clone() else {
+            continue;
+        };
         let Some(w) = pack.wire.get("read") else {
             println!("  ✗ {cname}: 缺少 [wire.read]");
             failures += 1;
@@ -318,11 +339,7 @@ pub fn run(opts: &Options) -> i32 {
         };
         match flow::exchange(&mut tx, &frame, &spec) {
             Ok(Some(resp)) => {
-                let mut line = format!(
-                    "  ✓ {cname:<28} 发送 {}  应答 {}",
-                    hex(&frame),
-                    hex(&resp)
-                );
+                let mut line = format!("  ✓ {cname:<28} 发送 {}  应答 {}", hex(&frame), hex(&resp));
                 if let Some(f) = &cap.field {
                     match flow::extract(&resp, f.offset, &f.r#type) {
                         Ok(v) => line.push_str(&format!(
@@ -361,6 +378,13 @@ pub fn run(opts: &Options) -> i32 {
         failures += tx.mismatches.len();
     }
 
-    println!("\n{}", if failures == 0 { "结果: 通过" } else { "结果: 未通过" });
+    println!(
+        "\n{}",
+        if failures == 0 {
+            "结果: 通过"
+        } else {
+            "结果: 未通过"
+        }
+    );
     i32::from(failures > 0)
 }

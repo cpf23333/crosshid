@@ -108,7 +108,10 @@ pub fn expand_wire(
         match name {
             "const" => {
                 slots.push(Slot::Fixed(
-                    token.get(1).and_then(as_u8).ok_or_else(|| format!("{label}: const 缺少值"))?,
+                    token
+                        .get(1)
+                        .and_then(as_u8)
+                        .ok_or_else(|| format!("{label}: const 缺少值"))?,
                 ));
             }
             "const16le" | "const16be" => {
@@ -116,7 +119,11 @@ pub fn expand_wire(
                     .get(1)
                     .and_then(as_u16)
                     .ok_or_else(|| format!("{label}: {name} 缺少值"))?;
-                let b = if name.ends_with("be") { v.to_be_bytes() } else { v.to_le_bytes() };
+                let b = if name.ends_with("be") {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                };
                 slots.push(Slot::Fixed(b[0]));
                 slots.push(Slot::Fixed(b[1]));
             }
@@ -221,8 +228,12 @@ fn finalize(p: &mut Pattern, frame_len: usize, pack: &DevicePack, cs_def: &Optio
     p.slots.truncate(frame_len);
 
     let Some(def) = cs_def else { return };
-    let Some(cs) = pack.checksums.get(def) else { return };
-    let width = crate::checksum::compute(&cs.algo, &[]).map(|v| v.len()).unwrap_or(0);
+    let Some(cs) = pack.checksums.get(def) else {
+        return;
+    };
+    let width = crate::checksum::compute(&cs.algo, &[])
+        .map(|v| v.len())
+        .unwrap_or(0);
     if width == 0 {
         return;
     }
@@ -324,11 +335,10 @@ pub struct FrameParams {
 }
 
 /// 把校验和写进 body。
-fn apply_checksum(
-    body: &mut [u8],
-    cs: Option<(&str, &str, usize)>,
-) -> Result<(), String> {
-    let Some((algo, span, target)) = cs else { return Ok(()) };
+fn apply_checksum(body: &mut [u8], cs: Option<(&str, &str, usize)>) -> Result<(), String> {
+    let Some((algo, span, target)) = cs else {
+        return Ok(());
+    };
     if algo == "none" {
         return Ok(());
     }
@@ -336,7 +346,10 @@ fn apply_checksum(
     let sum = crate::checksum::compute(algo, &body[a..b])
         .ok_or_else(|| format!("未知校验和算法 {algo}"))?;
     if target + sum.len() > body.len() {
-        return Err(format!("校验位 target={target} 超出 body 长度 {}", body.len()));
+        return Err(format!(
+            "校验位 target={target} 超出 body 长度 {}",
+            body.len()
+        ));
     }
     body[target..target + sum.len()].copy_from_slice(&sum);
     Ok(())
@@ -375,20 +388,31 @@ pub fn build(
             .ok_or_else(|| format!("{label}: token 缺少名字"))?;
         match name {
             "const" => body.push(
-                token.get(1).and_then(as_u8).ok_or_else(|| format!("{label}: const 缺值"))?,
+                token
+                    .get(1)
+                    .and_then(as_u8)
+                    .ok_or_else(|| format!("{label}: const 缺值"))?,
             ),
             "const16le" | "const16be" => {
-                let v = token.get(1).and_then(as_u16).ok_or_else(|| format!("{label}: {name} 缺值"))?;
-                let b = if name.ends_with("be") { v.to_be_bytes() } else { v.to_le_bytes() };
+                let v = token
+                    .get(1)
+                    .and_then(as_u16)
+                    .ok_or_else(|| format!("{label}: {name} 缺值"))?;
+                let b = if name.ends_with("be") {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                };
                 body.extend_from_slice(&b);
             }
             "const8" => {
-                let p = token.get(1).and_then(as_str).ok_or_else(|| format!("{label}: const8 缺参数名"))?;
-                let v = params
-                    .vars
-                    .get(p)
-                    .copied()
-                    .ok_or_else(|| format!("{label}: 缺少参数 `{p}`（用 --var {p}=<0..255> 指定）"))?;
+                let p = token
+                    .get(1)
+                    .and_then(as_str)
+                    .ok_or_else(|| format!("{label}: const8 缺参数名"))?;
+                let v = params.vars.get(p).copied().ok_or_else(|| {
+                    format!("{label}: 缺少参数 `{p}`（用 --var {p}=<0..255> 指定）")
+                })?;
                 body.push(v);
             }
             "len8" => {
@@ -405,7 +429,10 @@ pub fn build(
                 body.extend_from_slice(&a.to_le_bytes());
             }
             "param16le" => {
-                let p = token.get(1).and_then(as_str).ok_or_else(|| format!("{label}: param16le 缺参数名"))?;
+                let p = token
+                    .get(1)
+                    .and_then(as_str)
+                    .ok_or_else(|| format!("{label}: param16le 缺参数名"))?;
                 let v = params
                     .vars
                     .get(p)
@@ -415,9 +442,15 @@ pub fn build(
             }
             "payload" => body.extend_from_slice(&params.payload),
             "pad_to" => {
-                let n = token.get(1).and_then(as_usize).ok_or_else(|| format!("{label}: pad_to 缺长度"))?;
+                let n = token
+                    .get(1)
+                    .and_then(as_usize)
+                    .ok_or_else(|| format!("{label}: pad_to 缺长度"))?;
                 if body.len() > n {
-                    return Err(format!("{label}: 已写入 {} 字节，超出 pad_to {n}", body.len()));
+                    return Err(format!(
+                        "{label}: 已写入 {} 字节，超出 pad_to {n}",
+                        body.len()
+                    ));
                 }
                 body.resize(n, 0);
             }
@@ -440,14 +473,14 @@ pub fn build_bytes(
     for tok in bytes.split_whitespace() {
         if tok.starts_with('{') {
             let name = tok.trim_matches(|c| c == '{' || c == '}');
-            let v = params
-                .vars
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("{label}: 缺少参数 `{name}`（用 --var {name}=<0..255> 指定）"))?;
+            let v = params.vars.get(name).copied().ok_or_else(|| {
+                format!("{label}: 缺少参数 `{name}`（用 --var {name}=<0..255> 指定）")
+            })?;
             body.push(v);
         } else {
-            body.push(u8::from_str_radix(tok, 16).map_err(|_| format!("{label}: 非法字节 `{tok}`"))?);
+            body.push(
+                u8::from_str_radix(tok, 16).map_err(|_| format!("{label}: 非法字节 `{tok}`"))?,
+            );
         }
     }
     finish(body, body_len, report_id, cs)

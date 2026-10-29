@@ -73,7 +73,10 @@ impl AppState {
             let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
             if let Ok(p) = pack::load(&path) {
                 if pack::validate(&p).is_empty() {
-                    packs.push(LoadedPack { dir, pack: Arc::new(p) });
+                    packs.push(LoadedPack {
+                        dir,
+                        pack: Arc::new(p),
+                    });
                 }
             }
         }
@@ -103,7 +106,10 @@ fn ui_take_request(webview: tauri::Webview, state: tauri::State<'_, AppState>) -
     if ensure_main(&webview).is_err() {
         return None;
     }
-    if state.want_settings.swap(false, std::sync::atomic::Ordering::Relaxed) {
+    if state
+        .want_settings
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
         Some("settings".into())
     } else {
         None
@@ -383,7 +389,10 @@ fn packs(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<Pack
                     model: p.pack.device.model.clone(),
                     readable: p.pack.device.readable,
                     notes: p.pack.device.notes.clone().unwrap_or_default(),
-                    has_ui: std::path::Path::new(&p.dir).join("ui").join("index.html").is_file(),
+                    has_ui: std::path::Path::new(&p.dir)
+                        .join("ui")
+                        .join("index.html")
+                        .is_file(),
                     ui_mode: p
                         .pack
                         .ui
@@ -399,8 +408,6 @@ fn packs(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<Pack
 /// 列出某个设备包声明的全部能力（含取值域，供前端画控件）
 /// 收集某个设备包的界面能力描述（主窗口与设备窗口共用）
 fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
-    
-    
     let packs = state.packs.lock().unwrap();
     let Some(loaded) = packs.iter().find(|p| p.pack.pack.id == pack_id) else {
         return Vec::new();
@@ -498,9 +505,10 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
         } else {
             None
         };
-        if value.is_some() && memo_frame.is_none() && init_vars.contains_key(
-            cap.param.as_deref().unwrap_or(""),
-        ) {
+        if value.is_some()
+            && memo_frame.is_none()
+            && init_vars.contains_key(cap.param.as_deref().unwrap_or(""))
+        {
             from_initial = true;
         }
 
@@ -535,7 +543,11 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
             key: key.clone(),
             name: cap.name.clone().unwrap_or_else(|| key.clone()),
             kind: cap.kind.clone(),
-            unit: cap.field.as_ref().and_then(|f| f.unit.clone()).or(cap.unit.clone()),
+            unit: cap
+                .field
+                .as_ref()
+                .and_then(|f| f.unit.clone())
+                .or(cap.unit.clone()),
             hint: cap.ui_hint.clone(),
             param: cap.param.clone(),
             group: cap.group.clone(),
@@ -568,8 +580,7 @@ fn capabilities(
 
 /// 设备界面能看到的只有**自己**那个包的能力
 #[tauri::command]
-fn dev_caps(
-    webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<CapInfo> {
+fn dev_caps(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<CapInfo> {
     let Ok(pack_id) = caller_pack(&webview, &state) else {
         return Vec::new();
     };
@@ -578,8 +589,7 @@ fn dev_caps(
 
 /// 设备界面轮询自己的 listen 能力（电量等）
 #[tauri::command]
-fn dev_listen(
-    webview: tauri::Webview, state: tauri::State<'_, AppState>) -> HashMap<String, i64> {
+fn dev_listen(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> HashMap<String, i64> {
     let mut out = HashMap::new();
     let Ok(pack_id) = caller_pack(&webview, &state) else {
         return out;
@@ -651,7 +661,11 @@ fn dev_action(
 /// 「恢复初始状态」：把设备包 [initial.<slot>] 发给设备（设备界面调用）。
 /// 只有用户点击时才会执行，和"打开应用不写设备"不冲突。
 #[tauri::command]
-fn dev_reset(webview: tauri::Webview, slot: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+fn dev_reset(
+    webview: tauri::Webview,
+    slot: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
     let pack_id = caller_pack(&webview, &state)?;
     let dir = pack_dir_of(&state, &pack_id)?;
     device::apply_initial(&dir, &slot)
@@ -684,7 +698,10 @@ fn dev_info(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Resul
         vendor: p.pack.device.vendor.clone(),
         model: p.pack.device.model.clone(),
         readable: p.pack.device.readable,
-        has_ui: std::path::Path::new(&p.dir).join("ui").join("index.html").is_file(),
+        has_ui: std::path::Path::new(&p.dir)
+            .join("ui")
+            .join("index.html")
+            .is_file(),
     })
 }
 
@@ -805,12 +822,30 @@ fn install_tray(app: &tauri::AppHandle, state: &AppState) -> tauri::Result<()> {
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     // 下面两项不经过 Action 表，直接由托盘事件处理
-    menu.append(&MenuItem::with_id(app, "ui:settings", "设置…", true, None::<&str>)?)?;
-    menu.append(&MenuItem::with_id(app, "ui:datadir", "打开数据目录", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "ui:settings",
+        "设置…",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "ui:datadir",
+        "打开数据目录",
+        true,
+        None::<&str>,
+    )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     let quit_id = format!("act:{n}");
     actions.insert(quit_id.clone(), Action::Quit);
-    menu.append(&MenuItem::with_id(app, quit_id, "退出", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        quit_id,
+        "退出",
+        true,
+        None::<&str>,
+    )?)?;
 
     *state.actions.lock().unwrap() = actions;
 
@@ -928,9 +963,7 @@ fn panel_rect(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
     let win = app.get_window("main");
     let (w, h) = match win {
         Some(win) => match (win.inner_size(), win.scale_factor()) {
-            (Ok(s), Ok(scale)) if scale > 0.0 => {
-                (s.width as f64 / scale, s.height as f64 / scale)
-            }
+            (Ok(s), Ok(scale)) if scale > 0.0 => (s.width as f64 / scale, s.height as f64 / scale),
             _ => (920.0, 660.0),
         },
         None => (920.0, 660.0),
@@ -964,7 +997,10 @@ fn embed_device_ui(app: &tauri::AppHandle, pack_id: &str) -> Result<(), String> 
 
     // 已经嵌入同一个设备就不动
     {
-        let map = state.device_windows.lock().map_err(|_| "状态锁失败".to_string())?;
+        let map = state
+            .device_windows
+            .lock()
+            .map_err(|_| "状态锁失败".to_string())?;
         if let Some((label, _)) = map.iter().find(|(_, id)| id.as_str() == pack_id) {
             if app.get_webview(label).is_some() {
                 return Ok(());
@@ -1017,7 +1053,11 @@ async fn open_device_ui(
     ensure_main(&webview)?;
     let state = app.state::<AppState>();
     let dir = pack_dir_of(&state, &pack_id)?;
-    if !std::path::Path::new(&dir).join("ui").join("index.html").is_file() {
+    if !std::path::Path::new(&dir)
+        .join("ui")
+        .join("index.html")
+        .is_file()
+    {
         return Err("该设备包没有 ui/index.html".into());
     }
     embed_device_ui(&app, &pack_id)

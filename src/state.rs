@@ -46,7 +46,8 @@ fn save_all(map: &BTreeMap<String, String>) {
     }
     // 多实例（托盘 + CLI + 设备界面）可能同时写：加锁串行化。
     // 拿不到锁不阻断写入——丢一次记忆比丢整个命令更糟。
-    let _lock = crate::filelock::FileLock::acquire(&path, std::time::Duration::from_millis(500)).ok();
+    let _lock =
+        crate::filelock::FileLock::acquire(&path, std::time::Duration::from_millis(500)).ok();
     let text = map
         .iter()
         .map(|(k, v)| format!("{k} = {v}"))

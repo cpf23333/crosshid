@@ -15,7 +15,10 @@ use std::collections::HashMap;
 use crate::capture;
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 const TRANSFER: [&str; 4] = ["ISO", "INTERRUPT", "CONTROL", "BULK"];
@@ -159,7 +162,11 @@ pub fn run(opts: &Options) -> i32 {
             any = true;
         }
         if let Some(inp) = &e.inp {
-            println!("  {name:<9} ep=0x{:02x}  IN            {}", e.endpoint, hex(inp));
+            println!(
+                "  {name:<9} ep=0x{:02x}  IN            {}",
+                e.endpoint,
+                hex(inp)
+            );
             any = true;
         }
         if any {
@@ -167,7 +174,10 @@ pub fn run(opts: &Options) -> i32 {
         }
     }
     if order.len() > shown {
-        println!("  … 另有 {} 个 irp 未显示（--limit 调整）", order.len() - shown);
+        println!(
+            "  … 另有 {} 个 irp 未显示（--limit 调整）",
+            order.len() - shown
+        );
     }
 
     0

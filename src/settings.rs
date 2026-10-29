@@ -78,7 +78,8 @@ pub fn save(s: &Settings) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let text = toml::to_string(s).map_err(|e| format!("序列化配置失败: {e}"))?;
-    let _lock = crate::filelock::FileLock::acquire(&path, std::time::Duration::from_millis(500)).ok();
+    let _lock =
+        crate::filelock::FileLock::acquire(&path, std::time::Duration::from_millis(500)).ok();
     std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
 }
 
@@ -267,9 +268,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&other);
     }
 
-
     fn tmp_settings(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let run = std::env::temp_dir().join(format!("crosshid-settings-{}-{}", std::process::id(), name));
+        let run =
+            std::env::temp_dir().join(format!("crosshid-settings-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&run);
         let exe = run.join("app");
         std::fs::create_dir_all(&exe).unwrap();
@@ -323,5 +324,4 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(default.parent().unwrap());
     }
-
 }

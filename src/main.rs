@@ -3,7 +3,6 @@
 //! 设计原则：容器不含任何设备知识，协议全部由 devices/<id>/device.toml 描述。
 //! 详见 docs/设备描述规范.md。
 
-
 // 引擎在库 crate 里（`src/lib.rs`），这里只做 CLI 分发。
 use crosshid::{build, checksum, device, guard, hid, pcap, replay, tray, verify, win_tray};
 use std::collections::BTreeMap;
@@ -59,7 +58,11 @@ fn discover_packs() -> Vec<String> {
 /// 双击运行时没有控制台（release 构建是 windows 子系统），
 /// 所以出错不能只 `eprintln`，必须落盘。
 fn launch_tray(pack_dirs: Vec<String>, from_double_click: bool) -> ExitCode {
-    let dirs = if pack_dirs.is_empty() { discover_packs() } else { pack_dirs };
+    let dirs = if pack_dirs.is_empty() {
+        discover_packs()
+    } else {
+        pack_dirs
+    };
     if dirs.is_empty() {
         let here = crosshid::settings::devices_dir();
         let msg = format!(
@@ -141,10 +144,7 @@ fn run_settings(args: &[String]) -> ExitCode {
             }
             "--scan" => {
                 // 只读：看看这个目录里有哪些设备包
-                let next = args
-                    .get(i + 1)
-                    .filter(|v| !v.starts_with('-'))
-                    .cloned();
+                let next = args.get(i + 1).filter(|v| !v.starts_with('-')).cloned();
                 i += if next.is_some() { 2 } else { 1 };
                 do_scan = Some(next);
             }
@@ -217,7 +217,11 @@ fn run_settings(args: &[String]) -> ExitCode {
 
     if show {
         let sp = settings::settings_path();
-        let exists = if sp.is_file() { "存在" } else { "不存在，使用默认值" };
+        let exists = if sp.is_file() {
+            "存在"
+        } else {
+            "不存在，使用默认值"
+        };
         println!("配置文件  {}  （{exists}）", sp.display());
         println!(
             "数据目录  {}  ← {}",
@@ -240,14 +244,19 @@ fn run_settings(args: &[String]) -> ExitCode {
             }
         }
         if settings::pack_count() == 0 {
-            println!("\n提示：把设备包放到上面「设备包」目录下（每个设备一个子目录，含 device.toml）。");
+            println!(
+                "\n提示：把设备包放到上面「设备包」目录下（每个设备一个子目录，含 device.toml）。"
+            );
         }
     }
     if let Some(target) = do_scan {
         let dir = target.unwrap_or_else(|| settings::data_dir().to_string_lossy().to_string());
         let r = crosshid::pack::scan_data_dir(&dir);
-        println!("
-扫描  {}", r.data_dir);
+        println!(
+            "
+扫描  {}",
+            r.data_dir
+        );
         println!("  设备包目录  {}", r.devices_dir);
         if let Some(e) = &r.error {
             println!("  ⚠ {e}");
@@ -256,20 +265,32 @@ fn run_settings(args: &[String]) -> ExitCode {
             match &p.error {
                 Some(e) => println!(
                     "  ✗ {}  {e}",
-                    if p.id.is_empty() { "(无法解析)" } else { p.id.as_str() }
+                    if p.id.is_empty() {
+                        "(无法解析)"
+                    } else {
+                        p.id.as_str()
+                    }
                 ),
                 None => println!(
                     "  ✓ {}  {}  v{}  {}",
                     p.name,
                     p.id,
                     p.version,
-                    if p.readable { "可回读" } else { "只写（显示上次设置）" }
+                    if p.readable {
+                        "可回读"
+                    } else {
+                        "只写（显示上次设置）"
+                    }
                 ),
             }
         }
         println!(
             "  state.toml  {}",
-            if r.state_file { "已存在（沿用）" } else { "不存在" }
+            if r.state_file {
+                "已存在（沿用）"
+            } else {
+                "不存在"
+            }
         );
     }
 
@@ -321,13 +342,11 @@ fn main() -> ExitCode {
                 eprintln!("缺少 --pack <设备包目录>");
                 return ExitCode::from(2);
             };
-            ExitCode::from(
-                verify::run(&verify::Options {
-                    pack_dir,
-                    fixtures,
-                    strict,
-                }) as u8,
-            )
+            ExitCode::from(verify::run(&verify::Options {
+                pack_dir,
+                fixtures,
+                strict,
+            }) as u8)
         }
 
         "replay" => {
@@ -371,7 +390,10 @@ fn main() -> ExitCode {
                         i += 2;
                     }
                     "--len" => {
-                        len = args.get(i + 1).and_then(|s| parse_num(s)).map(|v| v as usize);
+                        len = args
+                            .get(i + 1)
+                            .and_then(|s| parse_num(s))
+                            .map(|v| v as usize);
                         i += 2;
                     }
                     "--payload" => {
@@ -411,18 +433,41 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--pack" => { pack_dir = args.get(i + 1).cloned(); i += 2; }
-                    "--cap" => { cap = args.get(i + 1).cloned(); i += 2; }
-                    "--addr" => { addr = args.get(i + 1).and_then(|s| parse_num(s)).map(|v| v as u16); i += 2; }
-                    "--len" => { len = args.get(i + 1).and_then(|s| parse_num(s)).map(|v| v as usize); i += 2; }
-                    other => { eprintln!("未知参数: {other}"); return ExitCode::from(2); }
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--cap" => {
+                        cap = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--addr" => {
+                        addr = args.get(i + 1).and_then(|s| parse_num(s)).map(|v| v as u16);
+                        i += 2;
+                    }
+                    "--len" => {
+                        len = args
+                            .get(i + 1)
+                            .and_then(|s| parse_num(s))
+                            .map(|v| v as usize);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
             let Some(pack_dir) = pack_dir else {
                 eprintln!("read 需要 --pack");
                 return ExitCode::from(2);
             };
-            let code = device::run_read(&device::ReadOptions { pack_dir, cap, addr, len });
+            let code = device::run_read(&device::ReadOptions {
+                pack_dir,
+                cap,
+                addr,
+                len,
+            });
             ExitCode::from(code as u8)
         }
 
@@ -434,18 +479,38 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--pack" => { pack_dir = args.get(i + 1).cloned(); i += 2; }
-                    "--cap" => { cap = args.get(i + 1).cloned(); i += 2; }
-                    "--value" => { value = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()); i += 2; }
-                    "--yes" => { yes = true; i += 1; }
-                    other => { eprintln!("未知参数: {other}"); return ExitCode::from(2); }
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--cap" => {
+                        cap = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--value" => {
+                        value = args.get(i + 1).and_then(|s| s.parse::<i64>().ok());
+                        i += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
             let (Some(pack_dir), Some(cap), Some(value)) = (pack_dir, cap, value) else {
                 eprintln!("set 需要 --pack / --cap / --value");
                 return ExitCode::from(2);
             };
-            let code = device::run_set(&device::SetOptions { pack_dir, cap, value, yes });
+            let code = device::run_set(&device::SetOptions {
+                pack_dir,
+                cap,
+                value,
+                yes,
+            });
             ExitCode::from(code as u8)
         }
 
@@ -456,17 +521,28 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--pack" => { pack_dir = args.get(i + 1).cloned(); i += 2; }
-                    "--cap" => { cap = args.get(i + 1).cloned(); i += 2; }
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--cap" => {
+                        cap = args.get(i + 1).cloned();
+                        i += 2;
+                    }
                     "--var" => {
                         if let Some(kv) = args.get(i + 1) {
                             if let Some((k, v)) = kv.split_once('=') {
-                                if let Some(n) = parse_num(v) { vars.insert(k.to_string(), n as u8); }
+                                if let Some(n) = parse_num(v) {
+                                    vars.insert(k.to_string(), n as u8);
+                                }
                             }
                         }
                         i += 2;
                     }
-                    other => { eprintln!("未知参数: {other}"); return ExitCode::from(2); }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
             let (Some(pack_dir), Some(cap)) = (pack_dir, cap) else {
@@ -474,8 +550,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match device::run_action(&pack_dir, &cap, vars) {
-                Ok(()) => { println!("✓ {cap} 执行成功"); ExitCode::SUCCESS }
-                Err(e) => { eprintln!("✗ {cap}: {e}"); ExitCode::from(1) }
+                Ok(()) => {
+                    println!("✓ {cap} 执行成功");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {cap}: {e}");
+                    ExitCode::from(1)
+                }
             }
         }
 
@@ -485,7 +567,12 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--pack" => { if let Some(v) = args.get(i + 1) { pack_dirs.push(v.clone()); } i += 2; }
+                    "--pack" => {
+                        if let Some(v) = args.get(i + 1) {
+                            pack_dirs.push(v.clone());
+                        }
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
@@ -499,26 +586,41 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--file" => { file = args.get(i + 1).cloned(); i += 2; }
+                    "--file" => {
+                        file = args.get(i + 1).cloned();
+                        i += 2;
+                    }
                     "--filter" => {
                         if let Some(s) = args.get(i + 1) {
                             if let Some((v, p)) = s.split_once(':') {
                                 let vv = u16::from_str_radix(v, 16).ok();
                                 let pp = u16::from_str_radix(p, 16).ok();
-                                if let (Some(vv), Some(pp)) = (vv, pp) { filter = Some((vv, pp)); }
+                                if let (Some(vv), Some(pp)) = (vv, pp) {
+                                    filter = Some((vv, pp));
+                                }
                             }
                         }
                         i += 2;
                     }
-                    "--limit" => { limit = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(40); i += 2; }
-                    other => { eprintln!("未知参数: {other}"); return ExitCode::from(2); }
+                    "--limit" => {
+                        limit = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(40);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
             let Some(file) = file else {
                 eprintln!("pcap 需要 --file <抓包.pcap>");
                 return ExitCode::from(2);
             };
-            ExitCode::from(pcap::run(&pcap::Options { file, filter, limit }) as u8)
+            ExitCode::from(pcap::run(&pcap::Options {
+                file,
+                filter,
+                limit,
+            }) as u8)
         }
 
         "build" => {
@@ -528,17 +630,33 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--src" => { src = args.get(i + 1).cloned(); i += 2; }
-                    "--out" => { out = args.get(i + 1).cloned(); i += 2; }
-                    "--with-fixtures" => { with_fixtures = true; i += 1; }
-                    other => { eprintln!("未知参数: {other}"); return ExitCode::from(2); }
+                    "--src" => {
+                        src = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--out" => {
+                        out = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--with-fixtures" => {
+                        with_fixtures = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
             let (Some(src), Some(out)) = (src, out) else {
                 eprintln!("build 需要 --src 和 --out");
                 return ExitCode::from(2);
             };
-            ExitCode::from(build::run(&build::Options { src, out, with_fixtures }) as u8)
+            ExitCode::from(build::run(&build::Options {
+                src,
+                out,
+                with_fixtures,
+            }) as u8)
         }
 
         "menu" => {
@@ -547,14 +665,28 @@ fn main() -> ExitCode {
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--pack" {
-                    if let Some(v) = args.get(i + 1) { pack_dirs.push(v.clone()); }
+                    if let Some(v) = args.get(i + 1) {
+                        pack_dirs.push(v.clone());
+                    }
                     i += 2;
-                } else { i += 1; }
+                } else {
+                    i += 1;
+                }
             }
-            let dirs = if pack_dirs.is_empty() { discover_packs() } else { pack_dirs };
+            let dirs = if pack_dirs.is_empty() {
+                discover_packs()
+            } else {
+                pack_dirs
+            };
             match tray::dump_menu(&dirs) {
-                Ok(text) => { print!("{text}"); ExitCode::SUCCESS }
-                Err(e) => { eprintln!("{e}"); ExitCode::from(1) }
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
             }
         }
 
@@ -637,7 +769,9 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let dir = devices.unwrap_or_else(|| {
-                crosshid::settings::devices_dir().to_string_lossy().to_string()
+                crosshid::settings::devices_dir()
+                    .to_string_lossy()
+                    .to_string()
             });
             match build::check_lock(std::path::Path::new(&dir)) {
                 Ok(problems) if problems.is_empty() => {
@@ -688,11 +822,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             ExitCode::from(
-                device::run_restore(&device::RestoreOptions {
-                    pack_dir,
-                    cap,
-                    yes,
-                }) as u8,
+                device::run_restore(&device::RestoreOptions { pack_dir, cap, yes }) as u8,
             )
         }
 

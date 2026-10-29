@@ -1,0 +1,5 @@
+# 默认风格即可（max_width = 100 是 rustfmt 默认值，写出来是为了明确约定）。
+# 试过 use_small_heuristics = "Max"/"Off" 与 max_width 110/120：
+# 都让一次性 diff 更大（2031 → 2370/2858/3187 行），所以保留默认。
+edition = "2021"
+max_width = 100

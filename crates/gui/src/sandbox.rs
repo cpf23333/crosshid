@@ -104,7 +104,10 @@ pub fn serve(packs: &[(String, PathBuf)], req: &Request<Vec<u8>>) -> Response<Ve
             .status(200)
             .header("Content-Type", mime_of(&canon))
             // 设备 UI 不允许联网、不允许被嵌入
-            .header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+            .header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+            )
             .body(body)
             .unwrap_or_else(|_| not_found("response build failed")),
         Err(_) => not_found("read failed"),

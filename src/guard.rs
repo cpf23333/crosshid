@@ -76,12 +76,7 @@ pub fn check_l1(frame: &[u8], expected_len: usize) -> Result<(), GuardError> {
 }
 
 /// L2：校验和必须与声明算法一致（设备包不能手写校验位）。
-pub fn check_l2(
-    frame: &[u8],
-    algo: &str,
-    span: &str,
-    target: usize,
-) -> Result<(), GuardError> {
+pub fn check_l2(frame: &[u8], algo: &str, span: &str, target: usize) -> Result<(), GuardError> {
     if algo == "none" {
         return Ok(());
     }

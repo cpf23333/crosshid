@@ -78,7 +78,11 @@ fn git_head(repo: &Path) -> Option<String> {
 ///
 /// 目的：让"容器 + 设备包"的组合可复现——出了问题能查出当时用的是哪个 commit、
 /// 哪个版本的包；也让 `build` 能在包被手改后被发现。
-pub fn write_lock(src: &Path, out: &Path, entries: &[(String, String, String)]) -> Result<PathBuf, String> {
+pub fn write_lock(
+    src: &Path,
+    out: &Path,
+    entries: &[(String, String, String)],
+) -> Result<PathBuf, String> {
     let path = out.join("devices.lock");
     let mut text = String::from("# 由 crosshid build 生成，用来锁定设备包版本；不要手改。\n");
     text.push_str("schema = 1\n");
@@ -101,8 +105,12 @@ pub fn write_lock(src: &Path, out: &Path, entries: &[(String, String, String)]) 
 /// 校验 `<out>/devices.lock` 与实际包是否一致（`crosshid lock --check`）。
 pub fn check_lock(out: &Path) -> Result<Vec<String>, String> {
     let path = out.join("devices.lock");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取 {} 失败: {e}（先跑一次 crosshid build）", path.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "读取 {} 失败: {e}（先跑一次 crosshid build）",
+            path.display()
+        )
+    })?;
 
     let mut problems = Vec::new();
     let mut current: Option<String> = None;
@@ -114,18 +122,26 @@ pub fn check_lock(out: &Path) -> Result<Vec<String>, String> {
         if let Some(rest) = line.strip_prefix("[pack.\"") {
             if let Some(id) = rest.strip_suffix("\"]") {
                 current = Some(id.to_string());
-                expect.entry(id.to_string()).or_insert((String::new(), String::new()));
+                expect
+                    .entry(id.to_string())
+                    .or_insert((String::new(), String::new()));
             }
         } else if line.starts_with("version = ") {
             if let Some(id) = &current {
-                let v = line.trim_start_matches("version = ").trim_matches('"').to_string();
+                let v = line
+                    .trim_start_matches("version = ")
+                    .trim_matches('"')
+                    .to_string();
                 if let Some(e) = expect.get_mut(id) {
                     e.0 = v;
                 }
             }
         } else if line.starts_with("hash64 = ") {
             if let Some(id) = &current {
-                let v = line.trim_start_matches("hash64 = ").trim_matches('"').to_string();
+                let v = line
+                    .trim_start_matches("hash64 = ")
+                    .trim_matches('"')
+                    .to_string();
                 if let Some(e) = expect.get_mut(id) {
                     e.1 = v;
                 }
@@ -198,7 +214,10 @@ pub fn run(opts: &Options) -> i32 {
     let mut built = 0usize;
 
     for dir in &dirs {
-        let name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let toml = dir.join("device.toml");
         let pack = match pack::load(&toml.to_string_lossy()) {
             Ok(p) => p,

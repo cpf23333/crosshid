@@ -24,7 +24,10 @@ use crate::transport::Transport;
 use crate::wire::{self, FrameParams};
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn recv_spec(pack: &DevicePack, flow_name: &str) -> Result<RecvSpec, String> {
@@ -39,7 +42,10 @@ fn recv_spec(pack: &DevicePack, flow_name: &str) -> Result<RecvSpec, String> {
     flow::parse_recv(recv)
 }
 
-fn cs_of(pack: &DevicePack, name: &Option<String>) -> Result<Option<(String, String, usize)>, String> {
+fn cs_of(
+    pack: &DevicePack,
+    name: &Option<String>,
+) -> Result<Option<(String, String, usize)>, String> {
     let Some(n) = name else { return Ok(None) };
     let cs = pack
         .checksums
@@ -61,7 +67,10 @@ pub struct ReadOptions {
 }
 
 pub fn run_read(opts: &ReadOptions) -> i32 {
-    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let toml_path = format!(
+        "{}/device.toml",
+        opts.pack_dir.trim_end_matches(['/', '\\'])
+    );
     let pack = match pack::load(&toml_path) {
         Ok(p) => p,
         Err(e) => {
@@ -168,7 +177,11 @@ pub fn run_read(opts: &ReadOptions) -> i32 {
         ran += 1;
         match flow::exchange(&mut tx, &frame, &spec) {
             Ok(Some(resp)) => {
-                let mut line = format!("✓ {cname}\n    发送 {}\n    应答 {}", hex(&frame), hex(&resp));
+                let mut line = format!(
+                    "✓ {cname}\n    发送 {}\n    应答 {}",
+                    hex(&frame),
+                    hex(&resp)
+                );
                 if let Some(f) = &cap.field {
                     match flow::extract(&resp, f.offset, &f.r#type) {
                         Ok(v) => line.push_str(&format!(
@@ -277,7 +290,10 @@ pub fn safety_flags(pack: &DevicePack) -> SafetyFlags {
 pub fn run_set(opts: &SetOptions) -> i32 {
     use crate::guard;
 
-    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let toml_path = format!(
+        "{}/device.toml",
+        opts.pack_dir.trim_end_matches(['/', '\\'])
+    );
     let pack = match pack::load(&toml_path) {
         Ok(p) => p,
         Err(e) => {
@@ -299,12 +315,12 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         say!("✗ 没有能力 `{}`", opts.cap);
         return 1;
     };
-    let (Some(wire_read), Some(wire_write)) = (pack.wire.get("read"), pack.wire.get("write")) else {
+    let (Some(wire_read), Some(wire_write)) = (pack.wire.get("read"), pack.wire.get("write"))
+    else {
         say!("✗ 设备包缺少 [wire.read] 或 [wire.write]");
         return 1;
     };
-    let (Some(flow_read), Some(flow_write)) =
-        (cap.flow_read.clone(), cap.flow_write.clone())
+    let (Some(flow_read), Some(flow_write)) = (cap.flow_read.clone(), cap.flow_write.clone())
     else {
         say!("✗ 能力 {} 缺少 flow_read / flow_write", opts.cap);
         return 1;
@@ -318,7 +334,10 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         return 1;
     };
     let Some(write_field) = cap.write_field.clone() else {
-        say!("✗ 能力 {} 缺少 write_field（写闸门不知道改哪个字节）", opts.cap);
+        say!(
+            "✗ 能力 {} 缺少 write_field（写闸门不知道改哪个字节）",
+            opts.cap
+        );
         return 1;
     };
     let read_len = cap.read_len.unwrap_or(write_len);
@@ -351,7 +370,9 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         },
         body_len,
         report_id,
-        cs_read.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+        cs_read
+            .as_ref()
+            .map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
     ) {
         Ok(f) => f,
         Err(e) => {
@@ -386,7 +407,10 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     let current = flow::extract(
         &resp,
         cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
-        cap.field.as_ref().map(|f| f.r#type.as_str()).unwrap_or("u16le"),
+        cap.field
+            .as_ref()
+            .map(|f| f.r#type.as_str())
+            .unwrap_or("u16le"),
     )
     .unwrap_or(-1);
     say!("    当前 {} = {}", opts.cap, current);
@@ -432,7 +456,9 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         },
         body_len,
         report_id,
-        cs_write.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+        cs_write
+            .as_ref()
+            .map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
     ) {
         Ok(f) => f,
         Err(e) => {
@@ -453,7 +479,14 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         }
     }
 
-    say!("    写入载荷 {}", new_payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+    say!(
+        "    写入载荷 {}",
+        new_payload
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     say!("    写入帧   {}", hex(&write_frame));
 
     let safety = safety_flags(&pack);
@@ -485,7 +518,11 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         pack.pack.id,
         opts.cap,
         write_addr,
-        old_payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+        old_payload
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" "),
     );
     if std::fs::write(&backup_path, backup_text).is_ok() {
         say!("    备份已写入 {}", backup_path.display());
@@ -533,7 +570,10 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     let got = flow::extract(
         &resp2,
         cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
-        cap.field.as_ref().map(|f| f.r#type.as_str()).unwrap_or("u16le"),
+        cap.field
+            .as_ref()
+            .map(|f| f.r#type.as_str())
+            .unwrap_or("u16le"),
     )
     .unwrap_or(-1);
     say!("    回读 {} = {}", opts.cap, got);
@@ -555,7 +595,9 @@ pub fn run_set(opts: &SetOptions) -> i32 {
             },
             body_len,
             report_id,
-            cs_write.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+            cs_write
+                .as_ref()
+                .map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
         ) {
             let _ = flow::exchange(&mut tx, &rollback_frame, &write_spec);
             say!("    已回滚到原值");
@@ -868,15 +910,15 @@ pub fn run_action(
         }
     }
     // 记住"当前灯光状态"，供调亮度 / 开灯 / 界面回显使用。
-        // 关灯帧（off）不覆盖记忆：关灯后仍记得上次的灯效。
-        if let Some(slot) = &fr.memorize {
-            if fr.off {
-                crate::state::set(&off_key(&pack.pack.id, slot), 1);
-            } else {
-                crate::state::set(&off_key(&pack.pack.id, slot), 0);
-                mem_save(&pack.pack.id, slot, &frame_name, &vars);
-            }
+    // 关灯帧（off）不覆盖记忆：关灯后仍记得上次的灯效。
+    if let Some(slot) = &fr.memorize {
+        if fr.off {
+            crate::state::set(&off_key(&pack.pack.id, slot), 1);
+        } else {
+            crate::state::set(&off_key(&pack.pack.id, slot), 0);
+            mem_save(&pack.pack.id, slot, &frame_name, &vars);
         }
+    }
     Ok(())
 }
 
@@ -950,8 +992,8 @@ fn send_frame(
 pub fn apply_initial(pack_dir: &str, slot: &str) -> Result<(), String> {
     let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
     let pack = pack::load(&toml_path)?;
-    let (frame_name, vars) = initial_state(&pack, slot)
-        .ok_or_else(|| format!("设备包没有声明 initial.{slot}"))?;
+    let (frame_name, vars) =
+        initial_state(&pack, slot).ok_or_else(|| format!("设备包没有声明 initial.{slot}"))?;
     send_frame(&pack, &frame_name, &vars)?;
 
     let fr = pack
@@ -1067,7 +1109,11 @@ pub fn listen_push(
                     eprintln!(
                         "[listen_push] 原始 {} 字节: {}",
                         buf.len().min(n),
-                        buf[..n].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+                        buf[..n]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     );
                 }
                 if let Ok(v) = flow::extract(&data, field.offset, &field.r#type) {
@@ -1178,7 +1224,10 @@ frame = "off"
         }
     }
 
-    fn pick(cap_name: &str, mem: impl Fn(&str) -> Option<(String, BTreeMap<String, u8>)>) -> (String, BTreeMap<String, u8>) {
+    fn pick(
+        cap_name: &str,
+        mem: impl Fn(&str) -> Option<(String, BTreeMap<String, u8>)>,
+    ) -> (String, BTreeMap<String, u8>) {
         let p = pack();
         let cap = p.capabilities.get(cap_name).expect("能力应存在");
         pick_frame_with(&p, cap, &mem).expect("应能选出帧")
@@ -1203,7 +1252,10 @@ frame = "off"
     /// 有记忆时以记忆为准，initial 不覆盖。
     #[test]
     fn memory_wins_over_initial() {
-        let (frame, vars) = pick("brightness", memory(vec![("light", "static", vec![("level", 4)])]));
+        let (frame, vars) = pick(
+            "brightness",
+            memory(vec![("light", "static", vec![("level", 4)])]),
+        );
         assert_eq!(frame, "static");
         assert_eq!(vars.get("level"), Some(&4));
     }
@@ -1211,7 +1263,10 @@ frame = "off"
     /// 当前是静态恒亮，调亮度必须还发静态恒亮那一帧（只换亮度字节）。
     #[test]
     fn brightness_keeps_static_frame() {
-        let (frame, vars) = pick("brightness", memory(vec![("light", "static", vec![("level", 2)])]));
+        let (frame, vars) = pick(
+            "brightness",
+            memory(vec![("light", "static", vec![("level", 2)])]),
+        );
         assert_eq!(frame, "static");
         assert_eq!(vars.get("level"), Some(&2));
     }
@@ -1231,7 +1286,10 @@ frame = "off"
     /// 切换灯效：记忆里那一帧没有 effect 参数，就回到主帧（不能拿静态帧凑）。
     #[test]
     fn effect_switches_back_to_primary_frame() {
-        let (frame, vars) = pick("effect", memory(vec![("light", "static", vec![("level", 5)])]));
+        let (frame, vars) = pick(
+            "effect",
+            memory(vec![("light", "static", vec![("level", 5)])]),
+        );
         assert_eq!(frame, "dyn");
         assert!(vars.is_empty());
     }
@@ -1269,9 +1327,10 @@ frame = "off"
         let fr = p.frames.get("dyn").unwrap();
         let mut vars = BTreeMap::new();
         vars.insert("level".to_string(), 5u8);
-        let remembered: BTreeMap<String, u8> = [("effect".to_string(), 7u8), ("level".to_string(), 2u8)]
-            .into_iter()
-            .collect();
+        let remembered: BTreeMap<String, u8> =
+            [("effect".to_string(), 7u8), ("level".to_string(), 2u8)]
+                .into_iter()
+                .collect();
         fill_vars(fr, &mut vars, &remembered, &|_, def| def);
         assert_eq!(vars.get("level"), Some(&5), "调用方显式值优先");
         assert_eq!(vars.get("effect"), Some(&7), "记忆补全缺失参数");
@@ -1285,7 +1344,11 @@ frame = "off"
         let mut vars = BTreeMap::new();
         fill_vars(fr, &mut vars, &BTreeMap::new(), &|_, def| def);
         assert_eq!(vars.get("level"), Some(&3), "level 声明了 default=3");
-        assert_eq!(vars.get("effect"), Some(&2), "effect 没 default → range.min");
+        assert_eq!(
+            vars.get("effect"),
+            Some(&2),
+            "effect 没 default → range.min"
+        );
     }
 
     /// 状态槽编解码：帧名 + 参数原样往返。
@@ -1305,7 +1368,11 @@ frame = "off"
 
 /// 布尔 → "开/关"（日志用）
 fn on_off(v: bool) -> &'static str {
-    if v { "开" } else { "关" }
+    if v {
+        "开"
+    } else {
+        "关"
+    }
 }
 
 // ================================================================ 备份回滚（restore）
@@ -1334,11 +1401,13 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
         let line = line.trim();
         if let Some(v) = line.strip_prefix("addr:") {
             let t = v.trim().trim_start_matches("0x").trim_start_matches("0X");
-            addr = Some(u16::from_str_radix(t, 16).map_err(|_| format!("备份里的 addr 非法: {v}"))?);
+            addr =
+                Some(u16::from_str_radix(t, 16).map_err(|_| format!("备份里的 addr 非法: {v}"))?);
         } else if let Some(v) = line.strip_prefix("payload_before:") {
             let mut bytes = Vec::new();
             for tok in v.split_whitespace() {
-                let b = u8::from_str_radix(tok, 16).map_err(|_| format!("备份载荷非法字节: {tok}"))?;
+                let b =
+                    u8::from_str_radix(tok, 16).map_err(|_| format!("备份载荷非法字节: {tok}"))?;
                 bytes.push(b);
             }
             if bytes.is_empty() {
@@ -1365,7 +1434,10 @@ pub struct RestoreOptions {
 /// 所以不做 L3 差异校验；仍然走 L1（长度）/L2（校验和），并按 \`[safety]\`
 /// 决定是否回读比对。
 pub fn run_restore(opts: &RestoreOptions) -> i32 {
-    let toml_path = format!("{}/device.toml", opts.pack_dir.trim_end_matches(['/', '\\']));
+    let toml_path = format!(
+        "{}/device.toml",
+        opts.pack_dir.trim_end_matches(['/', '\\'])
+    );
     let pack = match pack::load(&toml_path) {
         Ok(p) => p,
         Err(e) => {
@@ -1447,7 +1519,9 @@ pub fn run_restore(opts: &RestoreOptions) -> i32 {
         },
         body_len,
         report_id,
-        cs_write.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+        cs_write
+            .as_ref()
+            .map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
     ) {
         Ok(f) => f,
         Err(e) => {
@@ -1506,10 +1580,16 @@ pub fn run_restore(opts: &RestoreOptions) -> i32 {
                 },
                 body_len,
                 report_id,
-                cs_read.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+                cs_read
+                    .as_ref()
+                    .map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
             ) {
                 std::thread::sleep(std::time::Duration::from_millis(60));
-                if let Ok(Some(resp)) = flow::exchange(&mut tx, &read_frame, &recv_spec(&pack, &flow_read).unwrap_or(spec)) {
+                if let Ok(Some(resp)) = flow::exchange(
+                    &mut tx,
+                    &read_frame,
+                    &recv_spec(&pack, &flow_read).unwrap_or(spec),
+                ) {
                     if resp.len() >= 4 + backup.payload.len() {
                         let got = &resp[4..4 + backup.payload.len()];
                         if got == backup.payload.as_slice() {
@@ -1529,7 +1609,6 @@ pub fn run_restore(opts: &RestoreOptions) -> i32 {
     say!("\n✓ 已回滚到备份状态");
     0
 }
-
 
 #[cfg(test)]
 mod backup_tests {
@@ -1554,20 +1633,38 @@ payload_before: 90 01 20 03 00
 
     #[test]
     fn parse_backup_rejects_missing_or_empty() {
-        assert!(parse_backup("addr: 0x0888
-").is_err(), "缺 payload 应报错");
-        assert!(parse_backup("payload_before: 90
-").is_err(), "缺 addr 应报错");
         assert!(
-            parse_backup("addr: 0x0888
+            parse_backup(
+                "addr: 0x0888
+"
+            )
+            .is_err(),
+            "缺 payload 应报错"
+        );
+        assert!(
+            parse_backup(
+                "payload_before: 90
+"
+            )
+            .is_err(),
+            "缺 addr 应报错"
+        );
+        assert!(
+            parse_backup(
+                "addr: 0x0888
 payload_before: 
-").is_err(),
+"
+            )
+            .is_err(),
             "空载荷应报错"
         );
         assert!(
-            parse_backup("addr: 0xZZ
+            parse_backup(
+                "addr: 0xZZ
 payload_before: 90
-").is_err(),
+"
+            )
+            .is_err(),
             "非法 addr 应报错"
         );
     }

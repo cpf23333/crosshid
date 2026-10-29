@@ -86,6 +86,9 @@
 
 ## 已完成（近期）
 
+- [x] **真机补齐**：Rapoo `restore --yes` 回滚闭环、`[safety]` 关闭后的跳过行为、
+      T88 菜单 ✓ 标记、安装版 smoke（验证记录 §38）
+
 - [x] **D1 `[safety]` 接线**：`safety_flags` 控制备份/回读/回滚；关闭时 set 与 verify 都告警；
       L0-L2 不变量不受影响（4 个单测）
 - [x] **D2 `crosshid restore`**：解析备份载荷（`parse_backup` + 4 单测），

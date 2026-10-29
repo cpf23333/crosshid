@@ -1,0 +1,7 @@
+# 默认统一成 LF 入库；Windows 上 core.autocrlf 会让 checkout 变 CRLF，
+# 而 git hook / shell 脚本带 CRLF 时 shebang 会变成 /bin/sh\r，直接报 bad interpreter。
+* text=auto
+
+# git hook 与 shell 脚本必须 LF
+.githooks/* text eol=lf
+*.sh text eol=lf

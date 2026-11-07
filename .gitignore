@@ -9,6 +9,10 @@
 /state.toml
 /backup/
 
+# ---- 本地 demo 产物（Task 2 骨架，正式实现改用设备包 asset）----
+/crates/gui/ui/overlay-demo.wasm
+/crates/gui/ui/overlay-hang.wasm
+
 # ---- 运行期产物 ----
 /out/
 *.log

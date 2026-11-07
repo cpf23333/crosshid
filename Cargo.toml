@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/gui"]
+members = [".", "crates/gui", "crates/chdl"]
 [package]
 name = "crosshid"
 version = "0.1.0"

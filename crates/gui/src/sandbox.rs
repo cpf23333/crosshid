@@ -114,6 +114,43 @@ pub fn serve(packs: &[(String, PathBuf)], req: &Request<Vec<u8>>) -> Response<Ve
     }
 }
 
+/// 读取设备包 `ui/` 下的一个资源（供悬浮窗 wasm 字节用）。
+///
+/// 校验与 `serve` 相同：拒绝绝对路径/`..`/冒号，规范化后必须仍在 `ui/` 下。
+pub fn asset_bytes(
+    packs: &[(String, PathBuf)],
+    pack_id: &str,
+    rel: &str,
+) -> Result<Vec<u8>, String> {
+    let raw = rel.trim();
+    if raw.is_empty() {
+        return Err("asset 路径为空".into());
+    }
+    let bad_seg = raw
+        .split(['/', '\\'])
+        .any(|s| s.is_empty() || s == ".." || s == ".");
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') || bad_seg {
+        return Err(format!("非法 asset 路径: {rel}"));
+    }
+
+    let (_, dir) = packs
+        .iter()
+        .find(|(id, _)| id == pack_id)
+        .ok_or_else(|| format!("没有设备包 {pack_id}"))?;
+    let ui = dir.join("ui");
+    let canon_root = ui
+        .canonicalize()
+        .map_err(|_| format!("设备包没有 ui/ 目录: {}", ui.display()))?;
+    let full = ui.join(raw);
+    let canon = full
+        .canonicalize()
+        .map_err(|_| format!("asset 不存在: {rel}"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err("asset 越出 ui/ 目录".into());
+    }
+    std::fs::read(&canon).map_err(|e| format!("读取 asset 失败: {e}"))
+}
+
 fn not_found(why: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(404)
@@ -128,4 +165,40 @@ fn forbidden(why: &str) -> Response<Vec<u8>> {
         .header("Content-Type", "text/plain; charset=utf-8")
         .body(why.as_bytes().to_vec())
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_pack(name: &str) -> Vec<(String, PathBuf)> {
+        let dir =
+            std::env::temp_dir().join(format!("crosshid-asset-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui/overlay")).unwrap();
+        std::fs::write(dir.join("ui/overlay/demo.wasm"), b"\0asm").unwrap();
+        std::fs::write(dir.join("device.toml"), b"[pack]\n").unwrap();
+        vec![("test.asset".to_string(), dir)]
+    }
+
+    #[test]
+    fn reads_asset_under_ui() {
+        let packs = tmp_pack("ok");
+        let bytes = asset_bytes(&packs, "test.asset", "overlay/demo.wasm").unwrap();
+        assert_eq!(bytes, b"\0asm");
+    }
+
+    #[test]
+    fn rejects_traversal() {
+        let packs = tmp_pack("traversal");
+        assert!(asset_bytes(&packs, "test.asset", "../device.toml").is_err());
+        assert!(asset_bytes(&packs, "test.asset", "..\\device.toml").is_err());
+        assert!(asset_bytes(&packs, "test.asset", "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_pack() {
+        let packs = tmp_pack("unknown");
+        assert!(asset_bytes(&packs, "nope", "overlay/demo.wasm").is_err());
+    }
 }

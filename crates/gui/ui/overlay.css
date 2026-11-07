@@ -1,0 +1,29 @@
+/* 悬浮窗宿主页面：每个片区一个 canvas（由 catalog 动态创建）。 */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+
+#root {
+  position: fixed;
+  inset: 0;
+}
+
+canvas.region {
+  position: absolute;
+  display: block;
+}
+
+.drag {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 18px;
+  cursor: move;
+  z-index: 10;
+}

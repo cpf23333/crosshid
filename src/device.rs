@@ -88,12 +88,9 @@ pub fn run_read(opts: &ReadOptions) -> i32 {
     }
     say!("设备  {}  ({})", pack.pack.name, pack.pack.id);
 
-    let win = match pack.transport.get("windows") {
-        Some(w) => w,
-        None => {
-            say!("✗ 缺少 [transport.windows]");
-            return 1;
-        }
+    let Ok(win) = pack.transport_here() else {
+        say!("✗ 缺少当前系统的 transport");
+        return 1;
     };
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
@@ -342,7 +339,10 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     };
     let read_len = cap.read_len.unwrap_or(write_len);
 
-    let win = pack.transport.get("windows").unwrap();
+    let Ok(win) = pack.transport_here() else {
+        say!("✗ 缺少当前系统的 transport");
+        return 1;
+    };
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
@@ -632,7 +632,7 @@ pub fn read_value(pack_dir: &str, cap_name: &str) -> Result<i64, String> {
         .read_len
         .or(cap.write_payload.as_ref().map(|p| p.len))
         .ok_or("缺少 read_len")?;
-    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let win = pack.transport_here()?;
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
@@ -932,7 +932,7 @@ fn send_frame(
         .frames
         .get(frame_name)
         .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
-    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let win = pack.transport_here()?;
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
@@ -1046,7 +1046,7 @@ pub fn poll_value(pack: &DevicePack, cap_name: &str) -> Result<i64, String> {
         .get(frame_name)
         .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
 
-    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let win = pack.transport_here()?;
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
@@ -1487,7 +1487,10 @@ pub fn run_restore(opts: &RestoreOptions) -> i32 {
     }
 
     let safety = safety_flags(&pack);
-    let win = pack.transport.get("windows").unwrap();
+    let Ok(win) = pack.transport_here() else {
+        say!("✗ 缺少当前系统的 transport");
+        return 1;
+    };
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
@@ -1794,7 +1797,7 @@ fn read_table_blob(
     };
     let len = cap.read_len.unwrap_or_else(|| spec.bytes());
 
-    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let win = pack.transport_here()?;
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);
@@ -1867,7 +1870,7 @@ pub fn table_set(
         Err(e) => return Err(format!("L3 {e}")),
     }
 
-    let win = pack.transport.get("windows").ok_or("缺少 transport")?;
+    let win = pack.transport_here()?;
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
     let report_id = win.report_id.map(|v| v as u8);

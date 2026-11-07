@@ -175,6 +175,7 @@ pub fn selftest() -> i32 {
             vendor: String::new(),
             model: String::new(),
             readable: true,
+            platforms: Vec::new(),
             notes: None,
         },
         matcher: crate::pack::MatchRule {

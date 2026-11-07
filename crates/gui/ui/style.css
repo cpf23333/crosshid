@@ -26,6 +26,46 @@ aside {
   width: 260px; border-right: 1px solid var(--line);
   padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
 }
+.ov-stage {
+  position: relative;
+  margin: 10px 0;
+  background: #171717;
+  border: 1px solid #3a3a3a;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.ov-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid #4a9;
+  background: rgba(74, 153, 153, 0.18);
+  color: #fff;
+  font-size: 12px;
+  cursor: move;
+}
+
+.ov-box .ov-label {
+  padding: 2px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ov-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 9px;
+  height: 9px;
+  background: #4a9;
+  cursor: nwse-resize;
+}
+
+.device.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .device {
   text-align: left; cursor: pointer; padding: 10px 12px;
   background: var(--panel); color: var(--text);

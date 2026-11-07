@@ -55,10 +55,7 @@ pub struct HidTransport {
 impl HidTransport {
     /// 按设备包声明打开设备。
     pub fn open(pack: &DevicePack) -> Result<Self, String> {
-        let win = pack
-            .transport
-            .get("windows")
-            .ok_or_else(|| "设备包缺少 [transport.windows]".to_string())?;
+        let win = pack.transport_here()?;
         let frame_len = win.frame_len.unwrap_or(0);
         let usage = win.usage.map(|v| v as u16);
         let api_prefix = win.api_prefix.map(|v| v as u8);
@@ -342,8 +339,10 @@ pub fn probe(pack: &DevicePack) -> Probe {
     let Ok(api) = HidApi::new() else {
         return Probe::NotFound;
     };
-    let win = pack.transport.get("windows");
-    let host_buses: Vec<String> = win.map(|w| w.buses.clone()).unwrap_or_default();
+    let host_buses: Vec<String> = pack
+        .transport_here()
+        .map(|w| w.buses.clone())
+        .unwrap_or_default();
     let pids: Vec<u16> = match &pack.matcher.pid {
         crate::pack::PidList::One(v) => vec![*v as u16],
         crate::pack::PidList::Many(v) => v.iter().map(|x| *x as u16).collect(),

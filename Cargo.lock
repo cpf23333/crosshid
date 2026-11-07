@@ -586,6 +586,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crosshid-chdl"
+version = "0.1.0"
+
+[[package]]
 name = "crosshid-gui"
 version = "0.1.0"
 dependencies = [
@@ -594,6 +598,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "toml 0.8.2",
 ]
 
 [[package]]

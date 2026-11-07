@@ -70,6 +70,10 @@ pub struct DeviceInfo {
     /// 设备是否支持读回真实状态
     #[serde(default)]
     pub readable: bool,
+    /// 设备包支持的平台；缺省 = `["windows"]`（兼容现有包）。
+    /// 每个平台必须有对应的 `[transport.<os>]`（见 `platform` 模块）。
+    #[serde(default)]
+    pub platforms: Vec<String>,
     #[serde(default)]
     pub notes: Option<String>,
 }
@@ -372,6 +376,9 @@ pub struct UiSpec {
     /// `generic`       = 忽略设备界面，始终用容器通用渲染器（保持统一外观）
     #[serde(default = "default_ui_mode")]
     pub mode: String,
+    /// `[ui.overlay.*]`：悬浮窗片区声明（可选）
+    #[serde(default)]
+    pub overlay: Option<crate::overlay_spec::OverlaySpec>,
 }
 
 fn default_ui_mode() -> String {
@@ -405,22 +412,32 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
     if p.matcher.usage_pages.is_empty() {
         errs.push("match.usage_pages 必填（确认厂商通道存在）".into());
     }
-    let win = p.transport.get("windows");
-    match win {
-        None => errs.push("缺少 [transport.windows]".into()),
-        Some(t) => {
-            if t.frame_len.is_none() {
-                errs.push("transport.windows.frame_len 必填".into());
-            }
-            if t.recv_mode.is_none() {
-                errs.push("transport.windows.recv_mode 必填（control | interrupt）".into());
-            }
-            if let Some(s) = &t.status {
-                if !["verified", "unverified", "unsupported"].contains(&s.as_str()) {
-                    errs.push(format!("transport.windows.status 取值非法: {s}"));
+    // 逐平台校验：先确认平台名合法，再要求对应 transport 完整。
+    for os in crate::platform::effective_platforms(p) {
+        if !crate::platform::KNOWN_PLATFORMS.contains(&os.as_str()) {
+            errs.push(format!(
+                "[device] platforms 取值非法: {os}（可选 windows / linux / macos）"
+            ));
+            continue;
+        }
+        match p.transport.get(&os) {
+            None => errs.push(format!("缺少 [transport.{os}]")),
+            Some(t) => {
+                if t.frame_len.is_none() {
+                    errs.push(format!("transport.{os}.frame_len 必填"));
                 }
-            } else {
-                errs.push("transport.windows.status 必填".into());
+                if t.recv_mode.is_none() {
+                    errs.push(format!(
+                        "transport.{os}.recv_mode 必填（control | interrupt）"
+                    ));
+                }
+                if let Some(s) = &t.status {
+                    if !["verified", "unverified", "unsupported"].contains(&s.as_str()) {
+                        errs.push(format!("transport.{os}.status 取值非法: {s}"));
+                    }
+                } else {
+                    errs.push(format!("transport.{os}.status 必填"));
+                }
             }
         }
     }
@@ -607,6 +624,7 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
             }
         }
     }
+    errs.extend(crate::overlay_spec::validate(p));
     errs
 }
 
@@ -675,6 +693,10 @@ pub struct PackScan {
     /// 设备能否读回真实状态（`[device] readable`）：应用与用户据此决定
     /// "显示的是实时值还是本程序上次设置"
     pub readable: bool,
+    /// 设备包声明的平台（缺省 windows）
+    pub platforms: Vec<String>,
+    /// 当前 OS 是否支持（在 platforms 里且 transport 存在）
+    pub supported_here: bool,
     /// 解析或 schema 校验失败时的错误（成功为 None）
     pub error: Option<String>,
 }
@@ -725,6 +747,8 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
                         name: p.pack.name.clone(),
                         version: p.pack.version.clone().unwrap_or_default(),
                         readable: p.device.readable,
+                        platforms: crate::platform::effective_platforms(&p),
+                        supported_here: crate::platform::supported_here(&p),
                         error: if errs.is_empty() {
                             None
                         } else {
@@ -740,6 +764,8 @@ pub fn scan_data_dir(raw: &str) -> ScanOutcome {
                     name: String::new(),
                     version: String::new(),
                     readable: false,
+                    platforms: Vec::new(),
+                    supported_here: false,
                     error: Some(e),
                 }),
             }

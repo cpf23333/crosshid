@@ -275,7 +275,7 @@ fn run_settings(args: &[String]) -> ExitCode {
                     }
                 ),
                 None => println!(
-                    "  ✓ {}  {}  v{}  {}",
+                    "  ✓ {}  {}  v{}  {}  平台: {}  {}",
                     p.name,
                     p.id,
                     p.version,
@@ -283,6 +283,12 @@ fn run_settings(args: &[String]) -> ExitCode {
                         "可回读"
                     } else {
                         "只写（显示上次设置）"
+                    },
+                    p.platforms.join(","),
+                    if p.supported_here {
+                        "当前系统支持"
+                    } else {
+                        "当前系统不支持"
                     }
                 ),
             }

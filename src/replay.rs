@@ -145,9 +145,12 @@ pub fn run(opts: &Options) -> i32 {
         return 1;
     }
 
-    let Some(win) = pack.transport.get("windows") else {
-        println!("  ✗ 缺少 [transport.windows]");
-        return 1;
+    let win = match pack.transport_here() {
+        Ok(w) => w,
+        Err(e) => {
+            println!("  ✗ {e}");
+            return 1;
+        }
     };
     let frame_len = win.frame_len.unwrap_or(0);
     let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));

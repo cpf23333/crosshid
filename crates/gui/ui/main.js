@@ -53,18 +53,22 @@ async function loadDevices() {
     return;
   }
   for (const p of packs) {
+    const supported = p.supportedHere !== false;
     const card = document.createElement("button");
-    card.className = "device";
+    card.className = "device" + (supported ? "" : " disabled");
+    card.title = supported ? "" : p.unsupportedReason || "当前系统不支持该设备包";
     card.innerHTML = `
       <span class="d-name">${p.name}</span>
-      <span class="d-meta" title="${p.readable ? "设备可回读：显示实时值" : "设备只写：读不到当前状态，显示本程序上次设置"}">${p.vendor} ${p.model} · ${p.readable ? "可回读" : "只写 · 显示上次设置"}</span>
+      <span class="d-meta" title="${supported ? (p.readable ? "设备可回读：显示实时值" : "设备只写：读不到当前状态，显示本程序上次设置") : "当前系统不支持"}">${p.vendor} ${p.model} · ${supported ? (p.readable ? "可回读" : "只写 · 显示上次设置") : "当前系统不支持"}</span>
     `;
-    card.onclick = () => selectPack(p, card);
+    card.onclick = supported
+      ? () => selectPack(p, card)
+      : () => setStatus(p.unsupportedReason || "当前系统不支持该设备包", true);
     devicesEl.appendChild(card);
   }
   setStatus(`已加载 ${packs.length} 个设备包`);
-  // 默认选中第一个设备，省掉一次点击
-  const first = devicesEl.querySelector(".device");
+  // 默认选中第一个当前系统支持的设备，省掉一次点击
+  const first = devicesEl.querySelector(".device:not(.disabled)");
   if (first) first.click();
 }
 
@@ -366,11 +370,178 @@ async function applySettings(applyFn) {
 sApply.onclick = () => applySettings(() => invoke("settings_apply", { path: sPath.value }));
 document.getElementById("settings-reset").onclick = () => applySettings(() => invoke("settings_reset"));
 
+// ---- 悬浮窗编辑器 ----
+const overlayView = document.getElementById("overlay-view");
+const ovCatalogEl = document.getElementById("overlay-catalog");
+const ovStage = document.getElementById("overlay-stage");
+const ovResult = document.getElementById("overlay-result");
+const ovSave = document.getElementById("overlay-save");
+let ovCatalog = [];
+let ovLayout = null;
+let ovSeq = 0;
+
+function ovPaintResult(text) {
+  ovResult.hidden = !text;
+  ovResult.textContent = text || "";
+}
+
+function ovStageSize() {
+  return [ovLayout.window.width, ovLayout.window.height];
+}
+
+function ovPositionBox(box, inst) {
+  const [x, y, w, h] = inst.rect;
+  box.style.left = `${x}px`;
+  box.style.top = `${y}px`;
+  box.style.width = `${w}px`;
+  box.style.height = `${h}px`;
+}
+
+function ovClamp(inst) {
+  const [W, H] = ovStageSize();
+  let [x, y, w, h] = inst.rect;
+  w = Math.max(16, Math.min(W, w));
+  h = Math.max(16, Math.min(H, h));
+  x = Math.max(0, Math.min(W - w, x));
+  y = Math.max(0, Math.min(H - h, y));
+  inst.rect = [x, y, w, h];
+}
+
+function ovRender() {
+  const [W, H] = ovStageSize();
+  ovStage.style.width = `${W}px`;
+  ovStage.style.height = `${H}px`;
+  ovStage.innerHTML = "";
+
+  for (const inst of ovLayout.regions) {
+    const spec = ovCatalog.find((c) => c.pack === inst.pack && c.region === inst.region);
+    const box = document.createElement("div");
+    box.className = "ov-box";
+    ovPositionBox(box, inst);
+    box.innerHTML = `<div class="ov-label">${escapeHtml(spec ? spec.name : `${inst.pack}::${inst.region}`)}</div><div class="ov-resize" title="缩放"></div>`;
+    ovStage.appendChild(box);
+    ovBindDrag(box, inst);
+  }
+}
+
+function ovBindDrag(box, inst) {
+  const label = box.querySelector(".ov-label");
+  const handle = box.querySelector(".ov-resize");
+
+  label.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const start = { x: e.clientX, y: e.clientY, rect: [...inst.rect] };
+    const move = (ev) => {
+      inst.rect = [start.rect[0] + ev.clientX - start.x, start.rect[1] + ev.clientY - start.y, start.rect[2], start.rect[3]];
+      ovClamp(inst);
+      ovPositionBox(box, inst);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  });
+
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const start = { x: e.clientX, y: e.clientY, rect: [...inst.rect] };
+    const move = (ev) => {
+      inst.rect = [start.rect[0], start.rect[1], start.rect[2] + ev.clientX - start.x, start.rect[3] + ev.clientY - start.y];
+      ovClamp(inst);
+      ovPositionBox(box, inst);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  });
+}
+
+function ovAddRegion(spec) {
+  const [W, H] = ovStageSize();
+  const w = spec.size ? spec.size[0] : 180;
+  const h = spec.size ? spec.size[1] : 80;
+  const n = ovLayout.regions.length;
+  ovLayout.regions.push({
+    id: `r${++ovSeq}`,
+    pack: spec.pack,
+    region: spec.region,
+    rect: [Math.min(8 + n * 8, W - w), Math.min(8 + n * 8, H - h), w, h],
+  });
+  ovRender();
+}
+
+function ovRenderCatalog() {
+  ovCatalogEl.innerHTML = "";
+  if (ovCatalog.length === 0) {
+    ovCatalogEl.innerHTML = '<span class="hint">没有设备包声明 [ui.overlay.*] 片区。</span>';
+    return;
+  }
+  for (const spec of ovCatalog) {
+    const b = document.createElement("button");
+    b.className = "ghost";
+    b.textContent = `+ ${spec.name}`;
+    b.title = `${spec.pack}::${spec.region}`;
+    b.onclick = () => ovAddRegion(spec);
+    ovCatalogEl.appendChild(b);
+  }
+}
+
+async function openOverlayEditor() {
+  try {
+    await invoke("close_device_ui").catch(() => {});
+    deviceView.hidden = true;
+    settingsView.hidden = true;
+    overlayView.hidden = false;
+    ovCatalog = await invoke("overlay_catalog");
+    ovLayout = await invoke("overlay_get");
+    if (!ovLayout.window) ovLayout.window = { width: 420, height: 160, topmost: true, interactive: true, opacity: 1 };
+    ovSeq = ovLayout.regions.length;
+    ovPaintResult("");
+    ovRenderCatalog();
+    ovRender();
+    setStatus("悬浮窗编辑器：拖动/缩放片区，保存后生效");
+  } catch (e) {
+    setStatus("打开悬浮窗编辑器失败: " + e, true);
+  }
+}
+
+function closeOverlayEditor() {
+  overlayView.hidden = true;
+  deviceView.hidden = false;
+  const card = [...devicesEl.children].find((el) => el.classList.contains("active"));
+  if (currentPack && card) selectPack(currentPack, card);
+  else setStatus("就绪");
+}
+
+ovSave.onclick = async () => {
+  try {
+    for (const inst of ovLayout.regions) ovClamp(inst);
+    await invoke("overlay_save", { layout: ovLayout });
+    ovPaintResult("已保存 overlay.toml");
+    setStatus("悬浮窗布局已保存");
+  } catch (e) {
+    ovPaintResult("保存失败: " + e);
+    setStatus("悬浮窗保存失败: " + e, true);
+  }
+};
+
+document.getElementById("open-overlay").onclick = openOverlayEditor;
+document.getElementById("overlay-cancel").onclick = closeOverlayEditor;
+
 // 托盘「设置…」→ 后端置标志位，这里定时取走
 async function pollUiRequest() {
   try {
     const req = await invoke("ui_take_request");
     if (req === "settings") openSettings();
+    if (req === "overlay") openOverlayEditor();
   } catch (e) {
     setStatus("设置轮询失败: " + e, true);
     document.title = "POLLERR: " + e;

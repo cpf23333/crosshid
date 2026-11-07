@@ -1,0 +1,13 @@
+[package]
+name = "crosshid-chdl"
+version = "0.1.0"
+edition = "2021"
+description = "CHDL guest SDK: build display lists/events for crosshid overlay regions"
+
+[lib]
+name = "chdl"
+path = "src/lib.rs"
+
+[[example]]
+name = "demo"
+path = "examples/demo.rs"

@@ -24,6 +24,10 @@ pub fn spawn_all(packs: Vec<Arc<DevicePack>>) -> Values {
     let values: Values = Arc::new(Mutex::new(HashMap::new()));
 
     for pack in packs {
+        // 不支持的平台不启动监听线程：避免在错误的 OS 上抢设备。
+        if !crate::platform::supported_here(&pack) {
+            continue;
+        }
         for (cap_name, cap) in &pack.capabilities {
             if cap.kind != "listen" {
                 continue;

@@ -21,10 +21,11 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use crosshid::pack::{self, DevicePack};
 
+mod overlay;
 mod sandbox;
 use crosshid::tray::{Action, MenuNode};
 use crosshid::{device, listener, settings, state as mem};
@@ -51,6 +52,8 @@ pub struct AppState {
     pub device_windows: Arc<Mutex<HashMap<String, String>>>,
     /// 主窗口待处理的 UI 请求（托盘「设置…」等）；前端定时取走
     pub want_settings: Arc<std::sync::atomic::AtomicBool>,
+    /// 主窗口待处理的「打开悬浮窗编辑器」请求（调试钩子/未来托盘入口）
+    pub want_overlay_editor: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -85,6 +88,7 @@ impl AppState {
             packs: Arc::new(Mutex::new(packs)),
             actions: Arc::new(Mutex::new(HashMap::new())),
             want_settings: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            want_overlay_editor: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             device_windows: Arc::new(Mutex::new(HashMap::new())),
             device_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -107,13 +111,18 @@ fn ui_take_request(webview: tauri::Webview, state: tauri::State<'_, AppState>) -
         return None;
     }
     if state
+        .want_overlay_editor
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return Some("overlay".into());
+    }
+    if state
         .want_settings
         .swap(false, std::sync::atomic::Ordering::Relaxed)
     {
-        Some("settings".into())
-    } else {
-        None
+        return Some("settings".into());
     }
+    None
 }
 
 // ---------------------------------------------------------------- 设置（数据目录）
@@ -300,6 +309,12 @@ pub struct PackInfo {
     pub has_ui: bool,
     /// 界面模式：replace = 用设备界面替换通用渲染器；generic = 始终用通用渲染器
     pub ui_mode: String,
+    /// 设备包声明的平台（缺省 windows）
+    pub platforms: Vec<String>,
+    /// 当前 OS 是否支持该设备包
+    pub supported_here: bool,
+    /// 不支持时的可读原因
+    pub unsupported_reason: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -399,6 +414,9 @@ fn packs(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<Pack
                         .as_ref()
                         .map(|u| u.mode.clone())
                         .unwrap_or_else(|| "replace".to_string()),
+                    platforms: crosshid::platform::effective_platforms(&p.pack),
+                    supported_here: crosshid::platform::supported_here(&p.pack),
+                    unsupported_reason: crosshid::platform::unsupported_reason(&p.pack),
                 })
                 .collect()
         })
@@ -407,7 +425,7 @@ fn packs(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<Pack
 
 /// 列出某个设备包声明的全部能力（含取值域，供前端画控件）
 /// 收集某个设备包的界面能力描述（主窗口与设备窗口共用）
-fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
+pub(crate) fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
     let packs = state.packs.lock().unwrap();
     let Some(loaded) = packs.iter().find(|p| p.pack.pack.id == pack_id) else {
         return Vec::new();
@@ -478,7 +496,7 @@ fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
         let mut init_vars: std::collections::BTreeMap<String, u8> = Default::default();
         if memo_frame.is_none() {
             if let Some(slot) = &slot {
-                if let Some((f, v)) = device::initial_state(&p, slot) {
+                if let Some((f, v)) = device::initial_state(p, slot) {
                     init_frame = Some(f);
                     init_vars = v;
                 }
@@ -1110,6 +1128,28 @@ pub fn run() {
     // 托盘/CLI 模式下不打印日志；GUI 里日志走 stderr
     crosshid::device::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
 
+    // WebView2 默认把 profile 放在 %LOCALAPPDATA%\dev.crosshid.app。
+    // 实测某些机器上，exe 不在 C: 时 WebView2 无法使用 C: 上的 profile
+    // （0x800700AA / os error 5）。这种情况下把 profile 放到 exe 旁边。
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        if let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA"))
+        {
+            let drive = |p: &std::path::Path| {
+                p.components()
+                    .next()
+                    .map(|c| c.as_os_str().to_ascii_lowercase())
+            };
+            if let (Some(exe_dir), Some(exe_drive)) = (exe.parent(), drive(&exe)) {
+                if drive(std::path::Path::new(&local)) != Some(exe_drive) {
+                    let profile = exe_dir.join("webview2");
+                    let _ = std::fs::create_dir_all(&profile);
+                    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &profile);
+                }
+            }
+        }
+    }
+
     tauri::Builder::default()
         // 设备界面的资源只从各设备自己的 ui/ 目录取（见 sandbox.rs）
         .register_uri_scheme_protocol("crosshid", |ctx, request| {
@@ -1126,10 +1166,24 @@ pub fn run() {
                 .unwrap_or_default();
             sandbox::serve(&list, &request)
         })
+        // 关主窗口 = 隐藏到托盘（悬浮窗/托盘继续常驻）；托盘「退出」才真正退出。
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             // 设备包只来自数据目录（settings 解析）；安装包不携带副本
             let state = AppState::load();
             app.manage(state);
+            if std::env::var("CROSSHID_DEBUG_OVERLAY_EDITOR").is_ok() {
+                app.state::<AppState>()
+                    .want_overlay_editor
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let handle = app.handle().clone();
             {
                 let state = app.state::<AppState>();
@@ -1147,6 +1201,12 @@ pub fn run() {
                 });
             }
             // 调试钩子：无人值守时自动打开某个设备界面（正常使用不会触发）
+            // 调试钩子：无人值守时自动显示悬浮窗（正常使用不会触发）
+            if std::env::var("CROSSHID_DEBUG_OVERLAY").is_ok() {
+                if let Err(e) = overlay::toggle(&handle, true) {
+                    eprintln!("[overlay] {e}");
+                }
+            }
             if let Ok(spec) = std::env::var("CROSSHID_DEBUG_OPEN_DEVICE") {
                 // 支持 "pack-id?query" 形式（query 透传给设备页面，便于自检）
                 let (id, query) = match spec.split_once('?') {
@@ -1182,6 +1242,15 @@ pub fn run() {
             do_action,
             open_device_ui,
             close_device_ui,
+            overlay::overlay_start_drag,
+            overlay::overlay_catalog,
+            overlay::overlay_state,
+            overlay::overlay_action,
+            overlay::overlay_asset,
+            overlay::overlay_toggle,
+            overlay::overlay_set_interactive,
+            overlay::overlay_get,
+            overlay::overlay_save,
             dev_caps,
             dev_listen,
             dev_get,

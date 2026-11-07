@@ -64,6 +64,10 @@ pub enum MenuNode {
 
 /// 把一个设备包编译成菜单计划（纯数据，不碰 UI）。
 pub fn plan_pack(pi: usize, p: &DevicePack) -> Vec<MenuNode> {
+    // 当前 OS 不支持的包不进托盘菜单（与设备列表一致）。
+    if !crate::platform::supported_here(p) {
+        return Vec::new();
+    }
     struct Entry {
         title: String,
         order: i64,

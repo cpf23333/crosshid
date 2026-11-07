@@ -128,9 +128,12 @@ pub fn run(opts: &Options) -> i32 {
         return 1;
     }
 
-    let Some(win) = pack.transport.get("windows") else {
-        println!("  ✗ 设备包缺少 [transport.windows]");
-        return 1;
+    let win = match pack.transport_here() {
+        Ok(w) => w,
+        Err(e) => {
+            println!("  ✗ {e}");
+            return 1;
+        }
     };
     let frame_len = win.frame_len.unwrap_or(0);
     let recv_mode = win.recv_mode.clone().unwrap_or_else(|| "control".into());

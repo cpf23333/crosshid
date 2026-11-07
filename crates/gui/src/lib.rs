@@ -27,6 +27,7 @@ use crosshid::pack::{self, DevicePack};
 
 mod overlay;
 mod sandbox;
+pub mod single_instance;
 use crosshid::tray::{Action, MenuNode};
 use crosshid::{device, listener, settings, state as mem};
 

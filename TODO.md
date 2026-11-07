@@ -49,7 +49,7 @@
 | 8 | ~~replay 缺参数提示~~ | `src/replay.rs` | 已列出抓包里该参数出现过的值 |
 | 9 | ~~数据目录只能一个~~ | `src/settings.rs` | 已支持 `extra_devices_dirs`（`settings --add-devices-dir`） |
 | 10 | 安装版首次启动没有可直接点的入口 | `crates/gui` | 归到 P0 首次启动引导 |
-| 11 | **单实例保护**：托盘里已有一个实例时，再次双击会抢 WebView2 profile（`0x800700AA`）直接闪退 | `crates/gui` | 实测复现；应改成第二次启动唤起已有窗口。可用 `tauri-plugin-single-instance`，或命名互斥量 + IPC/窗口消息 |
+| 11 | ~~单实例保护~~（已实现 2026-11-07） | `crates/gui` | 命名互斥量 `Local\CrossHid.SingleInstance`，第二个进程在 Tauri/WebView2 初始化前退出，并用 `FindWindowW` + `ShowWindow` 唤起已有主窗；实测第二实例 133 ms 退出、第一实例保持运行 |
 
 ---
 

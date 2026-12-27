@@ -1,5 +1,5 @@
-import { Scroll, Text, View, WebView, effect, host, mount, signal } from "nsh";
-import { Input } from "nsh/base";
+import { Image, Scroll, Text, View, WebView, effect, host, mount, signal } from "nsh";
+import { Input, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Application, Tray, Window, currentWindow } from "nsh/desktop";
 import trayBattery000 from "./tray-battery-000.png";
 import trayBattery020 from "./tray-battery-020.png";
@@ -164,6 +164,13 @@ function App() {
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
   const taskbarBgInput = signal("");
+  const iconEditorPack = signal("");
+  const iconEditorDevice = () => packs().find((p: any) => p.id === iconEditorPack());
+  const taskbarFontUnit = () => (taskbarConfig()?.font_unit === "px" ? "px" : "pt");
+  const iconPreviews = signal<Record<string, string>>({});
+  let iconPreviewSeq = 0;
+  const sidebarWidth = signal(280);
+  let sidebarSaveTimer: any = null;
   const themeAccent = signal("green");
   const themeCustom = signal("");
   const themeMsg = signal("");
@@ -444,11 +451,9 @@ function App() {
     if (p && !p.supportedHere) {
       status.set(p.unsupportedReason || "当前系统不支持该设备包");
     } else if (selected() === id) {
-      status.set(
-        p && p.hasUi && p.uiMode !== "generic"
-          ? "已加载 " + p.name + " 的设备界面（沙箱内）"
-          : p ? "已加载 " + p.name : "",
-      );
+      // Successful device load needs no debug-style footer line; keep the
+      // footer clear for action results and errors.
+      status.set("");
     }
   }
 
@@ -508,6 +513,23 @@ function App() {
     }
   }
 
+  async function refreshIconPreviews() {
+    const seq = ++iconPreviewSeq;
+    const list = packs();
+    const out: Record<string, string> = {};
+    await Promise.all(
+      list.map(async (p: any) => {
+        try {
+          const r: any = await host.call("taskbar.iconPreview", { pack: p.id });
+          if (r && r.dataUrl) out[p.id] = r.dataUrl;
+        } catch (_) {
+          // A preview failure must not affect the device list.
+        }
+      }),
+    );
+    if (seq === iconPreviewSeq) iconPreviews.set(out);
+  }
+
   async function init() {
     try {
       try {
@@ -516,11 +538,28 @@ function App() {
           themeAccent.set(savedTheme.accent);
           if (String(savedTheme.accent).startsWith("#")) themeCustom.set(savedTheme.accent);
         }
+        if (savedTheme && Number.isFinite(Number(savedTheme.sidebar_width))) {
+          sidebarWidth.set(Math.min(480, Math.max(220, Math.round(Number(savedTheme.sidebar_width)))));
+        }
       } catch (_) {
         // 主题读取失败时使用默认绿色
       }
+      try {
+        // The device card's ⋮ editor can be opened without ever visiting
+        // Settings, so taskbar config must be loaded at startup.
+        const tc: any = await host.call("taskbar.get");
+        taskbarConfig.set(tc);
+        if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
+          taskbarBgInput.set(tc.background);
+        } else {
+          taskbarBgInput.set("");
+        }
+      } catch (_) {
+        // 任务栏读取失败不阻塞设备列表
+      }
       const list: any = await host.call("packs.list");
       packs.set(list);
+      await refreshIconPreviews();
       const first = list.find((p: any) => p.supportedHere) || list[0];
       if (first) {
         await selectPack(first.id);
@@ -771,12 +810,7 @@ function App() {
     const cfg = taskbarConfig();
     if (!cfg) return;
     taskbarConfig.set({ ...cfg, [field]: value });
-    taskbarSaveSeq++;
-    if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
-    taskbarSaveTimer = setTimeout(() => {
-      taskbarSaveTimer = null;
-      saveTaskbarConfig();
-    }, 350);
+    taskbarMsg.set("有未保存的修改，点击「保存任务栏设置」后生效");
   }
 
   function taskbarNumberField(field: string, raw: any) {
@@ -801,10 +835,11 @@ function App() {
       const saved: any = await host.call("taskbar.save", { config: cfg });
       if (seq === taskbarSaveSeq) {
         taskbarConfig.set(saved);
-        taskbarMsg.set("任务栏设置已自动保存");
+        taskbarMsg.set("任务栏设置已保存");
+        await refreshIconPreviews();
       }
     } catch (e: any) {
-      if (seq === taskbarSaveSeq) taskbarMsg.set("自动保存失败: " + (e.message || e));
+      if (seq === taskbarSaveSeq) taskbarMsg.set("保存失败: " + (e.message || e));
     }
   }
 
@@ -822,6 +857,17 @@ function App() {
     } catch (e: any) {
       themeMsg.set("保存主题色失败: " + (e.message || e));
     }
+  }
+
+  function setSidebarWidth(size: any) {
+    const n = Math.round(Number(size));
+    if (!Number.isFinite(n)) return;
+    sidebarWidth.set(Math.min(480, Math.max(220, n)));
+    if (sidebarSaveTimer) clearTimeout(sidebarSaveTimer);
+    sidebarSaveTimer = setTimeout(() => {
+      sidebarSaveTimer = null;
+      host.call("theme.save", { sidebar_width: sidebarWidth() }).catch(() => {});
+    }, 300);
   }
 
   function iconOverrideFor(packId: string) {
@@ -852,6 +898,31 @@ function App() {
     } catch (e: any) {
       taskbarMsg.set("选择图片失败: " + (e.message || e));
     }
+  }
+
+  async function openIconEditor(packId: string) {
+    try {
+      // Always read the saved config here: unsaved Settings-page drafts must
+      // not be written accidentally by the icon modal's auto-save.
+      const tc: any = await host.call("taskbar.get");
+      taskbarConfig.set(tc);
+      if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
+        taskbarBgInput.set(tc.background);
+      } else {
+        taskbarBgInput.set("");
+      }
+      await refreshIconPreviews();
+    } catch (e: any) {
+      status.set("读取任务栏设置失败: " + (e.message || e));
+      return;
+    }
+    iconEditorPack.set(packId);
+    taskbarMsg.set("");
+  }
+
+  function closeIconEditor() {
+    iconEditorPack.set("");
+    taskbarMsg.set("");
   }
 
   async function scanSettings() {
@@ -905,7 +976,7 @@ function App() {
   setInterval(refreshTray, 2000);
 
   return (
-    <View class="flex-1 flex-col" style={{ backgroundColor: "#14161a" }}>
+    <View class="flex-1 flex-col" style={{ backgroundColor: "#14161a", position: "relative" }}>
       <View class="flex-row items-center gap-3 px-5 py-3 border-b" style={{ borderColor: "#2a2f37" }}>
         <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>CrossHid</Text>
         <Text class="text-xs" style={{ color: "#8b93a1" }}>跨品牌键鼠配置 · 设备知识全部来自设备包</Text>
@@ -936,9 +1007,21 @@ function App() {
           <Text class="text-xs" style={{ color: "#c7cdd6" }}>设置</Text>
         </View>
       </View>
-      <View class="flex-1 flex-row">
-        {view() === "devices" ? (
-        <View class="w-[260px] p-3 gap-2 border-r" style={{ borderColor: "#2a2f37" }}>
+      <ResizablePanelGroup
+        axis="horizontal"
+        class="flex-1"
+        handleClass="w-[3px] bg-[#2a2f37] group-hover:bg-[#3a414c] group-active:bg-[#5a6575]"
+        handleAccessibilityLabel="调整设备列表宽度"
+      >
+        <ResizablePanel
+          size={sidebarWidth()}
+          minSize={220}
+          maxSize={420}
+          fixed
+          visible={view() === "devices"}
+          onResize={({ size }: any) => setSidebarWidth(size)}
+        >
+        <View class="flex-1 p-3 gap-2">
           {packs().length === 0 ? (
             <Text class="text-xs" style={{ color: "#8b93a1" }}>没有找到设备包</Text>
           ) : null}
@@ -946,25 +1029,42 @@ function App() {
             <View class="gap-2">
               {packs().map((p: any) => (
                 <View
-                  class="rounded-lg border px-3 py-2 gap-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                  class="rounded-lg border px-3 py-2 flex-row items-center gap-2"
                   style={{
                     backgroundColor: "#1b1e24",
                     borderColor: selected() === p.id ? accent() : "#3a414c",
                     opacity: p.supportedHere === false ? 0.45 : 1,
                   }}
-                  onPress={() => selectPack(p.id)}
                 >
-                  <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>{p.name}</Text>
-                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                    {p.vendor} {p.model} · {p.supportedHere ? (p.readable ? "可回读" : "只写 · 显示上次设置") : "当前系统不支持"}
-                  </Text>
+                  {iconPreviews()[p.id] ? (
+                    <Image class="w-7 h-7" src={iconPreviews()[p.id]} />
+                  ) : (
+                    <View class="w-7 h-7" />
+                  )}
+                  <View
+                    class="flex-1 gap-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                    onPress={() => selectPack(p.id)}
+                  >
+                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>{p.name}</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      {p.vendor} {p.model} · {p.supportedHere ? (p.readable ? "可回读" : "只写 · 显示上次设置") : "当前系统不支持"}
+                    </Text>
+                  </View>
+                  <View
+                    class="rounded-md border px-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                    style={{ borderColor: "#3a414c" }}
+                    onPress={() => openIconEditor(p.id)}
+                  >
+                    <Text class="text-base" style={{ color: "#c7cdd6" }}>⋮</Text>
+                  </View>
                 </View>
               ))}
             </View>
           </Scroll>
         </View>
-        ) : null}
+        </ResizablePanel>
 
+        <ResizablePanel>
         <View class="flex-1 px-5 py-4 gap-2">
         {view() === "settings" ? (
           <Scroll class="flex-1">
@@ -974,7 +1074,7 @@ function App() {
               设备包放在 &lt;数据目录&gt;\devices\（每个设备一个含 device.toml 的子目录）；state.toml 与 backup\ 也在这个目录下。
             </Text>
             <Text class="text-xs" style={{ color: "#8b93a1" }}>
-              数据目录变更需点击「应用数据目录」；主题色和任务栏设置自动保存并即时生效。
+              数据目录变更需点击「应用数据目录」；主题色即时生效；任务栏设置修改后点击「保存任务栏设置」生效。
             </Text>
             <View class="rounded-xl p-4 gap-2 border" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>当前生效目录</Text>
@@ -1091,7 +1191,7 @@ function App() {
             </View>
             <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏电量条（Windows）</Text>
-              <Text class="text-xs" style={{ color: "#8b93a1" }}>修改后自动保存并约 1 秒内生效。</Text>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>修改后点击「保存任务栏设置」，约 1 秒内生效。</Text>
               {taskbarConfig() ? (
                 <View class="gap-2">
                   <View class="flex-row flex-wrap gap-2 items-center">
@@ -1144,7 +1244,7 @@ function App() {
                       style={{ borderColor: "#3a414c", backgroundColor: "#1b1e24" }}
                       onPress={applyTaskbarBgInput}
                     >
-                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>应用背景色</Text>
+                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>设置背景色</Text>
                     </View>
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
@@ -1233,13 +1333,32 @@ function App() {
                       value={String(taskbarConfig().rows ?? 2)}
                       onChange={(e: any) => taskbarNumberField("rows", e.value)}
                     />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字号(px)</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字体</Text>
+                    <Input
+                      class="w-44 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                      value={String(taskbarConfig().font_family ?? "Microsoft YaHei")}
+                      onChange={(e: any) => taskbarField("font_family", e.value)}
+                    />
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字号</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().font_px ?? 12)}
-                      onChange={(e: any) => taskbarNumberField("font_px", e.value)}
+                      value={String(taskbarFontUnit() === "px" ? (taskbarConfig().font_px ?? 12) : (taskbarConfig().font_pt ?? 9))}
+                      onChange={(e: any) => taskbarNumberField(taskbarFontUnit() === "px" ? "font_px" : "font_pt", e.value)}
                     />
+                    {["pt", "px"].map((unit) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: taskbarFontUnit() === unit ? accent() : "#3a414c",
+                          backgroundColor: taskbarFontUnit() === unit ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("font_unit", unit)}
+                      >
+                        <Text class="text-xs" style={{ color: taskbarFontUnit() === unit ? "#e6e8ec" : "#c7cdd6" }}>{unit}</Text>
+                      </View>
+                    ))}
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>水平偏移(px)</Text>
                     <Input
                       class="w-24 h-8 rounded-md px-2"
@@ -1248,57 +1367,44 @@ function App() {
                       onChange={(e: any) => taskbarNumberField("offset_x", e.value)}
                     />
                   </View>
-                  <View class="gap-1">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      设备图标（手动指定优先；否则设备包图标 → 设备类型 → 默认）
-                    </Text>
-                    {packs().map((p: any) => (
-                      <View class="flex-row flex-wrap gap-1 items-center">
-                        <Text class="text-xs w-32" style={{ color: "#c7cdd6" }}>{p.name}</Text>
-                        {[
-                          ["auto", "自动"],
-                          ["mouse", "鼠标"],
-                          ["keyboard", "键盘"],
-                          ["gamepad", "手柄"],
-                          ["headset", "耳机"],
-                          ["default", "默认"],
-                        ].map(([value, label]) => (
-                          <View
-                            class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                            style={{
-                              borderColor: iconOverrideFor(p.id).mode === value ? accent() : "#3a414c",
-                              backgroundColor: iconOverrideFor(p.id).mode === value ? accentSolid() : "transparent",
-                            }}
-                            onPress={() => {
-                              setIconOverride(p.id, { mode: value, path: "" });
-                              taskbarMsg.set("正在自动保存图标设置…");
-                            }}
-                          >
-                            <Text class="text-xs" style={{ color: iconOverrideFor(p.id).mode === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
-                          </View>
-                        ))}
-                        <View
-                          class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                          style={{
-                            borderColor: iconOverrideFor(p.id).mode === "custom" ? accent() : "#3a414c",
-                            backgroundColor: iconOverrideFor(p.id).mode === "custom" ? accentSolid() : "transparent",
-                          }}
-                          onPress={() => chooseTaskbarIcon(p.id)}
-                        >
-                          <Text class="text-xs" style={{ color: iconOverrideFor(p.id).mode === "custom" ? "#e6e8ec" : "#c7cdd6" }}>自定义图片…</Text>
-                        </View>
-                        {iconOverrideFor(p.id).mode === "custom" && iconOverrideFor(p.id).path ? (
-                          <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                            {String(iconOverrideFor(p.id).path).split(/[\\/]/).pop()}
-                          </Text>
-                        ) : null}
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字体快捷</Text>
+                    {[
+                      ["Microsoft YaHei", "微软雅黑"],
+                      ["Microsoft YaHei UI", "微软雅黑 UI"],
+                      ["Segoe UI", "Segoe UI"],
+                    ].map(([font, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: taskbarConfig().font_family === font ? accent() : "#3a414c",
+                          backgroundColor: taskbarConfig().font_family === font ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("font_family", font)}
+                      >
+                        <Text class="text-xs" style={{ color: taskbarConfig().font_family === font ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      可填系统已安装的字体名；pt 按 DPI 换算（9pt≈96 DPI 下 12px），px 为固定像素（6–32px）。
+                    </Text>
                   </View>
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    设备图标：在左侧设备卡片的「图标…」中按设备单独配置。
+                  </Text>
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>
                     只显示已连接且能读到电量的设备；悬浮显示详情，双击设备打开主窗口并选中。
                   </Text>
-                  {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
+                  <View class="flex-row items-center gap-2">
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ backgroundColor: accentSolid(), borderColor: accent() }}
+                      onPress={() => saveTaskbarConfig()}
+                    >
+                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>保存任务栏设置</Text>
+                    </View>
+                    {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
+                  </View>
                 </View>
               ) : (
                 <Text class="text-xs" style={{ color: "#8b93a1" }}>读取任务栏设置…</Text>
@@ -1587,7 +1693,8 @@ function App() {
           <Text class="text-sm" style={{ color: "#8b93a1" }}>从左侧选择一个设备</Text>
         )}
       </View>
-    </View>
+        </ResizablePanel>
+      </ResizablePanelGroup>
       <View class="px-5 py-2 border-t" style={{ borderColor: "#2a2f37" }}>
         <Text
           class="text-xs"
@@ -1596,6 +1703,86 @@ function App() {
           {status()}
         </Text>
       </View>
+      {iconEditorPack() ? (
+        <View
+          class="items-center justify-center"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.55)",
+          }}
+        >
+          <View
+            class="w-[480px] rounded-xl border p-4 gap-3"
+            style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}
+          >
+            <View class="flex-row items-center justify-between">
+              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>
+                任务栏图标 · {iconEditorDevice() ? iconEditorDevice().name : iconEditorPack()}
+              </Text>
+              <View
+                class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ borderColor: "#3a414c" }}
+                onPress={closeIconEditor}
+              >
+                <Text class="text-xs" style={{ color: "#c7cdd6" }}>关闭</Text>
+              </View>
+            </View>
+            {iconEditorDevice() ? (
+              <View class="gap-2">
+                <View class="flex-row flex-wrap gap-2 items-center">
+                  {[
+                    ["auto", "自动"],
+                    ["mouse", "鼠标"],
+                    ["keyboard", "键盘"],
+                    ["gamepad", "手柄"],
+                    ["headset", "耳机"],
+                    ["default", "默认"],
+                  ].map(([value, label]) => (
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: iconOverrideFor(iconEditorPack()).mode === value ? accent() : "#3a414c",
+                        backgroundColor: iconOverrideFor(iconEditorPack()).mode === value ? accentSolid() : "transparent",
+                      }}
+                      onPress={() => {
+                        setIconOverride(iconEditorPack(), { mode: value, path: "" });
+                        taskbarMsg.set("正在自动保存图标设置…");
+                      }}
+                    >
+                      <Text class="text-xs" style={{ color: iconOverrideFor(iconEditorPack()).mode === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                    </View>
+                  ))}
+                  <View
+                    class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                    style={{
+                      borderColor: iconOverrideFor(iconEditorPack()).mode === "custom" ? accent() : "#3a414c",
+                      backgroundColor: iconOverrideFor(iconEditorPack()).mode === "custom" ? accentSolid() : "transparent",
+                    }}
+                    onPress={() => chooseTaskbarIcon(iconEditorPack())}
+                  >
+                    <Text class="text-xs" style={{ color: iconOverrideFor(iconEditorPack()).mode === "custom" ? "#e6e8ec" : "#c7cdd6" }}>自定义图片…</Text>
+                  </View>
+                </View>
+                <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                  手动指定优先；否则设备包图标 → 设备类型（HID usage）→ 默认。自定义图片会自动复制到数据目录。
+                </Text>
+                {iconOverrideFor(iconEditorPack()).mode === "custom" && iconOverrideFor(iconEditorPack()).path ? (
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    当前图片：{iconOverrideFor(iconEditorPack()).path}
+                  </Text>
+                ) : null}
+                {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
+              </View>
+            ) : (
+              <Text class="text-xs" style={{ color: "#d95555" }}>未找到设备包</Text>
+            )}
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }

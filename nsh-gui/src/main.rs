@@ -1841,22 +1841,36 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
         call.resolve(serde_json::to_value(settings_view()).unwrap_or_default());
     });
     channel.handle("theme.get", move |call| {
-        let accent =
-            normalize_theme_accent(&settings::load().ui.accent).unwrap_or_else(|_| "green".into());
-        call.resolve(serde_json::json!({ "accent": accent }));
+        let s = settings::load();
+        let accent = normalize_theme_accent(&s.ui.accent).unwrap_or_else(|_| "green".into());
+        let width = s.ui.sidebar_width.clamp(220, 480);
+        call.resolve(serde_json::json!({ "accent": accent, "sidebar_width": width }));
     });
     channel.handle("theme.save", move |call| {
-        let Some(raw) = str_arg(&call, "accent") else {
-            return call.reject("缺少 accent");
-        };
-        let accent = match normalize_theme_accent(&raw) {
-            Ok(a) => a,
-            Err(e) => return call.reject(e),
-        };
         let mut s = settings::load();
-        s.ui.accent = accent.clone();
+        let mut changed = false;
+        if let Some(raw) = str_arg(&call, "accent") {
+            match normalize_theme_accent(&raw) {
+                Ok(a) => {
+                    s.ui.accent = a;
+                    changed = true;
+                }
+                Err(e) => return call.reject(e),
+            }
+        }
+        if let Some(width) = call.data().get("sidebar_width").and_then(|v| v.as_i64()) {
+            s.ui.sidebar_width = width.clamp(220, 480) as u32;
+            changed = true;
+        }
+        if !changed {
+            return call.reject("缺少 accent 或 sidebar_width");
+        }
+        let accent = normalize_theme_accent(&s.ui.accent).unwrap_or_else(|_| "green".into());
         match settings::save(&s) {
-            Ok(()) => call.resolve(serde_json::json!({ "accent": accent })),
+            Ok(()) => call.resolve(serde_json::json!({
+                "accent": accent,
+                "sidebar_width": s.ui.sidebar_width,
+            })),
             Err(e) => call.reject(format!("保存主题色失败: {e}")),
         }
     });
@@ -1964,6 +1978,18 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             "path": taskbar_strip::pick_icon_file(),
         }));
     });
+    {
+        let s = state.clone();
+        channel.handle("taskbar.iconPreview", move |call| {
+            let Some(pack) = str_arg(&call, "pack") else {
+                return call.reject("缺少 pack");
+            };
+            match taskbar_strip::icon_preview_data_url(&s, &pack) {
+                Ok(data_url) => call.resolve(serde_json::json!({ "dataUrl": data_url })),
+                Err(e) => call.reject(e),
+            }
+        });
+    }
 }
 
 fn main() -> std::process::ExitCode {

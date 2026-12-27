@@ -44,12 +44,15 @@ pub struct Settings {
 pub struct UiSettings {
     /// green / blue / orange / purple，或 `#RRGGBB` 自定义主题色。
     pub accent: String,
+    /// 设备列表侧栏宽度（逻辑像素）；设置页保留 220..480。
+    pub sidebar_width: u32,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
             accent: "green".into(),
+            sidebar_width: 280,
         }
     }
 }

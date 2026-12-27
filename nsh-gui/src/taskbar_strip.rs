@@ -15,8 +15,9 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel, GetTextExtentPoint32W, HDC,
-    HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDeviceCaps, GetPixel,
+    GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGPIXELSY, PAINTSTRUCT, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -51,7 +52,14 @@ pub struct TaskbarConfig {
     pub anchor: String,
     pub offset_x: i32,
     pub rows: usize,
+    /// Font size in points, converted with the taskbar DPI (TrafficMonitor-like).
+    pub font_pt: i32,
+    /// Fixed pixel size, used when font_unit == "px".
     pub font_px: i32,
+    /// pt (DPI-scaled, default) | px (fixed physical pixels).
+    pub font_unit: String,
+    /// Any installed GDI font family, e.g. "Microsoft YaHei" / "Segoe UI".
+    pub font_family: String,
     /// auto = sample the taskbar color; none = transparent; `#RRGGBB` = custom solid.
     pub background: String,
     /// left | right
@@ -82,11 +90,14 @@ impl Default for TaskbarConfig {
             anchor: "tray-left".into(),
             offset_x: 0,
             rows: 2,
+            font_pt: 9,
             font_px: 12,
-            background: "auto".into(),
+            font_unit: "pt".into(),
+            font_family: "Microsoft YaHei".into(),
+            background: "none".into(),
             name_align: "left".into(),
             value_align: "left".into(),
-            item_gap: 12,
+            item_gap: 6,
             icons: BTreeMap::new(),
         }
     }
@@ -106,7 +117,17 @@ impl TaskbarConfig {
         self.max_devices = self.max_devices.clamp(1, 8);
         self.offset_x = self.offset_x.clamp(-1000, 1000);
         self.rows = self.rows.clamp(1, 3);
-        self.font_px = self.font_px.clamp(10, 16);
+        self.font_pt = self.font_pt.clamp(5, 24);
+        self.font_px = self.font_px.clamp(6, 32);
+        if self.font_unit != "px" {
+            self.font_unit = "pt".into();
+        }
+        let family = self.font_family.trim();
+        self.font_family = if family.is_empty() || family.chars().count() > 80 {
+            "Microsoft YaHei".into()
+        } else {
+            family.to_string()
+        };
         let bg = self.background.trim().to_ascii_lowercase();
         self.background = if bg == "auto" || bg == "none" || bg == "transparent" {
             if bg == "transparent" {
@@ -120,7 +141,7 @@ impl TaskbarConfig {
         {
             format!("#{}", hex.to_ascii_uppercase())
         } else {
-            "auto".into()
+            "none".into()
         };
         if self.name_align != "left" && self.name_align != "right" {
             self.name_align = "left".into();
@@ -352,16 +373,15 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | (ch(8) << 8) | (ch(16) << 16)
 }
 
-fn make_font(px: i32, antialias: bool) -> HFONT {
+fn make_font_quality(face_name: &str, px: i32, quality: u32, weight: i32) -> HFONT {
     unsafe {
-        let face = wide("Microsoft YaHei UI");
-        let quality = if antialias { 4 } else { 3 };
+        let face = wide(face_name);
         CreateFontW(
             -px,
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -373,6 +393,17 @@ fn make_font(px: i32, antialias: bool) -> HFONT {
             face.as_ptr(),
         )
     }
+}
+
+fn make_font(px: i32, antialias: bool) -> HFONT {
+    // Tooltip keeps grayscale antialias (4); non-AA is 3.
+    make_font_quality("Microsoft YaHei UI", px, if antialias { 4 } else { 3 }, 400)
+}
+
+fn make_strip_font(face_name: &str, px: i32, antialias: bool) -> HFONT {
+    // Strip text uses ClearType (5) and regular weight, like TrafficMonitor's
+    // GDI path. draw_text_mask converts the subpixel RGB coverage to alpha.
+    make_font_quality(face_name, px, if antialias { 5 } else { 3 }, 400)
 }
 
 fn load_icon_rgba(icon: &IconSource, px: u32, fg: COLORREF) -> Option<image::RgbaImage> {
@@ -418,16 +449,19 @@ fn measure_text(dc: HDC, text: &str) -> i32 {
     sz.cx
 }
 
-fn layout_chips(
-    chips: &[Chip],
-    cfg: &TaskbarConfig,
-    font_px: i32,
-    row_h: i32,
-    transparent: bool,
-) -> (Vec<Chip>, i32) {
+fn screen_dpi() -> i32 {
     unsafe {
         let dc = GetDC(std::ptr::null_mut());
-        let font = make_font(font_px, !transparent);
+        let d = GetDeviceCaps(dc, LOGPIXELSY as i32);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        if d >= 96 { d } else { 96 }
+    }
+}
+
+fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -> (Vec<Chip>, i32) {
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let font = make_strip_font(&cfg.font_family, font_px, true);
         let old = SelectObject(dc, font as _);
         let icon_px = if cfg.style == "icon" {
             (font_px + 4).clamp(14, 20)
@@ -449,7 +483,7 @@ fn layout_chips(
             let name_w = measure_text(dc, &chip.short);
             let value_w = measure_text(dc, &value_text(chip));
             let left_w = icon_px + icon_gap + name_w;
-            widths[i] = 6 + left_w + cfg.item_gap + value_w + 6;
+            widths[i] = left_w + cfg.item_gap + value_w;
         }
         let mut col_widths = vec![0i32; cols];
         for (i, width) in widths.iter().enumerate() {
@@ -457,7 +491,10 @@ fn layout_chips(
             col_widths[col] = col_widths[col].max(*width);
         }
         let mut out = Vec::with_capacity(count);
-        let mut x = 4;
+        // TrafficMonitor's default item_space is 8 DIPs on both sides and
+        // between columns; keep that rhythm instead of extra inner padding.
+        let item_space = (8 * screen_dpi() + 48) / 96;
+        let mut x = item_space;
         for (col, col_w) in col_widths.iter().enumerate() {
             for row in 0..rows {
                 let i = col * rows + row;
@@ -466,14 +503,14 @@ fn layout_chips(
                 }
                 let mut c = chips[i].clone();
                 c.x = x;
-                c.y = 3 + row as i32 * row_h;
+                c.y = row as i32 * row_h;
                 c.w = *col_w;
                 c.h = row_h;
                 let name_w = measure_text(dc, &c.short);
                 let value_w = measure_text(dc, &value_text(&c));
                 let left_w = icon_px + icon_gap + name_w;
-                let content_l = x + 6;
-                let content_r = x + *col_w - 6;
+                let content_l = x;
+                let content_r = x + *col_w;
                 let (left_x, value_x) = match (cfg.name_align.as_str(), cfg.value_align.as_str()) {
                     ("left", "left") => (content_l, content_l + left_w + cfg.item_gap),
                     ("left", "right") => (content_l, content_r - value_w),
@@ -488,7 +525,7 @@ fn layout_chips(
                 c.value_x = value_x;
                 out.push(c);
             }
-            x += col_w + 4;
+            x += col_w + item_space;
         }
         SelectObject(dc, old);
         DeleteObject(font as _);
@@ -594,6 +631,33 @@ fn resolve_icon(
     IconSource::Builtin("default")
 }
 
+/// Render the taskbar icon a pack would currently use as a small PNG data URL,
+/// for the device-list preview. This uses the same priority as the native strip:
+/// manual override > pack icon > device type > HID usage > default.
+pub fn icon_preview_data_url(state: &crate::State, pack_id: &str) -> Result<String, String> {
+    let (pack, dir) = {
+        let packs = state.packs.lock().unwrap();
+        let loaded = packs
+            .iter()
+            .find(|p| p.pack.pack.id == pack_id)
+            .ok_or_else(|| format!("未知设备包: {pack_id}"))?;
+        (loaded.pack.clone(), loaded.dir.clone())
+    };
+    let cfg = load_config();
+    let icon = resolve_icon(&pack, &dir, &cfg);
+    let img = load_icon_rgba(&icon, 32, rgb(199, 205, 214))
+        .ok_or_else(|| "读取任务栏图标失败".to_string())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|e| format!("编码任务栏图标失败: {e}"))?;
+    {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(cursor.into_inner());
+        Ok(format!("data:image/png;base64,{encoded}"))
+    }
+}
+
 fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
     let entries: Vec<(Arc<crosshid::pack::DevicePack>, String, String, String)> = {
         let packs = state.packs.lock().unwrap();
@@ -691,7 +755,15 @@ fn fill_buffer_rect(buf: &mut [u8], w: i32, h: i32, rect: (i32, i32, i32, i32), 
     }
 }
 
-fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, fg: COLORREF) {
+fn draw_text_mask(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    chips: &[Chip],
+    font_px: i32,
+    font_family: &str,
+    fg: COLORREF,
+) {
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -725,7 +797,8 @@ fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, 
             return;
         }
         let old = SelectObject(mem, bmp as _);
-        let font = make_font(font_px, true);
+        std::ptr::write_bytes(bits as *mut u8, 0, (w * h * 4) as usize);
+        let font = make_strip_font(font_family, font_px, true);
         let old_font = SelectObject(mem, font as _);
         SetBkMode(mem, 1);
         SetTextColor(mem, rgb(255, 255, 255));
@@ -734,7 +807,7 @@ fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, 
             let mut rc = RECT {
                 left: chip.name_x,
                 top: chip.y,
-                right: chip.x + chip.w - 6,
+                right: chip.x + chip.w,
                 bottom: chip.y + chip.h,
             };
             DrawTextW(
@@ -748,7 +821,7 @@ fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, 
             let mut rv = RECT {
                 left: chip.value_x,
                 top: chip.y,
-                right: chip.x + chip.w - 6,
+                right: chip.x + chip.w,
                 bottom: chip.y + chip.h,
             };
             DrawTextW(
@@ -765,7 +838,10 @@ fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, 
         let fb = ((fg >> 16) & 0xff) as u8;
         for i in 0..(w * h) as usize {
             let off = i * 4;
-            let coverage = mask[off].max(mask[off + 1]).max(mask[off + 2]) as u32;
+            // GDI ClearType writes subpixel RGB coverage. Recover luminance
+            // alpha the same way TrafficMonitor's GDI path does.
+            let sum = mask[off] as u32 + mask[off + 1] as u32 + mask[off + 2] as u32;
+            let coverage = ((sum as f32) * 0.334).min(255.0) as u32;
             if coverage > 0 {
                 blend_pixel_over(buf, off, fr, fg_g, fb, coverage);
             }
@@ -781,12 +857,13 @@ fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, 
 /// Render the `background = "none"` mode with per-pixel alpha via UpdateLayeredWindow.
 /// Transparent pixels get alpha=1 (imperceptible) so the whole strip remains hit-testable.
 fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
-    let (w, h, font_px, fg, bg, chips, hover, hover_bg, style, transparent) = {
+    let (w, h, font_px, font_family, fg, bg, chips, hover, hover_bg, style, transparent) = {
         let ui = ctx.ui.lock().unwrap();
         (
             ui.width,
             ui.height,
             ui.font_px,
+            ui.config.font_family.clone(),
             ui.fg,
             ui.bg,
             ui.chips.clone(),
@@ -838,7 +915,7 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             }
         }
     }
-    draw_text_mask(&mut buf, w, h, &chips, font_px, fg);
+    draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg);
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -1048,12 +1125,27 @@ fn refresh(ctx: &Arc<Ctx>) {
         let task_h = (tr.bottom - tr.top).max(1);
         let rows = cfg.rows.min(devices.len()).max(1);
         let available_h = (task_h - 6).max(20);
-        let max_row_h = available_h / rows as i32;
-        let row_h = (cfg.font_px + 6).min(max_row_h).max(12);
-        let effective_font = cfg.font_px.min((row_h - 2).max(8));
-        let h = rows as i32 * row_h + 6;
+        let dpi = screen_dpi();
+        // TrafficMonitor uses DPI(32) for a two-line taskbar window (two
+        // 16px rows at 96 DPI) and scales font points with the taskbar DPI.
+        let scale = |px: i32| (px * dpi + 48) / 96;
+        let target_h = if rows <= 2 {
+            scale(32)
+        } else {
+            scale(16) * rows as i32
+        };
+        let h = target_h.min(available_h).max(rows as i32 * 12);
+        let row_h = (h / rows as i32).max(1);
+        let h = row_h * rows as i32;
+        let requested_px = if cfg.font_unit == "px" {
+            cfg.font_px.clamp(6, 32)
+        } else {
+            ((cfg.font_pt * dpi + 36) / 72).max(1)
+        };
+        let effective_font = requested_px.min((row_h - 2).max(8)).max(6);
+        let y = tr.top + (task_h - h) / 2;
         let transparent = cfg.background == "none";
-        let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h, transparent);
+        let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h);
         devices = laid_out;
         let mut tray_left = tr.right - 190;
         let tray = FindWindowExW(
@@ -1077,7 +1169,6 @@ fn refresh(ctx: &Arc<Ctx>) {
                 limit - width - 8 - cfg.offset_x
             }
         };
-        let y = tr.top + (task_h - h) / 2;
         let screen = GetDC(std::ptr::null_mut());
         let mut sampled = GetPixel(screen, tr.left + 12, tr.top + task_h / 2);
         ReleaseDC(std::ptr::null_mut(), screen);
@@ -1212,6 +1303,10 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_TIMER => {
             refresh(ctx);
+            // Also paint directly on the tick: a freshly shown layered window
+            // could otherwise stay visually blank until the next invalidation
+            // is dispatched in some compositor states.
+            paint_strip(hwnd, ctx);
             0
         }
         WM_PAINT => {

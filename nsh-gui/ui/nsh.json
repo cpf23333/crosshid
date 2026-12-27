@@ -47,6 +47,7 @@
       "taskbar.save",
       "taskbar.takeSelect",
       "taskbar.pickIcon",
+      "taskbar.iconPreview",
       "app.restart"
     ]
   }

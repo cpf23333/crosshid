@@ -1,0 +1,1133 @@
+import { Scroll, Text, View, WebView, effect, host, mount, signal } from "nsh";
+import { Input } from "nsh/base";
+import { Application, Tray, Window, currentWindow } from "nsh/desktop";
+import trayIcon from "./tray.png";
+
+// 设备包现有 HTML 界面仍调用 window.__TAURI__.core.invoke(cmd,args)；
+// 这里把同一组 dev_* 能力级命令桥到 NSH host，不改设备包 HTML/JS。
+const WEB_SHIM = `(function () {
+  var deviceSession = "__DEVICE_SESSION__";
+  var pending = new Map();
+  var seq = 0;
+  function invoke(cmd, args) {
+    return new Promise(function (resolve, reject) {
+      var id = ++seq;
+      pending.set(id, { resolve: resolve, reject: reject });
+      window.nsh.postMessage(JSON.stringify({ id: id, cmd: cmd, args: args || {}, session: deviceSession }));
+    });
+  }
+  window.__TAURI__ = { core: { invoke: invoke } };
+  window.addEventListener("message", function (ev) {
+    var msg;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (!msg || msg.id === undefined || !pending.has(msg.id)) return;
+    var p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.ok) p.resolve(msg.value); else p.reject(new Error(msg.error || "host error"));
+  });
+  // 设备页运行期 fetch 相对路径时，经 host 读取设备包 ui/ 内的本地资源。
+  function isLocalUrl(url) {
+    return !!url && !/^(?:[a-z][a-z0-9+.-]*:|\\/\\/|#)/i.test(url);
+  }
+  function decodeAsset(r) {
+    var bin = atob(r.base64 || "");
+    var arr = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+  var nativeFetch = typeof fetch === "function" ? fetch.bind(window) : null;
+  window.fetch = function (input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    if (!isLocalUrl(url) || !nativeFetch) {
+      if (!nativeFetch) return Promise.reject(new Error("fetch unavailable"));
+      return nativeFetch(input, init);
+    }
+    return invoke("asset_read", { path: url }).then(function (r) {
+      return new Response(decodeAsset(r), {
+        status: 200,
+        headers: { "Content-Type": r.mime || "application/octet-stream" },
+      });
+    });
+  };
+  // 动态 new Image().src = "相对路径"：同样经 asset.read 转成 blob URL。
+  try {
+    var imgDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+    if (imgDesc && imgDesc.set) {
+      Object.defineProperty(HTMLImageElement.prototype, "src", {
+        get: function () { return imgDesc.get.call(this); },
+        set: function (val) {
+          var self = this;
+          var raw = String(val);
+          if (!isLocalUrl(raw)) { imgDesc.set.call(self, raw); return; }
+          invoke("asset_read", { path: raw }).then(function (r) {
+            var blob = new Blob([decodeAsset(r)], { type: r.mime || "application/octet-stream" });
+            imgDesc.set.call(self, URL.createObjectURL(blob));
+          }).catch(function () { imgDesc.set.call(self, raw); });
+        },
+      });
+    }
+  } catch (e) {}
+})();`;
+
+function deviceShimFor(session: string) {
+  return WEB_SHIM.replace("__DEVICE_SESSION__", session || "");
+}
+
+// 悬浮窗（per-pack AppView 与 CHDL overlay）的形态、内容和交互尚未完成产品设计：
+// 先整体隐藏入口并停止自动创建，代码保留以便后续定稿后重新启用。
+const OVERLAYS_ENABLED = false;
+
+function App() {
+  const packs = signal<any[]>([]);
+  const selected = signal("");
+  const caps = signal<any[]>([]);
+  const listenVals = signal<Record<string, number>>({});
+  const status = signal("正在加载设备包…");
+  const busy = signal(false);
+
+  const view = signal("devices");
+  const settings = signal<any>(null);
+  const settingsPath = signal("");
+  const settingsMsg = signal("");
+  const settingsScan = signal<string[]>([]);
+  const settingsChanged = signal(false);
+  const restarting = signal(false);
+  const clickThrough = signal(false);
+  const layoutBounds = signal<any[]>([]);
+  const layoutMsg = signal("");
+  const overlayCatalog = signal<any[]>([]);
+  const overlayLayout = signal<any>(null);
+  const overlayMsg = signal("");
+  let overlaySeq = 0;
+  const deviceHtml = signal("");
+  const deviceOrigin = signal("");
+  const deviceBaseUrl = signal("");
+  const devicePackage = signal("");
+  const deviceSession = signal("");
+  const deviceShim = signal(deviceShimFor(""));
+  let webRef: any = null;
+
+  const selectedPack = () => packs().find((p: any) => p.id === selected());
+
+  Application.setQuitMode("explicit");
+  // 官方风格：主窗口由根组件里的 <Window id="main"> 声明；App 在其内部渲染，因此 currentWindow() 就是它。
+  const win = currentWindow();
+  win.on("closePress", () => win.hide());
+  function showMainWindow() {
+    win.show();
+    win.focus();
+  }
+  function trayNode(node: any): any {
+    if (node.kind === "item") {
+      return { label: node.label, onSelect: () => runTrayAction(node.action) };
+    }
+    if (node.kind === "sub") {
+      return {
+        label: node.title,
+        submenu: (node.items || []).map((it: any) => ({
+          label: it.label,
+          onSelect: () => runTrayAction(it.action),
+        })),
+      };
+    }
+    return null;
+  }
+  async function runTrayAction(action: any) {
+    if (!action) return;
+    try {
+      if (action.kind === "set") {
+        await host.call("cap.set", { pack: action.pack, cap: action.cap, value: action.value });
+      } else if (action.kind === "frame") {
+        await host.call("cap.action", {
+          pack: action.pack,
+          cap: action.cap,
+          vars: action.vars || {},
+        });
+      } else if (action.kind === "promote") {
+        await host.call("tray.promoteIcon");
+      }
+    } catch (e: any) {
+      status.set("托盘操作失败: " + (e.message || e));
+    }
+    // 设置项/状态槽可能变化，刷新 ✓ 与 listen tooltip。
+    refreshTray();
+  }
+  let trayRefreshSeq = 0;
+  async function refreshTray() {
+    const seq = ++trayRefreshSeq;
+    try {
+      const plan: any = await host.call("tray.plan");
+      if (seq !== trayRefreshSeq) return;
+      const packMenus = (plan.packs || []).map((p: any) => ({
+        label: p.name,
+        submenu: (p.nodes || []).map(trayNode),
+      }));
+      Tray.set({
+        icon: trayIcon,
+        tooltip: plan.tooltip || "CrossHid NSH 原型",
+        onClick: showMainWindow,
+        menu: [
+          { label: "显示主窗口", onSelect: showMainWindow },
+          { label: "隐藏到托盘", onSelect: () => win.hide() },
+          ...(OVERLAYS_ENABLED
+            ? [
+                { label: "显示 / 隐藏悬浮窗", onSelect: () => toggleAppviews() },
+                { label: "切换悬浮窗点击穿透", onSelect: () => toggleClickThrough() },
+              ]
+            : []),
+          { type: "separator" },
+          ...packMenus,
+          { type: "separator" },
+          {
+            label: "设置…",
+            onSelect: () => {
+              showMainWindow();
+              openSettings();
+            },
+          },
+          {
+            label: "打开数据目录",
+            onSelect: () => {
+              host.call("settings.openDir", {}).catch(() => {});
+            },
+          },
+          { type: "separator" },
+          { role: "quit" },
+        ],
+      });
+    } catch (_) {
+      // 保留静态兜底菜单
+    }
+  }
+  function setupTray() {
+    Tray.set({
+      icon: trayIcon,
+      tooltip: "CrossHid NSH 原型",
+      onClick: showMainWindow,
+      menu: [
+        { label: "显示主窗口", onSelect: showMainWindow },
+        { label: "隐藏到托盘", onSelect: () => win.hide() },
+        ...(OVERLAYS_ENABLED
+          ? [
+              { label: "显示 / 隐藏悬浮窗", onSelect: () => toggleAppviews() },
+              { label: "切换悬浮窗点击穿透", onSelect: () => toggleClickThrough() },
+            ]
+          : []),
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    });
+  }
+  effect(() => {
+    setupTray();
+  });
+  Application.on("secondInstance", () => {
+    win.show();
+    win.focus();
+  });
+
+  const capValue = (cap: any): number | null => {
+    if (cap.kind === "listen") {
+      const live = listenVals()[cap.key];
+      return live === undefined ? cap.value : live;
+    }
+    return cap.value;
+  };
+
+  const stepOf = (cap: any): number => {
+    if (cap.min === null || cap.max === null) return 1;
+    return Math.max(1, Math.round((cap.max - cap.min) / 20));
+  };
+
+  async function reloadCaps(packId: string) {
+    try {
+      const next: any = await host.call("caps.get", { pack: packId });
+      if (selected() === packId) caps.set(next);
+    } catch (e: any) {
+      status.set("读取能力失败: " + (e.message || e));
+    }
+  }
+
+  async function loadPackHtml(packId: string) {
+    deviceHtml.set("");
+    deviceOrigin.set("");
+    deviceBaseUrl.set("");
+    devicePackage.set("");
+    deviceSession.set("");
+    deviceShim.set(deviceShimFor(""));
+    const p = packs().find((x: any) => x.id === packId);
+    if (!p || !p.hasUi || p.uiMode === "generic") return;
+    try {
+      const r: any = await host.call("pack.html", { pack: packId });
+      if (selected() === packId) {
+        devicePackage.set(packId);
+        deviceSession.set(r.session || "");
+        deviceShim.set(deviceShimFor(r.session || ""));
+        deviceOrigin.set(r.origin || "");
+        deviceBaseUrl.set(r.baseUrl || "");
+        deviceHtml.set(r.html || "");
+      }
+    } catch (e: any) {
+      status.set("加载设备界面失败: " + (e.message || e));
+    }
+  }
+
+  async function onWebMessage(raw: any) {
+    let req: any;
+    try {
+      req = JSON.parse(raw);
+    } catch (_) {
+      return;
+    }
+    if (!req || req.id === undefined) return;
+    const session = deviceSession();
+    const pack = devicePackage();
+    // The page must prove it belongs to the currently active device session.
+    // Old pages (or forged/stale postMessage calls) are dropped here and again
+    // by the Rust host's token → pack binding.
+    if (!session || !pack || req.session !== session) return;
+    const args = req.args || {};
+    let ok = true;
+    let value: any = null;
+    let error: any = "";
+    try {
+      switch (req.cmd) {
+        case "dev_caps":
+          value = await host.call("caps.get", { pack: pack, session: session });
+          break;
+        case "dev_info":
+          value = await host.call("dev.info", { pack: pack, session: session });
+          break;
+        case "dev_listen":
+          value = await host.call("listen.values", { pack: pack, session: session });
+          break;
+        case "dev_get":
+          value = await host.call("dev.get", { pack: pack, cap: args.cap, session: session });
+          break;
+        case "dev_set":
+          value = await host.call("dev.set", {
+            pack: pack,
+            cap: args.cap,
+            value: args.value,
+            session: session,
+          });
+          break;
+        case "dev_action":
+          value = await host.call("dev.action", {
+            pack: pack,
+            cap: args.cap,
+            vars: args.vars || {},
+            session: session,
+          });
+          break;
+        case "dev_reset":
+          value = await host.call("dev.reset", {
+            pack: pack,
+            slot: args.slot,
+            session: session,
+          });
+          break;
+        case "asset_read":
+          value = await host.call("asset.read", {
+            pack: pack,
+            path: args.path,
+            session: session,
+          });
+          break;
+        default:
+          throw new Error("unsupported device command: " + req.cmd);
+      }
+    } catch (e: any) {
+      ok = false;
+      error = e && e.message ? e.message : String(e);
+    }
+    if (deviceSession() === session && webRef) {
+      webRef.postMessage(JSON.stringify({ id: req.id, ok: ok, value: value, error: error }));
+    }
+  }
+
+  async function selectPack(id: string) {
+    if (busy()) return;
+    view.set("devices");
+    selected.set(id);
+    caps.set([]);
+    listenVals.set({});
+    deviceHtml.set("");
+    deviceOrigin.set("");
+    deviceBaseUrl.set("");
+    devicePackage.set("");
+    deviceSession.set("");
+    deviceShim.set(deviceShimFor(""));
+    status.set("正在读取 " + id + " …");
+    await reloadCaps(id);
+    await loadPackHtml(id);
+    const p = packs().find((x: any) => x.id === id);
+    if (p && !p.supportedHere) {
+      status.set(p.unsupportedReason || "当前系统不支持该设备包");
+    } else if (selected() === id) {
+      status.set(
+        p && p.hasUi && p.uiMode !== "generic"
+          ? "已加载 " + p.name + " 的设备界面（沙箱内）"
+          : p ? "已加载 " + p.name : "",
+      );
+    }
+  }
+
+  async function applyChoice(cap: any, value: number) {
+    if (busy() || !selected()) return;
+    busy.set(true);
+    try {
+      if ((cap.kind === "write" || cap.kind === "read_write") && cap.frame) {
+        const vars: any = {};
+        vars[cap.param || "value"] = value;
+        await host.call("cap.action", { pack: selected(), cap: cap.key, vars });
+      } else {
+        await host.call("cap.set", { pack: selected(), cap: cap.key, value });
+      }
+      await reloadCaps(selected());
+      status.set(cap.name + " 已更新");
+    } catch (e: any) {
+      status.set(cap.name + " 失败: " + (e.message || e));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function applyNumber(cap: any, value: number) {
+    if (busy() || !selected()) return;
+    if (cap.min !== null && value < cap.min) value = cap.min;
+    if (cap.max !== null && value > cap.max) value = cap.max;
+    busy.set(true);
+    try {
+      if ((cap.kind === "write" || cap.kind === "read_write") && cap.frame && cap.param) {
+        const vars: any = {};
+        vars[cap.param] = value;
+        await host.call("cap.action", { pack: selected(), cap: cap.key, vars });
+      } else {
+        await host.call("cap.set", { pack: selected(), cap: cap.key, value });
+      }
+      await reloadCaps(selected());
+      status.set(cap.name + " → " + value);
+    } catch (e: any) {
+      status.set(cap.name + " 失败: " + (e.message || e));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function applyAction(cap: any) {
+    if (busy() || !selected()) return;
+    busy.set(true);
+    try {
+      await host.call("cap.action", { pack: selected(), cap: cap.key, vars: {} });
+      await reloadCaps(selected());
+      status.set(cap.name + " 已执行");
+    } catch (e: any) {
+      status.set(cap.name + " 失败: " + (e.message || e));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function init() {
+    try {
+      const list: any = await host.call("packs.list");
+      packs.set(list);
+      const first = list.find((p: any) => p.supportedHere) || list[0];
+      if (first) {
+        await selectPack(first.id);
+      } else {
+        status.set("没有设备包。请把设备包放到数据目录的 devices/ 下。");
+      }
+      if (OVERLAYS_ENABLED) {
+        try {
+          await host.call("appview.start");
+        } catch (e: any) {
+          status.set("启动每包 AppView 失败: " + (e.message || e));
+        }
+      }
+
+    } catch (e: any) {
+      status.set("加载设备包失败: " + (e.message || e));
+    }
+  }
+
+  async function pollListen() {
+    const id = selected();
+    if (!id) return;
+    try {
+      const v: any = await host.call("listen.values", { pack: id });
+      if (selected() === id) listenVals.set(v);
+    } catch (_) {
+      // 轮询失败不打断用户
+    }
+  }
+
+  async function toggleAppviews() {
+    try {
+      const r: any = await host.call("appview.toggle");
+      status.set(r.visible ? "AppView 悬浮窗已显示" : "AppView 悬浮窗已隐藏");
+    } catch (e: any) {
+      status.set("切换 AppView 失败: " + (e.message || e));
+    }
+  }
+
+  async function resetAppviews() {
+    try {
+      await host.call("appview.resetPositions");
+      status.set("AppView 悬浮窗位置已重置");
+      if (view() === "layout") refreshBounds();
+    } catch (e: any) {
+      status.set("重置 AppView 位置失败: " + (e.message || e));
+    }
+  }
+
+  async function refreshBounds() {
+    try {
+      const r: any = await host.call("appview.bounds");
+      layoutBounds.set(r.windows || []);
+    } catch (e: any) {
+      layoutMsg.set("读取布局失败: " + (e.message || e));
+    }
+  }
+
+  async function openLayout() {
+    layoutMsg.set("");
+    await refreshBounds();
+    view.set("layout");
+  }
+
+  function editBound(pack: string, field: string, value: string) {
+    layoutBounds.set(
+      layoutBounds().map((b: any) => (b.pack === pack ? { ...b, [field]: value } : b)),
+    );
+  }
+
+  async function applyBound(b: any) {
+    try {
+      await host.call("appview.setBounds", {
+        pack: b.pack,
+        x: Number(b.x),
+        y: Number(b.y),
+        w: Number(b.w),
+        h: Number(b.h),
+      });
+      layoutMsg.set("已应用: " + b.name);
+      await refreshBounds();
+    } catch (e: any) {
+      layoutMsg.set("失败: " + (e.message || e));
+    }
+  }
+
+  async function openOverlayEditor() {
+    try {
+      const cat: any = await host.call("overlay.catalog");
+      const layout: any = await host.call("overlay.get");
+      if (!layout.window) {
+        layout.window = { x: 0, y: 0, width: 420, height: 160, topmost: true, interactive: true, opacity: 1 };
+      }
+      overlayCatalog.set(cat || []);
+      overlayLayout.set(layout);
+      overlaySeq = (layout.regions || []).length;
+      overlayMsg.set("");
+      view.set("overlay");
+    } catch (e: any) {
+      status.set("打开 overlay 编辑器失败: " + (e.message || e));
+    }
+  }
+
+  function overlayWindow(field: string, value: any) {
+    const l = overlayLayout();
+    if (!l) return;
+    overlayLayout.set({ ...l, window: { ...l.window, [field]: value } });
+  }
+
+  function overlayAddRegion(spec: any) {
+    const l = overlayLayout();
+    if (!l) return;
+    const W = Number(l.window.width) || 420;
+    const H = Number(l.window.height) || 160;
+    const w = spec.size ? spec.size[0] : 180;
+    const h = spec.size ? spec.size[1] : 80;
+    const n = (l.regions || []).length;
+    const regions = [
+      ...(l.regions || []),
+      {
+        id: "r" + ++overlaySeq,
+        pack: spec.pack,
+        region: spec.region,
+        rect: [Math.min(8 + n * 8, Math.max(0, W - w)), Math.min(8 + n * 8, Math.max(0, H - h)), w, h],
+      },
+    ];
+    overlayLayout.set({ ...l, regions });
+  }
+
+  function overlayEditRect(id: string, index: number, value: string) {
+    const l = overlayLayout();
+    if (!l) return;
+    const n = Number(value);
+    const regions = (l.regions || []).map((r: any) =>
+      r.id === id
+        ? { ...r, rect: r.rect.map((x: number, i: number) => (i === index ? (Number.isFinite(n) ? n : 0) : x)) }
+        : r,
+    );
+    overlayLayout.set({ ...l, regions });
+  }
+
+  function overlayRemoveRegion(id: string) {
+    const l = overlayLayout();
+    if (!l) return;
+    overlayLayout.set({ ...l, regions: (l.regions || []).filter((r: any) => r.id !== id) });
+  }
+
+  function overlayRegionName(inst: any) {
+    const s = overlayCatalog().find((c: any) => c.pack === inst.pack && c.region === inst.region);
+    return s ? s.name : inst.pack + "::" + inst.region;
+  }
+
+  async function saveOverlayLayout() {
+    const l = overlayLayout();
+    if (!l) return;
+    try {
+      await host.call("overlay.save", { layout: l });
+      overlayMsg.set("已保存 overlay.toml");
+    } catch (e: any) {
+      overlayMsg.set("保存失败: " + (e.message || e));
+    }
+  }
+
+  async function toggleChdlOverlay() {
+    try {
+      const r: any = await host.call("overlay.toggle");
+      status.set(r.visible ? "CHDL overlay 已显示" : "CHDL overlay 已隐藏");
+    } catch (e: any) {
+      status.set("切换 CHDL overlay 失败: " + (e.message || e));
+    }
+  }
+
+  async function toggleClickThrough() {
+    try {
+      const r: any = await host.call("appview.clickThrough.toggle");
+      clickThrough.set(!!r.clickThrough);
+      status.set(r.clickThrough ? "AppView 已整窗点击穿透" : "AppView 恢复可点击");
+    } catch (e: any) {
+      status.set("切换点击穿透失败: " + (e.message || e));
+    }
+  }
+
+  async function openSettings() {
+    try {
+      const s: any = await host.call("settings.get");
+      settings.set(s);
+      settingsPath.set(s.dataDir);
+      settingsMsg.set("");
+      settingsScan.set([]);
+      settingsChanged.set(false);
+      view.set("settings");
+    } catch (e: any) {
+      status.set("读取设置失败: " + (e.message || e));
+    }
+  }
+
+  async function applySettings(reset: boolean) {
+    if (restarting()) return;
+    try {
+      const r: any = reset
+        ? await host.call("settings.reset")
+        : await host.call("settings.apply", { path: settingsPath() });
+      settingsChanged.set(!!r.changed);
+      settingsMsg.set(r.changed ? "已保存；需要重启才能重新加载设备包与监听线程。" : "已保存（目录未变化）");
+      const s: any = await host.call("settings.get");
+      settings.set(s);
+      settingsPath.set(s.dataDir);
+    } catch (e: any) {
+      settingsMsg.set("失败: " + (e.message || e));
+    }
+  }
+
+  async function scanSettings() {
+    settingsScan.set(["正在校验…"]);
+    try {
+      const r: any = await host.call("settings.scan", { path: settingsPath() });
+      const lines: string[] = [];
+      const packs = r.packs || [];
+      if (packs.length > 0) lines.push("✓ 找到 " + packs.length + " 个设备包");
+      if (r.error) lines.push("✗ " + r.error);
+      for (const p of packs) {
+        lines.push(
+          p.error
+            ? "✗ " + (p.id || "(无法解析)") + "  " + p.error
+            : "✓ " + p.name + "  " + p.id + "  v" + p.version + "  " + (p.readable ? "可回读" : "只写"),
+        );
+      }
+      lines.push("设备包目录：" + r.devicesDir);
+      lines.push(
+        r.stateFile
+          ? "该目录已有 state.toml（沿用，不会被覆盖）"
+          : "该目录还没有 state.toml（应用时会从当前目录复制一份，原文件保留）",
+      );
+      settingsScan.set(lines);
+    } catch (e: any) {
+      settingsScan.set(["✗ " + (e.message || e)]);
+    }
+  }
+
+  async function openDir() {
+    try {
+      await host.call("settings.openDir", { path: settingsPath() });
+    } catch (e: any) {
+      settingsMsg.set("打开目录失败: " + (e.message || e));
+    }
+  }
+
+  async function restartApp() {
+    restarting.set(true);
+    settingsMsg.set("正在重启…");
+    try {
+      await host.call("app.restart");
+    } catch (e: any) {
+      settingsMsg.set("重启失败: " + (e.message || e));
+      restarting.set(false);
+    }
+  }
+  init();
+  refreshTray();
+  setInterval(pollListen, 2000);
+  setInterval(refreshTray, 2000);
+
+  return (
+    <View class="flex-1 flex-col" style={{ backgroundColor: "#14161a" }}>
+      <View class="flex-row items-center gap-3 px-5 py-3 border-b" style={{ borderColor: "#2a2f37" }}>
+        <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>CrossHid</Text>
+        <Text class="text-xs" style={{ color: "#8b93a1" }}>跨品牌键鼠配置 · 设备知识全部来自设备包</Text>
+        <View class="flex-1" />
+        {OVERLAYS_ENABLED ? (
+          <View
+            class="rounded-md border px-3 py-1"
+            style={{ borderColor: "#2a2f37" }}
+            onPress={openOverlayEditor}
+          >
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>悬浮窗</Text>
+          </View>
+        ) : null}
+        <View
+          class="rounded-md border px-3 py-1"
+          style={{ borderColor: "#2a2f37" }}
+          onPress={openSettings}
+        >
+          <Text class="text-xs" style={{ color: "#8b93a1" }}>设置</Text>
+        </View>
+      </View>
+      <View class="flex-1 flex-row">
+        <View class="w-[260px] p-3 gap-2 border-r" style={{ borderColor: "#2a2f37" }}>
+          {packs().length === 0 ? (
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>没有找到设备包</Text>
+          ) : null}
+          <Scroll class="flex-1">
+            <View class="gap-2">
+              {packs().map((p: any) => (
+                <View
+                  class="rounded-lg border px-3 py-2 gap-1"
+                  style={{
+                    backgroundColor: "#1b1e24",
+                    borderColor: selected() === p.id ? "#3fa86a" : "#2a2f37",
+                    opacity: p.supportedHere === false ? 0.45 : 1,
+                  }}
+                  onPress={() => selectPack(p.id)}
+                >
+                  <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>{p.name}</Text>
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    {p.vendor} {p.model} · {p.supportedHere ? (p.readable ? "可回读" : "只写 · 显示上次设置") : "当前系统不支持"}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </Scroll>
+        </View>
+
+        <View class="flex-1 px-5 py-4 gap-2">
+        {view() === "settings" ? (
+          <View class="flex-1 gap-3">
+            <Text class="text-white text-base font-semibold">设置 · 数据目录</Text>
+            <Text class="text-white/50 text-xs">
+              设备包放在 &lt;数据目录&gt;\devices\（每个设备一个含 device.toml 的子目录）；state.toml 与 backup\ 也在这个目录下。
+            </Text>
+            <View class="rounded-xl bg-neutral-900 p-4 gap-2 border border-white/10">
+              <Text class="text-white/60 text-xs">当前生效目录</Text>
+              <Text class="text-white text-base font-medium">{settings() ? settings().dataDir : ""}</Text>
+              <Text class="text-white/40 text-xs">
+                {settings()
+                  ? "来源：" + settings().source + " · 设备包 " + settings().packCount + " 个 · 配置文件 " + settings().settingsFile
+                  : ""}
+              </Text>
+              {settings() && settings().envOverride ? (
+                <Text class="text-amber-400 text-xs">
+                  ⚠ 环境变量 CROSSHID_DATA_DIR 正在覆盖配置，应用按钮不会生效。
+                </Text>
+              ) : null}
+            </View>
+            <View class="gap-2">
+              <Text class="text-white/60 text-xs">修改数据目录</Text>
+              <Input
+                class="h-10 rounded-lg bg-white/10 px-3 text-white"
+                value={settingsPath()}
+                onChange={(e: any) => settingsPath.set(e.value)}
+                placeholder="数据目录绝对路径"
+              />
+              <View class="flex-row gap-2 items-center">
+                <View
+                  class="rounded-lg px-4 py-2"
+                  style={{
+                    backgroundColor:
+                      (settings() && settings().envOverride) || restarting()
+                        ? "rgba(255,255,255,0.05)"
+                        : "#0284c7",
+                  }}
+                  onPress={() => {
+                    if (!(settings() && settings().envOverride)) applySettings(false);
+                  }}
+                >
+                  <Text class="text-white text-sm">应用</Text>
+                </View>
+                <View class="rounded-lg bg-white/10 px-4 py-2" onPress={() => applySettings(true)}>
+                  <Text class="text-white text-sm">恢复默认</Text>
+                </View>
+                <View class="rounded-lg bg-white/10 px-4 py-2" onPress={scanSettings}>
+                  <Text class="text-white text-sm">校验</Text>
+                </View>
+                <View class="rounded-lg bg-white/10 px-4 py-2" onPress={openDir}>
+                  <Text class="text-white text-sm">打开目录</Text>
+                </View>
+                <View class="rounded-lg bg-white/10 px-4 py-2" onPress={() => view.set("devices")}>
+                  <Text class="text-white text-sm">返回</Text>
+                </View>
+              </View>
+              <Text class="text-amber-400 text-xs">{settingsMsg()}</Text>
+              {settingsScan().map((line: string) => (
+                <Text
+                  class={
+                    line.startsWith("✗")
+                      ? "text-red-400 text-xs"
+                      : line.startsWith("✓")
+                        ? "text-emerald-400 text-xs"
+                        : "text-white/50 text-xs"
+                  }
+                >
+                  {line}
+                </Text>
+              ))}
+              {settingsChanged() ? (
+                <View class="rounded-lg bg-sky-700 px-4 py-2 self-start" onPress={restartApp}>
+                  <Text class="text-white text-sm">立即重启</Text>
+                </View>
+              ) : null}
+            </View>
+            {OVERLAYS_ENABLED ? (
+              <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
+                <Text class="text-xs" style={{ color: "#8b93a1" }}>NSH 附加（原版没有）</Text>
+                <View class="flex-row flex-wrap gap-2">
+                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={toggleAppviews}>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>显示 / 隐藏 AppView 悬浮窗</Text>
+                  </View>
+                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={toggleClickThrough}>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>AppView 点击穿透：{clickThrough() ? "开" : "关"}</Text>
+                  </View>
+                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={resetAppviews}>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>重置 AppView 位置</Text>
+                  </View>
+                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={openLayout}>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>编辑 AppView 布局</Text>
+                  </View>
+                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={toggleChdlOverlay}>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>显示 / 隐藏 CHDL overlay</Text>
+                  </View>
+                </View>
+              </View>
+            ) : null}
+          </View>
+        ) : view() === "layout" ? (
+          <View class="flex-1 gap-3">
+            <Text class="text-white text-2xl font-semibold">AppView 布局</Text>
+            <Text class="text-white/50 text-xs">
+              按设备包设置悬浮窗的位置和尺寸（像素）；应用后写入 nsh-overlays.json，重启后恢复。
+            </Text>
+            {layoutBounds().length === 0 ? (
+              <Text class="text-white/50 text-sm">还没有启动 AppView 悬浮窗。</Text>
+            ) : null}
+            <Scroll class="flex-1 mt-2">
+              <View class="gap-2">
+                {layoutBounds().map((b: any) => (
+                  <View class="rounded-xl bg-neutral-900 p-3 gap-2 border border-white/10">
+                    <Text class="text-white text-base font-medium">{b.name}</Text>
+                    <Text class="text-white/40 text-xs">{b.pack}</Text>
+                    <View class="flex-row gap-2 items-end">
+                      {["x", "y", "w", "h"].map((f: string) => (
+                        <View class="gap-1">
+                          <Text class="text-white/50 text-xs">{f.toUpperCase()}</Text>
+                          <Input
+                            class="w-24 h-9 rounded-md bg-white/10 px-2 text-white"
+                            value={String(b[f])}
+                            onChange={(e: any) => editBound(b.pack, f, e.value)}
+                          />
+                        </View>
+                      ))}
+                      <View
+                        class="rounded-lg px-4 py-2"
+                        style={{ backgroundColor: "#0284c7" }}
+                        onPress={() => applyBound(b)}
+                      >
+                        <Text class="text-white text-sm">应用</Text>
+                      </View>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            </Scroll>
+            <Text class="text-amber-400 text-xs">{layoutMsg()}</Text>
+            <View class="flex-row gap-2">
+              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={refreshBounds}>
+                <Text class="text-white text-sm">刷新</Text>
+              </View>
+              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={resetAppviews}>
+                <Text class="text-white text-sm">重置位置</Text>
+              </View>
+              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={() => view.set("devices")}>
+                <Text class="text-white text-sm">返回</Text>
+              </View>
+            </View>
+          </View>
+        ) : view() === "overlay" ? (
+          <View class="flex-1 gap-3">
+            <Text class="text-white text-base font-semibold">悬浮窗编辑器</Text>
+            <Text class="text-white/50 text-xs">
+              从设备包片区里添加；编辑 X/Y/W/H 后保存 overlay.toml。
+            </Text>
+            {overlayLayout() ? (
+              <Scroll class="flex-1 mt-2">
+                <View class="gap-3">
+                  <View class="rounded-xl bg-neutral-900 p-3 gap-2 border border-white/10">
+                    <Text class="text-white text-base font-medium">窗口</Text>
+                    <View class="flex-row flex-wrap gap-2 items-end">
+                      {["x", "y", "width", "height", "opacity"].map((f: string) => (
+                        <View class="gap-1">
+                          <Text class="text-white/50 text-xs">{f}</Text>
+                          <Input
+                            class="w-24 h-9 rounded-md bg-white/10 px-2 text-white"
+                            value={String(overlayLayout().window[f])}
+                            onChange={(e: any) => overlayWindow(f, Number(e.value))}
+                          />
+                        </View>
+                      ))}
+                      <View
+                        class="rounded-lg bg-white/10 px-3 py-2"
+                        onPress={() => overlayWindow("topmost", !overlayLayout().window.topmost)}
+                      >
+                        <Text class="text-white text-sm">
+                          置顶：{overlayLayout().window.topmost ? "开" : "关"}
+                        </Text>
+                      </View>
+                      <View
+                        class="rounded-lg bg-white/10 px-3 py-2"
+                        onPress={() => overlayWindow("interactive", !overlayLayout().window.interactive)}
+                      >
+                        <Text class="text-white text-sm">
+                          交互：{overlayLayout().window.interactive ? "开" : "关"}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                  <View class="rounded-xl bg-neutral-900 p-3 gap-2 border border-white/10">
+                    <Text class="text-white text-base font-medium">片区 catalog</Text>
+                    {overlayCatalog().length === 0 ? (
+                      <Text class="text-white/50 text-xs">没有设备包声明 [ui.overlay.*] 片区。</Text>
+                    ) : (
+                      <View class="flex-row flex-wrap gap-2">
+                        {overlayCatalog().map((spec: any) => (
+                          <View class="rounded-lg bg-white/10 px-3 py-2" onPress={() => overlayAddRegion(spec)}>
+                            <Text class="text-white text-sm">+ {spec.name}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    )}
+                  </View>
+                  {(overlayLayout().regions || []).map((inst: any) => (
+                    <View class="rounded-xl bg-neutral-900 p-3 gap-2 border border-white/10">
+                      <View class="flex-row items-center justify-between">
+                        <Text class="text-white text-base font-medium">{overlayRegionName(inst)}</Text>
+                        <View class="rounded-md bg-white/10 px-3 py-1" onPress={() => overlayRemoveRegion(inst.id)}>
+                          <Text class="text-white/70 text-xs">删除</Text>
+                        </View>
+                      </View>
+                      <Text class="text-white/40 text-xs">{inst.id} · {inst.pack}::{inst.region}</Text>
+                      <View class="flex-row gap-2 items-end">
+                        {["x", "y", "w", "h"].map((f: string, i: number) => (
+                          <View class="gap-1">
+                            <Text class="text-white/50 text-xs">{f.toUpperCase()}</Text>
+                            <Input
+                              class="w-24 h-9 rounded-md bg-white/10 px-2 text-white"
+                              value={String(inst.rect[i])}
+                              onChange={(e: any) => overlayEditRect(inst.id, i, e.value)}
+                            />
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              </Scroll>
+            ) : null}
+            <Text class="text-amber-400 text-xs">{overlayMsg()}</Text>
+            <View class="flex-row gap-2">
+              <View
+                class="rounded-lg px-4 py-2"
+                style={{ backgroundColor: "#0284c7" }}
+                onPress={saveOverlayLayout}
+              >
+                <Text class="text-white text-sm">保存 overlay.toml</Text>
+              </View>
+              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={openOverlayEditor}>
+                <Text class="text-white text-sm">重新读取</Text>
+              </View>
+              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={() => view.set("devices")}>
+                <Text class="text-white text-sm">返回</Text>
+              </View>
+            </View>
+          </View>
+        ) : selectedPack() && selectedPack().hasUi && selectedPack().uiMode !== "generic" ? (
+          <View class="flex-1">
+            {deviceOrigin() ? (
+              <WebView
+                ref={(r: any) => {
+                  webRef = r;
+                }}
+                class="flex-1"
+                html={deviceHtml()}
+                baseUrl={deviceBaseUrl()}
+                allowOrigin={deviceOrigin()}
+                injectedJavaScriptBeforeContentLoaded={deviceShim()}
+                onMessage={(e: any) => onWebMessage(e.data)}
+              />
+            ) : (
+              <WebView
+                ref={(r: any) => {
+                  webRef = r;
+                }}
+                class="flex-1"
+                html={deviceHtml()}
+                injectedJavaScriptBeforeContentLoaded={deviceShim()}
+                onMessage={(e: any) => onWebMessage(e.data)}
+              />
+            )}
+          </View>
+        ) : selectedPack() ? (
+          <View class="flex-1 gap-2">
+            <View class="gap-1">
+              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>{selectedPack().name}</Text>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                {selectedPack().readable ? "可回读：显示实时值" : "只写设备：显示上次设置值"}
+              </Text>
+            </View>
+            <Scroll class="flex-1">
+              <View class="flex-row flex-wrap gap-3">
+                {caps().map((cap: any) => (
+                  <View class="w-[310px] rounded-xl bg-neutral-900 p-4 gap-2 border border-white/10">
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-white text-base font-medium">{cap.name}</Text>
+                      <Text class="text-white/40 text-xs">
+                        {cap.kind}
+                        {cap.unit ? " · " + cap.unit : ""}
+                      </Text>
+                    </View>
+
+                    {cap.choices.length > 0 ? (
+                      <View class="flex-row flex-wrap gap-2">
+                        {cap.choices.map((ch: any) => (
+                          <View
+                            class="rounded-md px-3 py-1"
+                            style={{
+                              backgroundColor:
+                                capValue(cap) === ch.value ? "#0284c7" : "rgba(255,255,255,0.08)",
+                            }}
+                            onPress={() => applyChoice(cap, ch.value)}
+                          >
+                            <Text class="text-white text-sm">{ch.label}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    ) : cap.kind === "listen" ? (
+                      <Text class="text-sky-400 text-2xl font-semibold">
+                        {capValue(cap) === null || capValue(cap) === undefined
+                          ? "—"
+                          : `${capValue(cap)}${cap.unit || ""}`}
+                      </Text>
+                    ) : cap.min !== null && cap.max !== null ? (
+                      <View class="flex-row items-center gap-2">
+                        <View
+                          class="rounded-md bg-white/10 px-3 py-1 active:bg-white/20"
+                          onPress={() => applyNumber(cap, (capValue(cap) ?? cap.min) - stepOf(cap))}
+                        >
+                          <Text class="text-white text-sm">−</Text>
+                        </View>
+                        <Text class="text-white text-lg font-semibold">
+                          {capValue(cap) === null ? "—" : capValue(cap)}
+                        </Text>
+                        <View
+                          class="rounded-md bg-white/10 px-3 py-1 active:bg-white/20"
+                          onPress={() => applyNumber(cap, (capValue(cap) ?? cap.min) + stepOf(cap))}
+                        >
+                          <Text class="text-white text-sm">+</Text>
+                        </View>
+                        <Text class="text-white/40 text-xs">
+                          {cap.min} – {cap.max}
+                        </Text>
+                      </View>
+                    ) : (
+                      <View class="flex-row items-center gap-2">
+                        <View
+                          class="rounded-md bg-sky-700 px-3 py-1 active:bg-sky-600"
+                          onPress={() => applyAction(cap)}
+                        >
+                          <Text class="text-white text-sm">执行</Text>
+                        </View>
+                        {capValue(cap) !== null && capValue(cap) !== undefined ? (
+                          <Text class="text-white/50 text-xs">{capValue(cap)}</Text>
+                        ) : null}
+                      </View>
+                    )}
+                  </View>
+                ))}
+              </View>
+            </Scroll>
+          </View>
+        ) : (
+          <Text class="text-sm" style={{ color: "#8b93a1" }}>从左侧选择一个设备</Text>
+        )}
+      </View>
+    </View>
+      <View class="px-5 py-2 border-t" style={{ borderColor: "#2a2f37" }}>
+        <Text
+          class="text-xs"
+          style={{ color: /失败|错误|不支持|无法|缺少|拒绝|超出|不存在/.test(status()) ? "#d95555" : "#8b93a1" }}
+        >
+          {status()}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+// 官方 examples/tray 风格：根组件返回显式 <Window>，而不是依赖 run_app 的隐式首窗口。
+function Root() {
+  return (
+    <Window
+      id="main"
+      title="CrossHid"
+      defaultSize={{ width: 980, height: 680 }}
+      closeOnPress={false}
+    >
+      <App />
+    </Window>
+  );
+}
+
+mount(Root);

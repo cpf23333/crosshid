@@ -1,0 +1,3 @@
+# NSH build output and locally built installers
+/dist/
+**/.nsh/

@@ -185,7 +185,7 @@ function renderCap(pack, cap) {
 async function applyChoice(pack, cap, value, sel) {
   setStatus(`正在设置 ${cap.name} → ${sel.options[sel.selectedIndex].text}…`);
   try {
-    if (cap.kind === "write" || cap.kind === "read_write") {
+    if ((cap.kind === "write" || cap.kind === "read_write") && cap.frame) {
       let vars = {};
       vars[capParamName(cap)] = value;
       await invoke("do_action", { packId: pack.id, cap: cap.key, vars });
@@ -202,7 +202,7 @@ async function applyNumber(pack, cap, value, out) {
   try {
     // 固定帧的参数（如键盘亮度）走 action 路径：这类能力要在帧里带上别的参数，
     // 不能当成"读寄存器 → 改字节 → 写回"的 set 处理（那个路径只适用于可读设备）
-    if ((cap.kind === "write" || cap.kind === "read_write") && cap.param) {
+    if ((cap.kind === "write" || cap.kind === "read_write") && cap.frame && cap.param) {
       const vars = {};
       vars[cap.param] = value;
       await invoke("do_action", { packId: pack.id, cap: cap.key, vars });

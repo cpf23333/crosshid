@@ -1,0 +1,10 @@
+{
+  "name": "CrossHid CHDL Overlay",
+  "id": "dev.crosshid.nsh.chdl",
+  "version": "0.1.0",
+  "build": 1,
+  "capabilities": {
+    "webview": { "hosts": [] },
+    "host": ["overlay.html", "overlay.get", "overlay.catalog", "overlay.state", "overlay.action", "overlay.startDrag", "asset.read"]
+  }
+}

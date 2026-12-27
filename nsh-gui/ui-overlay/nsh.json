@@ -1,0 +1,9 @@
+{
+  "name": "CrossHid Overlay Pack",
+  "id": "dev.crosshid.nsh.overlay",
+  "version": "0.1.0",
+  "build": 1,
+  "capabilities": {
+    "host": ["ov.info", "ov.caps", "ov.listen", "ov.set", "ov.action"]
+  }
+}

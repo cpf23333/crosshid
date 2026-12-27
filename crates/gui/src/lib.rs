@@ -25,11 +25,13 @@ use tauri::Manager;
 
 use crosshid::pack::{self, DevicePack};
 
+pub use crosshid::caps::CapInfo;
+
 mod overlay;
 mod sandbox;
 pub mod single_instance;
 use crosshid::tray::{Action, MenuNode};
-use crosshid::{device, listener, settings, state as mem};
+use crosshid::{device, listener, settings};
 
 // ---------------------------------------------------------------- 状态
 
@@ -318,38 +320,7 @@ pub struct PackInfo {
     pub unsupported_reason: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CapInfo {
-    pub pack: String,
-    pub key: String,
-    pub name: String,
-    pub kind: String,
-    pub unit: Option<String>,
-    pub hint: Option<String>,
-    /// 该能力控制固定帧里的哪个参数（前端做 do_action 时用）
-    pub param: Option<String>,
-    /// 菜单/界面分组（同一组归到同一块）
-    pub group: Option<String>,
-    /// 组内排序
-    pub order: i64,
-    /// 枚举值（labels）或数值区间
-    pub choices: Vec<Choice>,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
-    /// 当前值：listen 取设备推送、read 真机读、写能力取"上次设置"记忆
-    pub value: Option<i64>,
-    /// 整帧动作/开关是否就是记忆里的当前状态（UI 用来高亮）
-    pub selected: bool,
-    /// 上面的值来自设备包 `[initial.<slot>]` 而不是本程序记忆（界面要注明）
-    pub from_initial: bool,
-}
-
-#[derive(Serialize, Clone)]
-pub struct Choice {
-    pub value: i64,
-    pub label: String,
-}
+// CapInfo / Choice 在本 crate 的 `crosshid::caps` 里，Tauri 与 NSH GUI 共用。
 
 // ---------------------------------------------------------------- 鉴权
 
@@ -424,165 +395,14 @@ fn packs(webview: tauri::Webview, state: tauri::State<'_, AppState>) -> Vec<Pack
         .unwrap_or_default()
 }
 
-/// 列出某个设备包声明的全部能力（含取值域，供前端画控件）
-/// 收集某个设备包的界面能力描述（主窗口与设备窗口共用）
+/// 列出某个设备包声明的全部能力（含取值域，供前端画控件）；实现与 NSH GUI 共用 `crosshid::caps`。
 pub(crate) fn collect_caps(state: &AppState, pack_id: &str) -> Vec<CapInfo> {
     let packs = state.packs.lock().unwrap();
     let Some(loaded) = packs.iter().find(|p| p.pack.pack.id == pack_id) else {
         return Vec::new();
     };
-    let p = &loaded.pack;
-    let mut out = Vec::new();
-
-    for (key, cap) in &p.capabilities {
-        let mut choices = Vec::new();
-        let mut min = None;
-        let mut max = None;
-
-        // 取值域：能力自带 labels / 固定帧参数 labels 或 range
-        if !cap.labels.is_empty() {
-            let mut v: Vec<(&String, &String)> = cap.labels.iter().collect();
-            v.sort_by_key(|(k, _)| k.parse::<i64>().unwrap_or(i64::MAX));
-            for (k, label) in v {
-                choices.push(Choice {
-                    value: k.parse().unwrap_or(0),
-                    label: label.clone(),
-                });
-            }
-        } else if let (Some(frame_name), Some(param)) = (&cap.frame, &cap.param) {
-            if let Some(fr) = p.frames.get(frame_name) {
-                if let Some(spec) = fr.params.get(param) {
-                    if !spec.labels.is_empty() {
-                        let mut v: Vec<(&String, &String)> = spec.labels.iter().collect();
-                        v.sort_by_key(|(k, _)| k.parse::<i64>().unwrap_or(i64::MAX));
-                        for (k, label) in v {
-                            choices.push(Choice {
-                                value: k.parse().unwrap_or(0),
-                                label: label.clone(),
-                            });
-                        }
-                    } else if let Some(r) = &spec.range {
-                        min = Some(r.min);
-                        max = Some(r.max);
-                    }
-                }
-            }
-        } else if let Some(r) = &cap.range {
-            min = Some(r.min);
-            max = Some(r.max);
-        }
-
-        // 状态槽记忆：设备只写、读不到当前状态，界面要回显"本程序上次设置"。
-        // 槽名来自帧的 memorize，或能力自己的 restore。
-        let slot = cap
-            .frame
-            .as_ref()
-            .and_then(|f| p.frames.get(f))
-            .and_then(|f| f.memorize.clone())
-            .or_else(|| cap.restore.clone());
-        let mut memo_frame: Option<String> = None;
-        let mut memo_vars: std::collections::BTreeMap<String, u8> = Default::default();
-        let mut memo_off = false;
-        if let Some(slot) = &slot {
-            memo_off = device::remembered_off(&p.pack.id, slot);
-            if let Some((f, v)) = device::remembered_state(&p.pack.id, slot) {
-                memo_frame = Some(f);
-                memo_vars = v;
-            }
-        }
-
-        // 没有记忆时，用设备包声明的 initial 回显（并标记来源，界面要注明"默认值"）
-        let mut from_initial = false;
-        let mut init_frame: Option<String> = None;
-        let mut init_vars: std::collections::BTreeMap<String, u8> = Default::default();
-        if memo_frame.is_none() {
-            if let Some(slot) = &slot {
-                if let Some((f, v)) = device::initial_state(p, slot) {
-                    init_frame = Some(f);
-                    init_vars = v;
-                }
-            }
-        }
-
-        // 当前值：listen 从监听表；read 真机读；写能力取记忆（含参数级兜底）
-        let value = if cap.kind == "listen" {
-            state
-                .values
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&format!("{}:{}", p.pack.id, key)).copied())
-        } else if matches!(cap.kind.as_str(), "read" | "read_write") {
-            device::read_value(&loaded.dir, key).ok()
-        } else if let Some(param) = &cap.param {
-            match memo_vars.get(param).map(|v| *v as i64) {
-                Some(v) => Some(v),
-                None => match mem::peek(&format!("{}:{}", p.pack.id, param)) {
-                    Some(v) => Some(v),
-                    None => init_vars.get(param).map(|v| *v as i64),
-                },
-            }
-        } else {
-            None
-        };
-        if value.is_some()
-            && memo_frame.is_none()
-            && init_vars.contains_key(cap.param.as_deref().unwrap_or(""))
-        {
-            from_initial = true;
-        }
-
-        // 整帧动作/开关：当前记忆落在哪一帧（关灯帧不写记忆，用 off 标志判断）
-        let frame_is_off = cap
-            .frame
-            .as_ref()
-            .and_then(|f| p.frames.get(f))
-            .map(|f| f.off)
-            .unwrap_or(false);
-        let selected = if frame_is_off {
-            memo_off
-        } else if cap.restore.is_some() {
-            !memo_off && !memo_vars.is_empty()
-        } else {
-            match (&cap.frame, &memo_frame) {
-                (Some(f), Some(m)) => f == m,
-                (Some(f), None) => {
-                    // 没有记忆但有 initial：高亮"设备包默认值"那一帧
-                    let hit = init_frame.as_deref() == Some(f.as_str());
-                    if hit {
-                        from_initial = true;
-                    }
-                    hit
-                }
-                _ => false,
-            }
-        };
-
-        out.push(CapInfo {
-            pack: p.pack.id.clone(),
-            key: key.clone(),
-            name: cap.name.clone().unwrap_or_else(|| key.clone()),
-            kind: cap.kind.clone(),
-            unit: cap
-                .field
-                .as_ref()
-                .and_then(|f| f.unit.clone())
-                .or(cap.unit.clone()),
-            hint: cap.ui_hint.clone(),
-            param: cap.param.clone(),
-            group: cap.group.clone(),
-            order: cap.order.unwrap_or(50),
-            choices,
-            min,
-            max,
-            value,
-            selected,
-            from_initial,
-        });
-    }
-    out.sort_by(|a, b| a.key.cmp(&b.key));
-    out
+    crosshid::caps::collect_caps(&loaded.pack, &loaded.dir, &state.values)
 }
-
 #[tauri::command]
 fn capabilities(
     webview: tauri::Webview,

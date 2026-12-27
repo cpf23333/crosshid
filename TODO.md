@@ -9,6 +9,48 @@
 
 ---
 
+## P0-N · NSH 版替换 Tauri（剩余项）
+
+> NSH 版主窗口、托盘、设备 HTML、AppView、CHDL overlay 和安装包主体已完成；
+> 已完成项与验证证据见 [nsh-gui/README.md](./nsh-gui/README.md)。
+> 这是个人项目：发布级工程化不作为阻塞项，下面只列真正还没收尾的部分。
+
+### 切换默认入口前
+
+- [ ] **最终安装包实装回归**：最后几轮改动后只做过便携目录冒烟，需用当前
+      `nsh-gui/dist/CrossHid-NSH-Setup-0.1.0.exe` 再实际安装一次，确认安装目录、
+      主窗、托盘、T88/Rapoo 的 per-pack AppView、设备 HTML、`settings.scan` 和卸载都正常。
+- [ ] **T88 / Rapoo 真机全能力回归**：逐项过设备 HTML 的 `set` / `action` / `reset`、
+      listen 回显、托盘设备菜单动作和热插拔；重点确认 Rapoo DPI 返回 `code 1`
+      是设备/状态原因还是 NSH 迁移回归。
+- [ ] **切换默认入口**：把日常默认启动入口从 Tauri 切到 NSH；
+      Tauri 源码和旧产物先保留一个使用周期作为回退，确认稳定后再决定是否删除旧入口。
+- [ ] **本地归档 NSH 改动**：`nsh-gui/` 目前还未纳入版本历史；确认可用后做一次本地
+      checkpoint（git 提交仍需用户明确授权，不擅自 commit/push）。
+
+### 非阻塞增强（当前个人使用可以先不做）
+
+- [ ] **悬浮窗重新上架前需要产品设计**：per-pack AppView / CHDL overlay 的形态、内容和交互尚未规划设计；
+      当前已用 `OVERLAYS_ENABLED = false` 隐藏主窗口、托盘、设置页入口，并停止自动创建 AppView（host/UI 代码保留）。
+- [x] **设备 HTML 动态 `import()` / `new Worker(相对脚本)`**（已完成 2026-12-27）：
+      通过 NSH `html + baseUrl + allowOrigin` + 每包独立 127.0.0.1 loopback origin 原生加载；
+      合成模块/Worker 测试、T88/Rapoo 真实 UI 与来回切换均已验证（见 nsh-gui/README.md「设备 HTML 动态模块 / Worker 与 per-pack origin」）。
+- [x] **设备页 host 侧 pack 会话绑定（安全第一步，2026-12-27）**：
+      `pack.html` 生成随机 session token；shim 每次 invoke 携带；Rust host 的 `caps.get` / `dev.*` / `listen.values` / `asset.read`
+      用 token→pack 解析目标，忽略调用方 `pack` 参数；无效/过期 session 拒绝，TSX 侧也校验当前 token。
+      验证：请求 `dev_info` 时伪造 `pack: rapoo.vt9pro` 仍返回自己的 `langtu.assetdyn`；伪造 session 得到 `FORGED_BLOCKED`；
+      动态 import/Worker 与 T88/Rapoo 真实设备 HTML 仍正常（见 nsh-gui/README.md、`target/nsh-spike/session-bound-test.png`）。
+- [ ] **未知来源设备包的强隔离（尚未完成）**：
+      已补每包独立 loopback origin（不同端口）+ WebView `allowOrigin` + host 侧 session token→pack 绑定；
+      但仍复用主窗口同一个 WebView，不是每包独立子 WebView/label 绑定；loopback 服务无 token、对任意本机进程不是强安全边界；
+      `WEB_SHIM` 仍是应用层适配。若正式支持不可信第三方设备包，下一步做 Rust 原生 `url_scheme`（`crosshid-device://<pack>/`）
+      / 独立子 WebView、更窄的权限面和 loopback 鉴权；在此之前只适合自己信任的设备包。
+- [ ] **CHDL overlay 真实设备覆盖（按需）**：目前只在 `overlay.demo` 验证过；
+      真实设备包若要使用 CHDL，需要在设备库声明 `[ui.overlay.regions]` 后再做真机验证。
+- [ ] **发布工程（个人项目暂缓）**：代码签名、自动更新、GitHub Actions/自动发布。
+
+---
+
 ## P0 · 设置界面（主体已完成，剩两项）
 
 - [x] **设置页**：主窗口「设置」+ 托盘「设置…」；数据目录输入框、来源显示

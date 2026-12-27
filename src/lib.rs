@@ -13,6 +13,7 @@
 //! **库里没有任何设备名**：设备支持完全由数据目录下 `devices/<id>/device.toml` 描述。
 
 pub mod build;
+pub mod caps;
 pub mod capture;
 pub mod checksum;
 pub mod console;

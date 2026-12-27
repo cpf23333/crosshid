@@ -758,20 +758,37 @@ function App() {
     setInterval(pollTaskbarSelect, 500);
   });
 
+  let taskbarSaveTimer: any = null;
+  let taskbarSaveSeq = 0;
   function taskbarField(field: string, value: any) {
     const cfg = taskbarConfig();
-    if (cfg) taskbarConfig.set({ ...cfg, [field]: value });
+    if (!cfg) return;
+    taskbarConfig.set({ ...cfg, [field]: value });
+    taskbarSaveSeq++;
+    if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
+    taskbarSaveTimer = setTimeout(() => {
+      taskbarSaveTimer = null;
+      saveTaskbarConfig();
+    }, 350);
+  }
+
+  function taskbarNumberField(field: string, raw: any) {
+    const n = Number(String(raw ?? "").trim());
+    if (Number.isFinite(n)) taskbarField(field, Math.trunc(n));
   }
 
   async function saveTaskbarConfig() {
     const cfg = taskbarConfig();
     if (!cfg) return;
+    const seq = ++taskbarSaveSeq;
     try {
       const saved: any = await host.call("taskbar.save", { config: cfg });
-      taskbarConfig.set(saved);
-      taskbarMsg.set("任务栏电量设置已保存");
+      if (seq === taskbarSaveSeq) {
+        taskbarConfig.set(saved);
+        taskbarMsg.set("任务栏设置已自动保存");
+      }
     } catch (e: any) {
-      taskbarMsg.set("保存失败: " + (e.message || e));
+      if (seq === taskbarSaveSeq) taskbarMsg.set("自动保存失败: " + (e.message || e));
     }
   }
 
@@ -801,6 +818,12 @@ function App() {
     const icons = { ...(cfg.icons || {}) };
     icons[packId] = { ...iconOverrideFor(packId), ...patch };
     taskbarConfig.set({ ...cfg, icons });
+    taskbarSaveSeq++;
+    if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
+    taskbarSaveTimer = setTimeout(() => {
+      taskbarSaveTimer = null;
+      saveTaskbarConfig();
+    }, 150);
   }
 
   async function chooseTaskbarIcon(packId: string) {
@@ -808,7 +831,7 @@ function App() {
       const r: any = await host.call("taskbar.pickIcon");
       if (r && r.path) {
         setIconOverride(packId, { mode: "custom", path: r.path });
-        taskbarMsg.set("已选择图片，点击保存任务栏设置后生效");
+        taskbarMsg.set("已选择图片，正在自动保存…");
       }
     } catch (e: any) {
       taskbarMsg.set("选择图片失败: " + (e.message || e));
@@ -873,8 +896,8 @@ function App() {
         <View class="flex-1" />
         {view() !== "devices" ? (
           <View
-            class="rounded-md border px-3 py-1"
-            style={{ borderColor: "#2a2f37" }}
+            class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+            style={{ borderColor: "#3a414c" }}
             onPress={() => view.set("devices")}
           >
             <Text class="text-xs" style={{ color: "#e6e8ec" }}>← 返回设备列表</Text>
@@ -882,19 +905,19 @@ function App() {
         ) : null}
         {OVERLAYS_ENABLED ? (
           <View
-            class="rounded-md border px-3 py-1"
-            style={{ borderColor: "#2a2f37" }}
+            class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+            style={{ borderColor: "#3a414c" }}
             onPress={openOverlayEditor}
           >
             <Text class="text-xs" style={{ color: "#8b93a1" }}>悬浮窗</Text>
           </View>
         ) : null}
         <View
-          class="rounded-md border px-3 py-1"
-          style={{ borderColor: "#2a2f37" }}
+          class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+          style={{ borderColor: "#3a414c" }}
           onPress={openSettings}
         >
-          <Text class="text-xs" style={{ color: "#8b93a1" }}>设置</Text>
+          <Text class="text-xs" style={{ color: "#c7cdd6" }}>设置</Text>
         </View>
       </View>
       <View class="flex-1 flex-row">
@@ -907,10 +930,10 @@ function App() {
             <View class="gap-2">
               {packs().map((p: any) => (
                 <View
-                  class="rounded-lg border px-3 py-2 gap-1"
+                  class="rounded-lg border px-3 py-2 gap-1 cursor-pointer hover:brightness-110 active:brightness-90"
                   style={{
                     backgroundColor: "#1b1e24",
-                    borderColor: selected() === p.id ? accent() : "#2a2f37",
+                    borderColor: selected() === p.id ? accent() : "#3a414c",
                     opacity: p.supportedHere === false ? 0.45 : 1,
                   }}
                   onPress={() => selectPack(p.id)}
@@ -933,6 +956,9 @@ function App() {
             <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>设置 · 数据目录</Text>
             <Text class="text-xs" style={{ color: "#8b93a1" }}>
               设备包放在 &lt;数据目录&gt;\devices\（每个设备一个含 device.toml 的子目录）；state.toml 与 backup\ 也在这个目录下。
+            </Text>
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>
+              数据目录变更需点击「应用数据目录」；主题色和任务栏设置自动保存并即时生效。
             </Text>
             <View class="rounded-xl p-4 gap-2 border" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>当前生效目录</Text>
@@ -959,7 +985,7 @@ function App() {
               />
               <View class="flex-row gap-2 items-center">
                 <View
-                  class="rounded-lg px-4 py-2"
+                  class="rounded-lg px-4 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
                   style={{
                     backgroundColor:
                       (settings() && settings().envOverride) || restarting()
@@ -970,15 +996,15 @@ function App() {
                     if (!(settings() && settings().envOverride)) applySettings(false);
                   }}
                 >
-                  <Text class="text-sm" style={{ color: "#e6e8ec" }}>应用</Text>
+                  <Text class="text-sm" style={{ color: "#e6e8ec" }}>应用数据目录</Text>
                 </View>
-                <View class="rounded-lg border px-4 py-2" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }} onPress={() => applySettings(true)}>
+                <View class="rounded-lg border px-4 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }} onPress={() => applySettings(true)}>
                   <Text class="text-sm" style={{ color: "#e6e8ec" }}>恢复默认</Text>
                 </View>
-                <View class="rounded-lg border px-4 py-2" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }} onPress={scanSettings}>
+                <View class="rounded-lg border px-4 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }} onPress={scanSettings}>
                   <Text class="text-sm" style={{ color: "#e6e8ec" }}>校验</Text>
                 </View>
-                <View class="rounded-lg border px-4 py-2" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }} onPress={openDir}>
+                <View class="rounded-lg border px-4 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }} onPress={openDir}>
                   <Text class="text-sm" style={{ color: "#e6e8ec" }}>打开目录</Text>
                 </View>
               </View>
@@ -998,7 +1024,7 @@ function App() {
                 </Text>
               ))}
               {settingsChanged() ? (
-                <View class="rounded-lg px-4 py-2 self-start" style={{ backgroundColor: accentSolid() }} onPress={restartApp}>
+                <View class="rounded-lg px-4 py-2 self-start cursor-pointer hover:brightness-110 active:brightness-90" style={{ backgroundColor: accentSolid() }} onPress={restartApp}>
                   <Text class="text-sm" style={{ color: "#e6e8ec" }}>立即重启</Text>
                 </View>
               ) : null}
@@ -1013,9 +1039,9 @@ function App() {
                   ["purple", "紫色"],
                 ].map(([value, label]) => (
                   <View
-                    class="rounded-md border px-3 py-1"
+                    class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                     style={{
-                      borderColor: themeAccent() === value ? accent() : "#2a2f37",
+                      borderColor: themeAccent() === value ? accent() : "#3a414c",
                       backgroundColor: themeAccent() === value ? accentSolid() : "transparent",
                     }}
                     onPress={() => {
@@ -1024,7 +1050,7 @@ function App() {
                       applyAccent(value);
                     }}
                   >
-                    <Text class="text-xs" style={{ color: themeAccent() === value ? accentText() : "#8b93a1" }}>{label}</Text>
+                    <Text class="text-xs" style={{ color: themeAccent() === value ? accentText() : "#c7cdd6" }}>{label}</Text>
                   </View>
                 ))}
                 <Input
@@ -1035,8 +1061,8 @@ function App() {
                   placeholder="#RRGGBB"
                 />
                 <View
-                  class="rounded-md border px-3 py-1"
-                  style={{ borderColor: "#2a2f37", backgroundColor: "#1b1e24" }}
+                  class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                  style={{ borderColor: "#3a414c", backgroundColor: "#1b1e24" }}
                   onPress={() => applyAccent(themeCustom())}
                 >
                   <Text class="text-xs" style={{ color: "#e6e8ec" }}>应用自定义色</Text>
@@ -1049,19 +1075,20 @@ function App() {
             </View>
             <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏电量条（Windows）</Text>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>修改后自动保存并约 1 秒内生效。</Text>
               {taskbarConfig() ? (
                 <View class="gap-2">
                   <View class="flex-row flex-wrap gap-2 items-center">
                     <View
-                      class="rounded-md border px-3 py-1"
-                      style={{ borderColor: "#2a2f37" }}
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
                       onPress={() => taskbarField("enabled", !taskbarConfig().enabled)}
                     >
-                      <Text class="text-xs" style={{ color: "#8b93a1" }}>启用：{taskbarConfig().enabled ? "开" : "关"}</Text>
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>启用：{taskbarConfig().enabled ? "开" : "关"}</Text>
                     </View>
                     <View
-                      class="rounded-md border px-3 py-1"
-                      style={{ borderColor: "#2a2f37" }}
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
                       onPress={() => taskbarField("style", taskbarConfig().style === "text" ? "icon" : "text")}
                     >
                       <Text class="text-xs" style={{ color: "#8b93a1" }}>
@@ -1076,11 +1103,11 @@ function App() {
                       ["highest", "电量高→低"],
                     ].map(([value, label]) => (
                       <View
-                        class="rounded-md border px-3 py-1"
-                        style={{ borderColor: taskbarConfig().sort === value ? accent() : "#2a2f37", backgroundColor: taskbarConfig().sort === value ? accentSolid() : "transparent" }}
+                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{ borderColor: taskbarConfig().sort === value ? accent() : "#3a414c", backgroundColor: taskbarConfig().sort === value ? accentSolid() : "transparent" }}
                         onPress={() => taskbarField("sort", value)}
                       >
-                        <Text class="text-xs" style={{ color: taskbarConfig().sort === value ? "#e6e8ec" : "#8b93a1" }}>{label}</Text>
+                        <Text class="text-xs" style={{ color: taskbarConfig().sort === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
                   </View>
@@ -1091,11 +1118,11 @@ function App() {
                       ["taskbar-right", "任务栏右端"],
                     ].map(([value, label]) => (
                       <View
-                        class="rounded-md border px-3 py-1"
-                        style={{ borderColor: taskbarConfig().anchor === value ? accent() : "#2a2f37", backgroundColor: taskbarConfig().anchor === value ? accentSolid() : "transparent" }}
+                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{ borderColor: taskbarConfig().anchor === value ? accent() : "#3a414c", backgroundColor: taskbarConfig().anchor === value ? accentSolid() : "transparent" }}
                         onPress={() => taskbarField("anchor", value)}
                       >
-                        <Text class="text-xs" style={{ color: taskbarConfig().anchor === value ? "#e6e8ec" : "#8b93a1" }}>{label}</Text>
+                        <Text class="text-xs" style={{ color: taskbarConfig().anchor === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
                   </View>
@@ -1105,32 +1132,29 @@ function App() {
                       class="w-20 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().max_devices)}
-                      onChange={(e: any) => taskbarField("max_devices", Number(e.value || 0))}
+                      onChange={(e: any) => taskbarNumberField("max_devices", e.value)}
                     />
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>行数</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().rows ?? 2)}
-                      onChange={(e: any) => taskbarField("rows", Number(e.value || 0))}
+                      onChange={(e: any) => taskbarNumberField("rows", e.value)}
                     />
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>字号(px)</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().font_px ?? 12)}
-                      onChange={(e: any) => taskbarField("font_px", Number(e.value || 0))}
+                      onChange={(e: any) => taskbarNumberField("font_px", e.value)}
                     />
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>水平偏移(px)</Text>
                     <Input
                       class="w-24 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().offset_x)}
-                      onChange={(e: any) => taskbarField("offset_x", Number(e.value || 0))}
+                      onChange={(e: any) => taskbarNumberField("offset_x", e.value)}
                     />
-                    <View class="rounded-md px-3 py-1" style={{ backgroundColor: accentSolid() }} onPress={saveTaskbarConfig}>
-                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>保存任务栏设置</Text>
-                    </View>
                   </View>
                   <View class="gap-1">
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>
@@ -1148,28 +1172,28 @@ function App() {
                           ["default", "默认"],
                         ].map(([value, label]) => (
                           <View
-                            class="rounded-md border px-2 py-1"
+                            class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                             style={{
-                              borderColor: iconOverrideFor(p.id).mode === value ? accent() : "#2a2f37",
+                              borderColor: iconOverrideFor(p.id).mode === value ? accent() : "#3a414c",
                               backgroundColor: iconOverrideFor(p.id).mode === value ? accentSolid() : "transparent",
                             }}
                             onPress={() => {
                               setIconOverride(p.id, { mode: value, path: "" });
-                              taskbarMsg.set("已修改图标来源，点击保存任务栏设置后生效");
+                              taskbarMsg.set("正在自动保存图标设置…");
                             }}
                           >
-                            <Text class="text-xs" style={{ color: iconOverrideFor(p.id).mode === value ? "#e6e8ec" : "#8b93a1" }}>{label}</Text>
+                            <Text class="text-xs" style={{ color: iconOverrideFor(p.id).mode === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                           </View>
                         ))}
                         <View
-                          class="rounded-md border px-2 py-1"
+                          class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                           style={{
-                            borderColor: iconOverrideFor(p.id).mode === "custom" ? accent() : "#2a2f37",
+                            borderColor: iconOverrideFor(p.id).mode === "custom" ? accent() : "#3a414c",
                             backgroundColor: iconOverrideFor(p.id).mode === "custom" ? accentSolid() : "transparent",
                           }}
                           onPress={() => chooseTaskbarIcon(p.id)}
                         >
-                          <Text class="text-xs" style={{ color: iconOverrideFor(p.id).mode === "custom" ? "#e6e8ec" : "#8b93a1" }}>自定义图片…</Text>
+                          <Text class="text-xs" style={{ color: iconOverrideFor(p.id).mode === "custom" ? "#e6e8ec" : "#c7cdd6" }}>自定义图片…</Text>
                         </View>
                         {iconOverrideFor(p.id).mode === "custom" && iconOverrideFor(p.id).path ? (
                           <Text class="text-xs" style={{ color: "#8b93a1" }}>
@@ -1192,19 +1216,19 @@ function App() {
               <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
                 <Text class="text-xs" style={{ color: "#8b93a1" }}>NSH 附加（原版没有）</Text>
                 <View class="flex-row flex-wrap gap-2">
-                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={toggleAppviews}>
+                  <View class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90" style={{ borderColor: "#2a2f37" }} onPress={toggleAppviews}>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>显示 / 隐藏 AppView 悬浮窗</Text>
                   </View>
-                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={toggleClickThrough}>
+                  <View class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90" style={{ borderColor: "#2a2f37" }} onPress={toggleClickThrough}>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>AppView 点击穿透：{clickThrough() ? "开" : "关"}</Text>
                   </View>
-                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={resetAppviews}>
+                  <View class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90" style={{ borderColor: "#2a2f37" }} onPress={resetAppviews}>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>重置 AppView 位置</Text>
                   </View>
-                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={openLayout}>
+                  <View class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90" style={{ borderColor: "#2a2f37" }} onPress={openLayout}>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>编辑 AppView 布局</Text>
                   </View>
-                  <View class="rounded-md border px-3 py-1" style={{ borderColor: "#2a2f37" }} onPress={toggleChdlOverlay}>
+                  <View class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90" style={{ borderColor: "#2a2f37" }} onPress={toggleChdlOverlay}>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>显示 / 隐藏 CHDL overlay</Text>
                   </View>
                 </View>
@@ -1239,7 +1263,7 @@ function App() {
                         </View>
                       ))}
                       <View
-                        class="rounded-lg px-4 py-2"
+                        class="rounded-lg px-4 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
                         style={{ backgroundColor: accentSolid() }}
                         onPress={() => applyBound(b)}
                       >
@@ -1252,13 +1276,13 @@ function App() {
             </Scroll>
             <Text class="text-amber-400 text-xs">{layoutMsg()}</Text>
             <View class="flex-row gap-2">
-              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={refreshBounds}>
+              <View class="rounded-lg bg-white/10 px-4 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30" onPress={refreshBounds}>
                 <Text class="text-white text-sm">刷新</Text>
               </View>
-              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={resetAppviews}>
+              <View class="rounded-lg bg-white/10 px-4 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30" onPress={resetAppviews}>
                 <Text class="text-white text-sm">重置位置</Text>
               </View>
-              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={() => view.set("devices")}>
+              <View class="rounded-lg bg-white/10 px-4 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30" onPress={() => view.set("devices")}>
                 <Text class="text-white text-sm">返回</Text>
               </View>
             </View>
@@ -1286,7 +1310,7 @@ function App() {
                         </View>
                       ))}
                       <View
-                        class="rounded-lg bg-white/10 px-3 py-2"
+                        class="rounded-lg bg-white/10 px-3 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30"
                         onPress={() => overlayWindow("topmost", !overlayLayout().window.topmost)}
                       >
                         <Text class="text-white text-sm">
@@ -1294,7 +1318,7 @@ function App() {
                         </Text>
                       </View>
                       <View
-                        class="rounded-lg bg-white/10 px-3 py-2"
+                        class="rounded-lg bg-white/10 px-3 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30"
                         onPress={() => overlayWindow("interactive", !overlayLayout().window.interactive)}
                       >
                         <Text class="text-white text-sm">
@@ -1310,7 +1334,7 @@ function App() {
                     ) : (
                       <View class="flex-row flex-wrap gap-2">
                         {overlayCatalog().map((spec: any) => (
-                          <View class="rounded-lg bg-white/10 px-3 py-2" onPress={() => overlayAddRegion(spec)}>
+                          <View class="rounded-lg bg-white/10 px-3 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30" onPress={() => overlayAddRegion(spec)}>
                             <Text class="text-white text-sm">+ {spec.name}</Text>
                           </View>
                         ))}
@@ -1346,16 +1370,16 @@ function App() {
             <Text class="text-amber-400 text-xs">{overlayMsg()}</Text>
             <View class="flex-row gap-2">
               <View
-                class="rounded-lg px-4 py-2"
+                class="rounded-lg px-4 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
                 style={{ backgroundColor: accentSolid() }}
                 onPress={saveOverlayLayout}
               >
                 <Text class="text-white text-sm">保存 overlay.toml</Text>
               </View>
-              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={openOverlayEditor}>
+              <View class="rounded-lg bg-white/10 px-4 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30" onPress={openOverlayEditor}>
                 <Text class="text-white text-sm">重新读取</Text>
               </View>
-              <View class="rounded-lg bg-white/10 px-4 py-2" onPress={() => view.set("devices")}>
+              <View class="rounded-lg bg-white/10 px-4 py-2 cursor-pointer hover:bg-white/20 active:bg-white/30" onPress={() => view.set("devices")}>
                 <Text class="text-white text-sm">返回</Text>
               </View>
             </View>
@@ -1410,7 +1434,7 @@ function App() {
                       <View class="flex-row flex-wrap gap-2">
                         {cap.choices.map((ch: any) => (
                           <View
-                            class="rounded-md px-3 py-1"
+                            class="rounded-md px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                             style={{
                               backgroundColor:
                                 capValue(cap) === ch.value ? accentSolid() : "rgba(255,255,255,0.08)",
@@ -1430,7 +1454,7 @@ function App() {
                     ) : cap.min !== null && cap.max !== null ? (
                       <View class="flex-row items-center gap-2">
                         <View
-                          class="rounded-md bg-white/10 px-3 py-1 active:bg-white/20"
+                          class="rounded-md bg-white/10 px-3 py-1 active:bg-white/20 cursor-pointer hover:brightness-110"
                           onPress={() => applyNumber(cap, (capValue(cap) ?? cap.min) - stepOf(cap))}
                         >
                           <Text class="text-white text-sm">−</Text>
@@ -1439,7 +1463,7 @@ function App() {
                           {capValue(cap) === null ? "—" : capValue(cap)}
                         </Text>
                         <View
-                          class="rounded-md bg-white/10 px-3 py-1 active:bg-white/20"
+                          class="rounded-md bg-white/10 px-3 py-1 active:bg-white/20 cursor-pointer hover:brightness-110"
                           onPress={() => applyNumber(cap, (capValue(cap) ?? cap.min) + stepOf(cap))}
                         >
                           <Text class="text-white text-sm">+</Text>
@@ -1451,7 +1475,7 @@ function App() {
                     ) : (
                       <View class="flex-row items-center gap-2">
                         <View
-                          class="rounded-md px-3 py-1"
+                          class="rounded-md px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                           style={{ backgroundColor: accentSolid() }}
                           onPress={() => applyAction(cap)}
                         >

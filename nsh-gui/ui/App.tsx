@@ -20,6 +20,58 @@ function trayBatteryIcon(pct: number) {
   if (!Number.isFinite(pct) || pct < 0) return trayBatteryUnknown;
   return trayBatteryByStep[Math.min(5, Math.max(0, Math.round(pct / 20)))];
 }
+
+type AccentPalette = { border: string; solid: string; text: string };
+const ACCENT_PRESETS: Record<string, AccentPalette> = {
+  green: { border: "#3fa86a", solid: "#2a7a4b", text: "#e6e8ec" },
+  blue: { border: "#4da3e0", solid: "#1f6b9a", text: "#e6e8ec" },
+  orange: { border: "#f0a04b", solid: "#8a4b0c", text: "#e6e8ec" },
+  purple: { border: "#a78bfa", solid: "#5b3ea8", text: "#e6e8ec" },
+};
+function luminanceOfHex(hex: string): number {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return 0;
+  const c = [0, 2, 4].map((i) => {
+    const x = parseInt(m[1].slice(i, i + 2), 16) / 255;
+    return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+function accentPalette(accent: string): AccentPalette {
+  const name = String(accent || "green").toLowerCase();
+  if (ACCENT_PRESETS[name]) return ACCENT_PRESETS[name];
+  const m = /^#([0-9a-f]{6})$/i.exec(name);
+  if (!m) return ACCENT_PRESETS.green;
+  const border = "#" + m[1].toUpperCase();
+  const solid =
+    "#" +
+    [0, 2, 4]
+      .map((i) => Math.round(parseInt(m[1].slice(i, i + 2), 16) * 0.42).toString(16).padStart(2, "0"))
+      .join("");
+  return { border, solid, text: luminanceOfHex(solid) > 0.38 ? "#14161a" : "#e6e8ec" };
+}
+function rgbaOfHex(hex: string, alpha: number): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return "rgba(63, 168, 106, " + alpha + ")";
+  const r = parseInt(m[1].slice(0, 2), 16);
+  const g = parseInt(m[1].slice(2, 4), 16);
+  const b = parseInt(m[1].slice(4, 6), 16);
+  return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
+}
+function injectDeviceTheme(html: string, accent: string): string {
+  if (!html) return html;
+  const palette = accentPalette(accent);
+  const css =
+    ":root{" +
+    "--xh-accent:" + palette.border + ";" +
+    "--xh-accent-soft:" + rgbaOfHex(palette.border, 0.16) + ";" +
+    "--xh-on-accent:" + palette.text + ";" +
+    "--xh-theme:" + accent + ";" +
+    "}";
+  const styleTag = '<style id="xh-theme-vars">' + css + "</style>";
+  const idx = html.toLowerCase().lastIndexOf("</head>");
+  return idx >= 0 ? html.slice(0, idx) + styleTag + html.slice(idx) : styleTag + html;
+}
 // 设备包现有 HTML 界面仍调用 window.__TAURI__.core.invoke(cmd,args)；
 // 这里把同一组 dev_* 能力级命令桥到 NSH host，不改设备包 HTML/JS。
 const WEB_SHIM = `(function () {
@@ -111,6 +163,13 @@ function App() {
   const restarting = signal(false);
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
+  const themeAccent = signal("green");
+  const themeCustom = signal("");
+  const themeMsg = signal("");
+  const theme = () => accentPalette(themeAccent());
+  const accent = () => theme().border;
+  const accentSolid = () => theme().solid;
+  const accentText = () => theme().text;
   const clickThrough = signal(false);
   const layoutBounds = signal<any[]>([]);
   const layoutMsg = signal("");
@@ -450,6 +509,15 @@ function App() {
 
   async function init() {
     try {
+      try {
+        const savedTheme: any = await host.call("theme.get");
+        if (savedTheme && savedTheme.accent) {
+          themeAccent.set(savedTheme.accent);
+          if (String(savedTheme.accent).startsWith("#")) themeCustom.set(savedTheme.accent);
+        }
+      } catch (_) {
+        // 主题读取失败时使用默认绿色
+      }
       const list: any = await host.call("packs.list");
       packs.set(list);
       const first = list.find((p: any) => p.supportedHere) || list[0];
@@ -707,6 +775,22 @@ function App() {
     }
   }
 
+  async function applyAccent(value: string) {
+    const raw = String(value || "").trim();
+    if (!raw) {
+      themeMsg.set("请输入 #RRGGBB 自定义颜色");
+      return;
+    }
+    try {
+      const r: any = await host.call("theme.save", { accent: raw });
+      themeAccent.set(r.accent);
+      themeMsg.set("主题色已应用");
+      if (String(r.accent).startsWith("#")) themeCustom.set(r.accent);
+    } catch (e: any) {
+      themeMsg.set("保存主题色失败: " + (e.message || e));
+    }
+  }
+
   function iconOverrideFor(packId: string) {
     return (taskbarConfig()?.icons || {})[packId] || { mode: "auto", path: "" };
   }
@@ -826,7 +910,7 @@ function App() {
                   class="rounded-lg border px-3 py-2 gap-1"
                   style={{
                     backgroundColor: "#1b1e24",
-                    borderColor: selected() === p.id ? "#3fa86a" : "#2a2f37",
+                    borderColor: selected() === p.id ? accent() : "#2a2f37",
                     opacity: p.supportedHere === false ? 0.45 : 1,
                   }}
                   onPress={() => selectPack(p.id)}
@@ -880,7 +964,7 @@ function App() {
                     backgroundColor:
                       (settings() && settings().envOverride) || restarting()
                         ? "rgba(255,255,255,0.05)"
-                        : "#2a7a4b",
+                        : accentSolid(),
                   }}
                   onPress={() => {
                     if (!(settings() && settings().envOverride)) applySettings(false);
@@ -906,7 +990,7 @@ function App() {
                     color: line.startsWith("✗")
                       ? "#d95555"
                       : line.startsWith("✓")
-                        ? "#3fa86a"
+                        ? accent()
                         : "#8b93a1",
                   }}
                 >
@@ -914,10 +998,54 @@ function App() {
                 </Text>
               ))}
               {settingsChanged() ? (
-                <View class="rounded-lg px-4 py-2 self-start" style={{ backgroundColor: "#2a7a4b" }} onPress={restartApp}>
+                <View class="rounded-lg px-4 py-2 self-start" style={{ backgroundColor: accentSolid() }} onPress={restartApp}>
                   <Text class="text-sm" style={{ color: "#e6e8ec" }}>立即重启</Text>
                 </View>
               ) : null}
+            </View>
+            <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>主题色</Text>
+              <View class="flex-row flex-wrap gap-2 items-center">
+                {[
+                  ["green", "绿色"],
+                  ["blue", "蓝色"],
+                  ["orange", "橙色"],
+                  ["purple", "紫色"],
+                ].map(([value, label]) => (
+                  <View
+                    class="rounded-md border px-3 py-1"
+                    style={{
+                      borderColor: themeAccent() === value ? accent() : "#2a2f37",
+                      backgroundColor: themeAccent() === value ? accentSolid() : "transparent",
+                    }}
+                    onPress={() => {
+                      themeCustom.set("");
+                      themeMsg.set("");
+                      applyAccent(value);
+                    }}
+                  >
+                    <Text class="text-xs" style={{ color: themeAccent() === value ? accentText() : "#8b93a1" }}>{label}</Text>
+                  </View>
+                ))}
+                <Input
+                  class="w-28 h-8 rounded-md px-2"
+                  style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                  value={themeCustom()}
+                  onChange={(e: any) => themeCustom.set(e.value)}
+                  placeholder="#RRGGBB"
+                />
+                <View
+                  class="rounded-md border px-3 py-1"
+                  style={{ borderColor: "#2a2f37", backgroundColor: "#1b1e24" }}
+                  onPress={() => applyAccent(themeCustom())}
+                >
+                  <Text class="text-xs" style={{ color: "#e6e8ec" }}>应用自定义色</Text>
+                </View>
+              </View>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                只影响主窗口外壳（选中边框、主按钮、强调文字）；设备包自带 HTML 配色不变。即时生效。
+              </Text>
+              {themeMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{themeMsg()}</Text> : null}
             </View>
             <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏电量条（Windows）</Text>
@@ -949,7 +1077,7 @@ function App() {
                     ].map(([value, label]) => (
                       <View
                         class="rounded-md border px-3 py-1"
-                        style={{ borderColor: taskbarConfig().sort === value ? "#3fa86a" : "#2a2f37", backgroundColor: taskbarConfig().sort === value ? "#2a7a4b" : "transparent" }}
+                        style={{ borderColor: taskbarConfig().sort === value ? accent() : "#2a2f37", backgroundColor: taskbarConfig().sort === value ? accentSolid() : "transparent" }}
                         onPress={() => taskbarField("sort", value)}
                       >
                         <Text class="text-xs" style={{ color: taskbarConfig().sort === value ? "#e6e8ec" : "#8b93a1" }}>{label}</Text>
@@ -964,7 +1092,7 @@ function App() {
                     ].map(([value, label]) => (
                       <View
                         class="rounded-md border px-3 py-1"
-                        style={{ borderColor: taskbarConfig().anchor === value ? "#3fa86a" : "#2a2f37", backgroundColor: taskbarConfig().anchor === value ? "#2a7a4b" : "transparent" }}
+                        style={{ borderColor: taskbarConfig().anchor === value ? accent() : "#2a2f37", backgroundColor: taskbarConfig().anchor === value ? accentSolid() : "transparent" }}
                         onPress={() => taskbarField("anchor", value)}
                       >
                         <Text class="text-xs" style={{ color: taskbarConfig().anchor === value ? "#e6e8ec" : "#8b93a1" }}>{label}</Text>
@@ -1000,7 +1128,7 @@ function App() {
                       value={String(taskbarConfig().offset_x)}
                       onChange={(e: any) => taskbarField("offset_x", Number(e.value || 0))}
                     />
-                    <View class="rounded-md px-3 py-1" style={{ backgroundColor: "#2a7a4b" }} onPress={saveTaskbarConfig}>
+                    <View class="rounded-md px-3 py-1" style={{ backgroundColor: accentSolid() }} onPress={saveTaskbarConfig}>
                       <Text class="text-xs" style={{ color: "#e6e8ec" }}>保存任务栏设置</Text>
                     </View>
                   </View>
@@ -1022,8 +1150,8 @@ function App() {
                           <View
                             class="rounded-md border px-2 py-1"
                             style={{
-                              borderColor: iconOverrideFor(p.id).mode === value ? "#3fa86a" : "#2a2f37",
-                              backgroundColor: iconOverrideFor(p.id).mode === value ? "#2a7a4b" : "transparent",
+                              borderColor: iconOverrideFor(p.id).mode === value ? accent() : "#2a2f37",
+                              backgroundColor: iconOverrideFor(p.id).mode === value ? accentSolid() : "transparent",
                             }}
                             onPress={() => {
                               setIconOverride(p.id, { mode: value, path: "" });
@@ -1036,8 +1164,8 @@ function App() {
                         <View
                           class="rounded-md border px-2 py-1"
                           style={{
-                            borderColor: iconOverrideFor(p.id).mode === "custom" ? "#3fa86a" : "#2a2f37",
-                            backgroundColor: iconOverrideFor(p.id).mode === "custom" ? "#2a7a4b" : "transparent",
+                            borderColor: iconOverrideFor(p.id).mode === "custom" ? accent() : "#2a2f37",
+                            backgroundColor: iconOverrideFor(p.id).mode === "custom" ? accentSolid() : "transparent",
                           }}
                           onPress={() => chooseTaskbarIcon(p.id)}
                         >
@@ -1112,7 +1240,7 @@ function App() {
                       ))}
                       <View
                         class="rounded-lg px-4 py-2"
-                        style={{ backgroundColor: "#2a7a4b" }}
+                        style={{ backgroundColor: accentSolid() }}
                         onPress={() => applyBound(b)}
                       >
                         <Text class="text-white text-sm">应用</Text>
@@ -1219,7 +1347,7 @@ function App() {
             <View class="flex-row gap-2">
               <View
                 class="rounded-lg px-4 py-2"
-                style={{ backgroundColor: "#2a7a4b" }}
+                style={{ backgroundColor: accentSolid() }}
                 onPress={saveOverlayLayout}
               >
                 <Text class="text-white text-sm">保存 overlay.toml</Text>
@@ -1240,7 +1368,7 @@ function App() {
                   webRef = r;
                 }}
                 class="flex-1"
-                html={deviceHtml()}
+                html={injectDeviceTheme(deviceHtml(), themeAccent())}
                 baseUrl={deviceBaseUrl()}
                 allowOrigin={deviceOrigin()}
                 injectedJavaScriptBeforeContentLoaded={deviceShim()}
@@ -1252,7 +1380,7 @@ function App() {
                   webRef = r;
                 }}
                 class="flex-1"
-                html={deviceHtml()}
+                html={injectDeviceTheme(deviceHtml(), themeAccent())}
                 injectedJavaScriptBeforeContentLoaded={deviceShim()}
                 onMessage={(e: any) => onWebMessage(e.data)}
               />
@@ -1285,7 +1413,7 @@ function App() {
                             class="rounded-md px-3 py-1"
                             style={{
                               backgroundColor:
-                                capValue(cap) === ch.value ? "#2a7a4b" : "rgba(255,255,255,0.08)",
+                                capValue(cap) === ch.value ? accentSolid() : "rgba(255,255,255,0.08)",
                             }}
                             onPress={() => applyChoice(cap, ch.value)}
                           >
@@ -1294,7 +1422,7 @@ function App() {
                         ))}
                       </View>
                     ) : cap.kind === "listen" ? (
-                      <Text class="text-2xl font-semibold" style={{ color: "#3fa86a" }}>
+                      <Text class="text-2xl font-semibold" style={{ color: accent() }}>
                         {capValue(cap) === null || capValue(cap) === undefined
                           ? "—"
                           : `${capValue(cap)}${cap.unit || ""}`}
@@ -1324,7 +1452,7 @@ function App() {
                       <View class="flex-row items-center gap-2">
                         <View
                           class="rounded-md px-3 py-1"
-                          style={{ backgroundColor: "#2a7a4b" }}
+                          style={{ backgroundColor: accentSolid() }}
                           onPress={() => applyAction(cap)}
                         >
                           <Text class="text-sm" style={{ color: "#e6e8ec" }}>执行</Text>

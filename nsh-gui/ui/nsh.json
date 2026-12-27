@@ -41,6 +41,8 @@
       "settings.scan",
       "settings.reset",
       "settings.openDir",
+      "theme.get",
+      "theme.save",
       "taskbar.get",
       "taskbar.save",
       "taskbar.takeSelect",

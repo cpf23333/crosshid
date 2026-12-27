@@ -34,6 +34,24 @@ pub struct Settings {
     /// 用于"工作区"：内置设备库 + 自己改的包可以分开放。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_devices_dirs: Vec<String>,
+    /// 主窗口外观；不影响设备包自己的 HTML 配色。
+    #[serde(default)]
+    pub ui: UiSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// green / blue / orange / purple，或 `#RRGGBB` 自定义主题色。
+    pub accent: String,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            accent: "green".into(),
+        }
+    }
 }
 
 fn exe_dir() -> Option<PathBuf> {

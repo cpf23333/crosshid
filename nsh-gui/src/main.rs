@@ -1145,6 +1145,21 @@ fn overlay_catalog_json(state: &State) -> Vec<serde_json::Value> {
     out
 }
 
+fn normalize_theme_accent(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "green" | "blue" | "orange" | "purple") {
+        return Ok(lower);
+    }
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(format!("#{}", hex.to_ascii_uppercase()));
+    }
+    Err("主题色必须是 green / blue / orange / purple，或 #RRGGBB".into())
+}
+
 fn install_handlers(channel: &HostChannel, state: Arc<State>) {
     channel.handle("overlay.html", move |call| {
         call.resolve(serde_json::json!({ "html": chdl_overlay_html() }));
@@ -1824,6 +1839,26 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
     }
     channel.handle("settings.get", move |call| {
         call.resolve(serde_json::to_value(settings_view()).unwrap_or_default());
+    });
+    channel.handle("theme.get", move |call| {
+        let accent =
+            normalize_theme_accent(&settings::load().ui.accent).unwrap_or_else(|_| "green".into());
+        call.resolve(serde_json::json!({ "accent": accent }));
+    });
+    channel.handle("theme.save", move |call| {
+        let Some(raw) = str_arg(&call, "accent") else {
+            return call.reject("缺少 accent");
+        };
+        let accent = match normalize_theme_accent(&raw) {
+            Ok(a) => a,
+            Err(e) => return call.reject(e),
+        };
+        let mut s = settings::load();
+        s.ui.accent = accent.clone();
+        match settings::save(&s) {
+            Ok(()) => call.resolve(serde_json::json!({ "accent": accent })),
+            Err(e) => call.reject(format!("保存主题色失败: {e}")),
+        }
     });
     channel.handle("settings.apply", move |call| {
         let Some(path) = str_arg(&call, "path") else {

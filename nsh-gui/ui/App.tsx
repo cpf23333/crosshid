@@ -109,6 +109,8 @@ function App() {
   const settingsScan = signal<string[]>([]);
   const settingsChanged = signal(false);
   const restarting = signal(false);
+  const taskbarConfig = signal<any>(null);
+  const taskbarMsg = signal("");
   const clickThrough = signal(false);
   const layoutBounds = signal<any[]>([]);
   const layoutMsg = signal("");
@@ -640,6 +642,12 @@ function App() {
       settingsMsg.set("");
       settingsScan.set([]);
       settingsChanged.set(false);
+      taskbarMsg.set("");
+      try {
+        taskbarConfig.set(await host.call("taskbar.get"));
+      } catch (_) {
+        taskbarConfig.set(null);
+      }
       view.set("settings");
     } catch (e: any) {
       status.set("读取设置失败: " + (e.message || e));
@@ -659,6 +667,43 @@ function App() {
       settingsPath.set(s.dataDir);
     } catch (e: any) {
       settingsMsg.set("失败: " + (e.message || e));
+    }
+  }
+
+  let taskbarPollBusy = false;
+  async function pollTaskbarSelect() {
+    if (taskbarPollBusy) return;
+    taskbarPollBusy = true;
+    try {
+      const r: any = await host.call("taskbar.takeSelect");
+      if (r && r.pack) {
+        showMainWindow();
+        await selectPack(r.pack);
+      }
+    } catch (_) {
+      // taskbar select polling must never break the UI
+    } finally {
+      taskbarPollBusy = false;
+    }
+  }
+  effect(() => {
+    setInterval(pollTaskbarSelect, 500);
+  });
+
+  function taskbarField(field: string, value: any) {
+    const cfg = taskbarConfig();
+    if (cfg) taskbarConfig.set({ ...cfg, [field]: value });
+  }
+
+  async function saveTaskbarConfig() {
+    const cfg = taskbarConfig();
+    if (!cfg) return;
+    try {
+      const saved: any = await host.call("taskbar.save", { config: cfg });
+      taskbarConfig.set(saved);
+      taskbarMsg.set("任务栏电量设置已保存");
+    } catch (e: any) {
+      taskbarMsg.set("保存失败: " + (e.message || e));
     }
   }
 
@@ -838,6 +883,84 @@ function App() {
                   <Text class="text-white text-sm">立即重启</Text>
                 </View>
               ) : null}
+            </View>
+            <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏电量条（Windows）</Text>
+              {taskbarConfig() ? (
+                <View class="gap-2">
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <View
+                      class="rounded-md border px-3 py-1"
+                      style={{ borderColor: "#2a2f37" }}
+                      onPress={() => taskbarField("enabled", !taskbarConfig().enabled)}
+                    >
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>启用：{taskbarConfig().enabled ? "开" : "关"}</Text>
+                    </View>
+                    <View
+                      class="rounded-md border px-3 py-1"
+                      style={{ borderColor: "#2a2f37" }}
+                      onPress={() => taskbarField("style", taskbarConfig().style === "text" ? "icon" : "text")}
+                    >
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                        显示形式：{taskbarConfig().style === "icon" ? "电池图标 + 百分比" : "纯文字"}
+                      </Text>
+                    </View>
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    {[
+                      ["pack", "设备顺序"],
+                      ["lowest", "电量低→高"],
+                      ["highest", "电量高→低"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-3 py-1"
+                        style={{ borderColor: "#2a2f37", backgroundColor: taskbarConfig().sort === value ? "#1e3a5f" : "transparent" }}
+                        onPress={() => taskbarField("sort", value)}
+                      >
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>{label}</Text>
+                      </View>
+                    ))}
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    {[
+                      ["tray-left", "托盘左侧"],
+                      ["taskbar-left", "任务栏左端"],
+                      ["taskbar-right", "任务栏右端"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-3 py-1"
+                        style={{ borderColor: "#2a2f37", backgroundColor: taskbarConfig().anchor === value ? "#1e3a5f" : "transparent" }}
+                        onPress={() => taskbarField("anchor", value)}
+                      >
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>{label}</Text>
+                      </View>
+                    ))}
+                  </View>
+                  <View class="flex-row flex-wrap gap-3 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>最多设备</Text>
+                    <Input
+                      class="w-20 h-8 rounded-md bg-white/10 px-2 text-white"
+                      value={String(taskbarConfig().max_devices)}
+                      onChange={(e: any) => taskbarField("max_devices", Number(e.value || 0))}
+                    />
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>水平偏移(px)</Text>
+                    <Input
+                      class="w-24 h-8 rounded-md bg-white/10 px-2 text-white"
+                      value={String(taskbarConfig().offset_x)}
+                      onChange={(e: any) => taskbarField("offset_x", Number(e.value || 0))}
+                    />
+                    <View class="rounded-md bg-sky-700 px-3 py-1" onPress={saveTaskbarConfig}>
+                      <Text class="text-white text-xs">保存任务栏设置</Text>
+                    </View>
+                  </View>
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    只显示已连接且能读到电量的设备；悬浮显示详情，双击设备打开主窗口并选中。
+                  </Text>
+                  {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
+                </View>
+              ) : (
+                <Text class="text-xs" style={{ color: "#8b93a1" }}>读取任务栏设置…</Text>
+              )}
             </View>
             {OVERLAYS_ENABLED ? (
               <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>

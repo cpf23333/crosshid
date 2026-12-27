@@ -41,6 +41,9 @@
       "settings.scan",
       "settings.reset",
       "settings.openDir",
+      "taskbar.get",
+      "taskbar.save",
+      "taskbar.takeSelect",
       "app.restart"
     ]
   }

@@ -4,6 +4,8 @@
 
 ## 当前完成度快照（第 19 轮）
 
+- **任务栏电量条 v1（2026-12-28）**：原生 Win32 顶层工具窗口挂靠任务栏，只显示 HID 已连接且能读到 `%` 电量的设备；支持纯文字 / 电池图标+百分比、`max_devices`（默认 4）、排序、位置锚点和水平偏移；支持悬浮提示、双击打开主窗口并选中对应设备；自动避开 TrafficMonitor 等任务栏小组件。配置在 `%APPDATA%\crosshid\taskbar.toml`，设置页「任务栏电量条（Windows）」可修改。实现见 `src/taskbar_strip.rs`。
+
 已完成并运行验证：
 
 - NSH Rust host + TSX 主窗口：设备包列表、通用能力控件、设备包 HTML 自定义界面（NSH WebView2 + `dev_*` 桥）。

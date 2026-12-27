@@ -3,6 +3,7 @@
 //! CrossHid × NSH 迁移试验：Rust host（引擎桥）+ TSX 主窗口。
 
 mod device_http;
+mod taskbar_strip;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1897,12 +1898,39 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             call.resolve(serde_json::Value::Object(out));
         });
     }
+    {
+        channel.handle("taskbar.get", move |call| {
+            call.resolve(serde_json::to_value(taskbar_strip::load_config()).unwrap_or_default());
+        });
+    }
+    {
+        channel.handle("taskbar.save", move |call| {
+            let Some(value) = call.data().get("config").cloned() else {
+                return call.reject("缺少 config");
+            };
+            match serde_json::from_value::<taskbar_strip::TaskbarConfig>(value) {
+                Ok(config) => match taskbar_strip::save_config(&config) {
+                    Ok(saved) => {
+                        call.resolve(serde_json::to_value(saved).unwrap_or_default());
+                    }
+                    Err(e) => call.reject(e),
+                },
+                Err(e) => call.reject(format!("任务栏配置格式错误: {e}")),
+            }
+        });
+    }
+    channel.handle("taskbar.takeSelect", move |call| {
+        call.resolve(serde_json::json!({
+            "pack": taskbar_strip::take_pending_select(),
+        }));
+    });
 }
 
 fn main() -> std::process::ExitCode {
     let state = Arc::new(State::load());
     let channel = HostChannel::new();
     install_handlers(&channel, state.clone());
+    taskbar_strip::start(state.clone());
 
     let root = runtime_root();
     let out = main_ui_out(&root);

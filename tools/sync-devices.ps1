@@ -1,4 +1,4 @@
-﻿# 把「设备库仓库」编译进**数据目录**的 devices/（开发用，含 fixtures）
+# 把「设备库仓库」编译进**数据目录**的 devices/（开发用，含 fixtures）
 #
 # 设备库是独立 git 仓库（默认同级目录 ..\crosshid-devices）。
 # 容器不携带设备包：所有设备包都放在数据目录下
@@ -11,7 +11,7 @@
 # 启动 GUI 时也要用同一个数据目录：
 #
 #   $env:CROSSHID_DATA_DIR = 'D:\code\crosshid'
-#   cargo run -p crosshid-gui
+#   & "$env:LOCALAPPDATA\Programs\CrossHid NSH\crosshid-nsh.exe"
 
 param(
     [string]$DevicesRepo = '',
@@ -59,5 +59,5 @@ if ($DataDir -ne [Environment]::GetFolderPath('ApplicationData') + '\crosshid') 
     Write-Host ""
     Write-Host "启动 GUI 时指定同一个数据目录：" -ForegroundColor Yellow
     Write-Host "  `$env:CROSSHID_DATA_DIR = '$DataDir'"
-    Write-Host "  cargo run -p crosshid-gui"
+    Write-Host "  & `"`$env:LOCALAPPDATA\Programs\CrossHid NSH\crosshid-nsh.exe`""
 }

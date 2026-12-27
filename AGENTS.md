@@ -40,7 +40,7 @@
 
 | 仓库 | 位置 | 内容 |
 |---|---|---|
-| **容器**（本仓库） | `D:/code/crosshid` | Rust 引擎、Tauri GUI、CLI、文档 |
+| **容器**（本仓库） | `D:/code/crosshid` | Rust 引擎、NSH GUI（`nsh-gui/`）、CLI、文档 |
 | **设备库** | `D:/code/crosshid-devices` | 每个设备的 `device.toml` + `ui/` + `fixtures/` |
 
 本仓库的 `devices/` 是设备库的**构建产物**（已 gitignore），不是源码。
@@ -78,7 +78,7 @@
 
 7. **设备包只从数据目录读，不要新增任何"携带副本"的路径。** 数据目录默认
    `%APPDATA%\crosshid`，可用 `CROSSHID_DATA_DIR` / `settings.toml` 改（见
-   `src/settings.rs`）。**禁止**再把设备包拷进 `crates/gui/resources`、安装目录、
+   `src/settings.rs`）。**禁止**再把设备包拷进 `nsh-gui` 发布资源、安装目录、
    `target/` 或"exe 同级 devices/"——副本一多，就一定会出现"改了 device.toml
    界面没变，因为读到的是另一份"。要看当前生效路径：`crosshid settings`。
 
@@ -87,7 +87,7 @@
 ```bash
 # 编译
 cargo build                     # CLI（控制台程序）+ 引擎库
-cargo build -p crosshid-gui     # GUI（Tauri，首次编译较慢）
+pwsh nsh-gui/tools/build-installer.ps1  # 默认 GUI：NSH 版（独立工程，产物 nsh-gui/dist）
 
 # 同步设备库 → <数据目录>/devices（开发用，含抓包夹具）
 # 开发模式下数据目录 = 仓库根，所以落在 ./devices
@@ -123,11 +123,11 @@ crosshid guard-selftest
 crosshid read   --pack devices/rapoo.vt9pro --cap dpi_gear
 crosshid action --pack devices/langtu.t88  --cap light_effect --var effect=7
 
-# 打包（Windows NSIS，产物在 crates/gui/target/release/bundle/nsis/）
+# 打包（Windows NSIS；根目录脚本委托给 nsh-gui/tools/build-installer.ps1）
 pwsh tools/build-installer.ps1
 ```
 
-> `crosshid.exe` 是**控制台**程序；`crosshid-gui.exe` 是 GUI 程序（双击入口）。
+> `crosshid.exe` 是**控制台**程序；当前 GUI 程序是 NSH 的 `crosshid-nsh.exe`（双击入口）。
 > 不要把 CLI 编成 GUI 子系统——PowerShell 不会等待 GUI 程序，输出和退出码全丢。
 
 ## 验证矩阵：改了什么，必须跑什么
@@ -140,8 +140,8 @@ pwsh tools/build-installer.ps1
 | 写闸门（`src/guard.rs`） | `guard-selftest` 9/9 + 真机写入 |
 | 状态槽 / 记忆逻辑（`device.rs` `state.rs`） | `cargo test --lib`（27 个用例）+ 真机每一步对照 `state.toml` |
 | 代码质量 | `cargo clippy --all-targets -- -D warnings`（当前零 warning）|
-| 数据目录 / 打包（`settings.rs` `tauri.conf.json` `tools/*.ps1`） | `crosshid settings` 三个路径正确 + 构建后 `target/` 里**不应出现** `devices/` |
-| GUI（`crates/gui/`） | 启动冒烟 + 设备界面嵌入 + 截图确认（`PrintWindow`） |
+| 数据目录 / 打包（`settings.rs` `nsh-gui/tools/*.ps1`） | `crosshid settings` 三个路径正确 + 构建后 `nsh-gui/dist/` 里**不应出现** `devices/` |
+| GUI（`nsh-gui/`） | 启动冒烟 + 设备界面嵌入 + 截图确认（`PrintWindow`） |
 | 打包配置 | 重新构建安装包并**实际安装**验证目录结构 |
 
 **传输层 bug 只有真机能暴露。** 历史上轮询节奏、接口选择、前缀剥离三个 bug

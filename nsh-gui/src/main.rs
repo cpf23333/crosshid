@@ -628,16 +628,10 @@ fn chdl_ui_out(root: &std::path::Path) -> std::path::PathBuf {
     root.join("ui-overlay-chdl/.nsh/out")
 }
 
-/// 应用 .ico：安装版 `icons/icon.ico`，开发版回退到 Tauri 仓库现有图标。
+/// 应用 .ico：安装版 `icons/icon.ico`，开发版是 `nsh-gui/icons/icon.ico`。
 fn app_icon_path(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    for rel in ["icons/icon.ico", "crates/gui/icons/icon.ico"] {
-        let p = root.join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let dev = root.join("../crates/gui/icons/icon.ico");
-    dev.is_file().then_some(dev)
+    let p = root.join("icons/icon.ico");
+    p.is_file().then_some(p)
 }
 
 fn asset_base(dir: &std::path::Path) -> Option<AssetBase> {
@@ -942,10 +936,10 @@ fn overlay_layout_path() -> std::path::PathBuf {
     settings::data_dir().join(crosshid::overlay_layout::LAYOUT_FILE)
 }
 
-const CHDL_JS: &str = include_str!("../../crates/gui/ui/chdl.js");
-const CHDL_WORKER_JS: &str = include_str!("../../crates/gui/ui/overlay-worker.js");
+const CHDL_JS: &str = include_str!("../shared/chdl.js");
+const CHDL_WORKER_JS: &str = include_str!("../shared/overlay-worker.js");
 const CHDL_RUNTIME_JS: &str = include_str!("../ui-overlay-chdl/runtime.js");
-const CHDL_CSS: &str = include_str!("../../crates/gui/ui/overlay.css");
+const CHDL_CSS: &str = include_str!("../shared/overlay.css");
 
 fn chdl_overlay_html() -> String {
     // chdl.js is an ES module upstream; turn it into a classic script so the whole

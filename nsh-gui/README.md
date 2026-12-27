@@ -29,7 +29,7 @@
   （见「设备 HTML 动态模块 / Worker 与 per-pack origin」），伪造/过期 session 会被拒绝、调用方 pack 参数被忽略。
 - 真实设备写入：**用户确认真实设备上 T88 的灯效方案、背光亮度可以修改（写入成功）**；本会话点 Rapoo DPI 同值写入时
   `run_set` 返回 code 1（错误提示正常），这是该能力/传输路径的失败，不代表全局写路径不可用。成功写入的 NSH UI 路径仍需按设备再区分确认。
-- **可分发打包/安装（本轮新增）**：已实现运行时资源路径解析 + 发布目录 + 便携 zip + NSIS 按用户安装器（无需管理员）；代码签名、自动更新/发布 CI 未做。Tauri 版仍保留，未移除或切换默认入口。
+- **可分发打包/安装（本轮新增）**：已实现运行时资源路径解析 + 发布目录 + 便携 zip + NSIS 按用户安装器（无需管理员）；代码签名、自动更新/发布 CI 未做。最终已切换默认入口到 NSH，旧 Tauri 源码已从仓库移除。
 
 验证记录：
 
@@ -44,8 +44,6 @@
   点侧栏「显示 / 隐藏 AppView 悬浮窗」→ 只剩主窗口；再点一次 → 两个 AppView 恢复；
   stderr `[appview] 2 个 per-pack AppView 线程已启动` / `rapoo.vt9pro 启动` / `langtu.t88 启动`。
 
-![主窗口（狼途 T88）](docs/main-langtu.png)
-![主窗口（雷柏 VT9 PRO）](docs/main-rapoo.png)
 
 ## 可分发打包 / 安装（本轮新增）
 
@@ -193,9 +191,9 @@
     `overlay.get/catalog/state/action/html` 与 `asset.read`；
   - 顶部叠一个 NSH 原生 `<View desktop={{ windowDrag: true }}>`（高 18px）负责拖动窗口。
 - host `overlay.html` 现在嵌入三份源码（`include_str!`）：
-  - `crates/gui/ui/chdl.js`（剥掉 `export`，classic script）——页面和 Worker 各自一份；
-  - `crates/gui/ui/overlay-worker.js`（去掉 ESM import）——作为 `<script type="text/plain" id="chdl-worker">`；
-  - `ui-overlay-chdl/runtime.js`（从 Tauri overlay.js 移植/改写的 classic runtime）+ `overlay.css`。
+  - `shared/chdl.js`（剥掉 `export`，classic script）——页面和 Worker 各自一份；
+  - `shared/overlay-worker.js`（去掉 ESM import）——作为 `<script type="text/plain" id="chdl-worker">`；
+  - `ui-overlay-chdl/runtime.js`（从 Tauri overlay.js 移植/改写的 classic runtime）+ `shared/overlay.css`。
 - `runtime.js` 采用 **Blob Web Worker + 帧超时/重启**：`new Worker(CHDL_WORKER_URL)`（classic）、`init` 直接把 wasm bytes 传过去、
   `state/pointer/tick/resize` 消息；主线程 `setTimeout` 监测 100ms 帧超时 / 3000ms init 宽限，最多重启 1 次，错误画在片区 Canvas 上。
   `encodeEvents`/`WebAssembly.instantiate`/`render` 在 Worker 中执行；主线程只负责 `parse/draw` Canvas2D、pointer 采集和 `overlay.action`。
@@ -336,16 +334,16 @@
   - 点侧栏「设置（数据目录）」可显示当前数据目录、来源、设备包数量、配置文件路径；
   - 检测 `CROSSHID_DATA_DIR` 覆盖并显示警告，环境变量覆盖时「应用」按钮被禁用；
   - 输入框（`<Input>` from `nsh/base`）、应用/恢复默认/打开目录/返回/立即重启按钮；环境变量覆盖时设置页可打开并正确显示
-    （截图 `docs/settings.png`）；
+    （旧截图已清理）；
   - **真实重置 + 重启已验证（本轮，隔离环境）**：用独立 `APPDATA`/`LOCALAPPDATA`/临时数据目录启动（不影响用户配置），用 CLI 预设
     `settings.toml data_dir = ...\settings-test\data1` → 设置页显示来源 settings.toml、2 个设备包 → 点「恢复默认」：
     `settings.toml` 的 data_dir 被移除，界面显示新数据目录、来源默认、设备包 0 个、提示“已保存；需要重启才能重新加载…”
-    并出现「立即重启」按钮（`docs/settings-reset.png`）→ 点「立即重启」：旧进程 PID 56228 退出，新进程 PID 54172 启动，
+    并出现「立即重启」按钮（旧截图已清理）→ 点「立即重启」：旧进程 PID 56228 退出，新进程 PID 54172 启动，
     新窗口显示默认目录 0 个设备包（符合重置结果），无 stderr。
   - **本轮补测：在 UI 输入框输入新路径并点「应用」也已验证**（隔离环境，`APPDATA`/`LOCALAPPDATA` 重定向，无 `CROSSHID_DATA_DIR`）：
     预设 `settings.toml` 指向 `...\settings-test\data1`（2 个包）→ 打开设置页 → 点输入框、Ctrl+A、Ctrl+V 输入
     `...\settings-test\data2` → 点「应用」→ `settings.toml` 变成 `data_dir = '...\data2'`，页面显示来源 settings.toml、
-    1 个设备包、提示“已保存；需要重启…”并出现「立即重启」（截图 `docs/settings-apply.png`）→ 点「立即重启」：
+    1 个设备包、提示“已保存；需要重启…”并出现「立即重启」（旧截图已清理）→ 点「立即重启」：
     旧 PID 61364 退出、新 PID 55712 启动；新进程 stderr 显示 `[appview] 1 个 per-pack AppView 悬浮窗运行中`
     （data2 只有狼途 T88 一个包，data1 原先有两个包），确认新数据目录真实生效。
   - 环境变量覆盖时「应用」被禁用的显示已验证。
@@ -360,7 +358,7 @@
   - 原因：原 Tauri `main.js` 的 `applyChoice`/`applyNumber` 对任何 write/read_write 都调 `do_action`，但在 NSH 里点 Rapoo DPI 2400 返回
     `该能力没有绑定固定帧`（`run_action` 路径）；Rapoo DPI 是 read_write 但无固定帧，应走 `run_set`。Tauri `main.js` 当时还是旧逻辑，已在后文「共享 CapInfo / collect_caps」重构中同步修复。
   - 实测：点 Rapoo DPI 当前值 2400 → host `cap.set` → `device::run_set` 返回 1，界面显示
-    `DPI 档位 失败: 写入失败（代码 1）`（截图 `docs/write-error.png`）。即写路径 + 错误提示已走通，但**本次 Rapoo DPI 写入没有成功**
+    `DPI 档位 失败: 写入失败（代码 1）`（旧截图已清理）。即写路径 + 错误提示已走通，但**本次 Rapoo DPI 写入没有成功**
     （设备/传输返回失败，未确认是设备不在可写状态还是连接方式）。用户后续确认 T88 的灯效方案/背光亮度可以修改（成功），因此这是特定能力/传输路径的失败，不是全局写路径不可用。
 - **关主窗到托盘**（本轮新增）：`Application.setQuitMode("explicit")`、`win.set({ closeOnPress:false })`、`win.on("closePress", () => win.hide())`；
   实测向主窗口发 WM_CLOSE 后：进程仍存活，主窗口 `IsWindowVisible=false`（隐藏到托盘），悬浮窗不受影响。
@@ -375,9 +373,9 @@
   - `nsh.json` 增加 `webview: { hosts: [] }` + host 函数声明；`nsh-platform-windows` 需启用 `webview` feature（否则显示 “WebView is not available in this build”）。
   - 实测（Windows 11，WebView2 Runtime 已安装）：
     - 狼途 T88 的自定义 HTML 界面完整渲染：灯光开关（开启/关闭/恢复初始）、20 个灯效按钮、连接状态“已连接 USB/2.4G”、电量、4 个能力
-      （`docs/device-html-t88.png`）；
+      （旧截图已清理）；
     - 雷柏 VT9 PRO 的自定义 HTML 界面完整渲染：电量 28%、DPI 7 个档位、**2400 高亮**、当前 2400 DPI
-      （`docs/device-html-rapoo.png`，修复返回类型后重新截图）；
+      （旧截图已清理，修复返回类型后重新截图）；
     - 两款设备之间的切换正常；`dev_caps/dev_info/dev_listen/dev_get` 读取桥已实测。
   - 尚未点击 HTML 里的写入按钮（`dev_set/dev_action/dev_reset` 的写路径与通用渲染器共用同一 host 实现；错误路径已由上一轮通用 UI 验证过）。
   - 注意：HTML 现在嵌在 NSH 主窗口的 **WebView2 子窗口**（不是独立 Tauri child Webview 窗口）；`__TAURI__` shim 只暴露上述命令，host 侧用 TSX 当前选中的包 id，
@@ -388,7 +386,7 @@
   - OverlayView 与主窗口共享同一 QuickJS VM 和信号：显示当前选中包的电量/listen、第一个 range 能力（−/+）、第一个 choices 能力（最多 6 个按钮）；
   - 实测：启动时显示狼途 T88（背光亮度 5、灯效按钮，百花争艳高亮）；在主窗口点选雷柏 VT9 PRO 后，
     悬浮窗立刻同步为“雷柏 VT9 PRO · NSH / 28% 电量 / DPI 档位 400..3580，2400 高亮”；
-  - 截图：`docs/main-overlay-rapoo.png`、`docs/main-overlay-t88.png`；
+  - 截图：旧截图已清理；
   - 注意：这是**同一 VM 的通用控件悬浮窗**，现已不是默认 overlay（见下）；
   - 实测 `Window.open` 会把隐式主窗口缩回 NSH 默认尺寸；在 `Window.open` 之后 `win.set({title:...}); win.setBounds({size:{width:980,height:680}})` 可恢复标题与大小（若没有 `setBounds` 主窗口会变成小窗口，之前截图/README 的布局问题来自这里）；
   - 主窗口设置页、单实例（上一轮）仍正常；托盘“显示/隐藏悬浮窗”菜单回调尚未点击验证；
@@ -405,7 +403,7 @@
     两个 AppView 分别正确显示：
     - 狼途 T88 · 每包 AppView：背光亮度 5（−/+）、灯效按钮（百花争艳高亮）；
     - 雷柏 VT9 PRO · 每包 AppView：28% 电量、DPI 档位 400..3580、2400 高亮；
-    截图 `docs/per-pack-overlays.png`（只截了两个 per-pack AppView；同时默认通用 overlay 仍在 1500,300）。
+    旧截图已清理（只截了两个 per-pack AppView；同时默认通用 overlay 仍在 1500,300）。
   - 状态：**本轮起已成为默认 overlay**（见下）；位置持久化、整窗点击穿透切换已加入（见下），overlay.toml/编辑器尚未接入；
     Overlay Demo 无能力所以没创建 AppView；每包的 TSX 仍是通用控件，不是设备包自定义 TSX UI。
 - **默认 overlay 切换为 per-pack AppView（本轮）**：
@@ -416,7 +414,7 @@
   - Host 新增 `appview.toggle / appview.show / appview.hide`；`appview.start` 幂等。
   - 实测（debug）：启动后可见窗口只有主窗口 + 2 个 AppView（`CrossHid Overlay · 狼途 T88` 在 1500,600；`雷柏 VT9 PRO` 在 1500,840），
     **没有** 1500,300 的通用 overlay；点侧栏按钮后只剩主窗口（两个 AppView 隐藏），再点一次两个 AppView 恢复可见；
-    stderr `[appview] 2 个 per-pack AppView 悬浮窗运行中`。截图 `docs/default-appviews-main.png`（主窗口新按钮）、`docs/per-pack-overlays.png`（两个 AppView）。
+    stderr `[appview] 2 个 per-pack AppView 悬浮窗运行中`。旧截图已清理（主窗口新按钮）、旧截图已清理（两个 AppView）。
   - 托盘的「显示 / 隐藏悬浮窗」与侧栏按钮调用同一个 `appview.toggle`；托盘图标/菜单实际鼠标点击仍未验证。
   - Release 内存在下一节已按默认两个 AppView 重新测量。
 - **per-pack AppView 位置持久化（本轮新增）**：
@@ -531,7 +529,7 @@ nsh build App.tsx --release
   - T88 无 `ui/overlay.js` → 通用控件 AppView（电量 3%、背光亮度 3、灯效按钮）；
   - Rapoo 有自定义 `ui/overlay.js`（静态 CUSTOM OK 示例）→ 显示 “自定义 TSX overlay · CUSTOM OK / 设备包提供” 的紫/蓝边框卡片；
   - stderr：`[appview] 2 个 per-pack AppView 线程已启动`、`[appview] 使用设备包自定义 overlay: ...rapoo.vt9pro`、两包各自 `启动`；
-  - 截图：`docs/custom-overlay.png`（上为 T88 通用 AppView，下为 Rapoo 自定义 bundle）。
+  - 截图：旧截图已清理（上为 T88 通用 AppView，下为 Rapoo 自定义 bundle）。
 - 注意：现有真实设备包（devices/ 内的 T88/Rapoo）没有 `ui/overlay.js`，所以默认仍显示通用 per-pack AppView；
   自定义 bundle 需要设备包作者提供/预编译；目前示例是静态卡片，自定义 bundle 里调用 `ov.*` 的完整动态控制尚未在真实包上实测。
 

@@ -6,8 +6,9 @@
 核心统一，设备支持逐步积累，像 OpenRGB / libratbag 那样长起来。
 
 > **当前状态：Windows 端到端打通。** 雷柏 VT9 PRO、狼途 T88 两个品牌的私有 HID
-> 通道均已在纯用户态读通、写通（不装官方驱动、不用内核驱动、不反编译）；Tauri 托盘
-> 工具与独立安装包已跑通；设备支持由独立仓库的描述文件声明，**容器里不含任何设备知识**。
+> 通道均已在纯用户态读通、写通（不装官方驱动、不用内核驱动、不反编译）。默认桌面入口
+> 已切换到 **NSH 版 `crosshid-nsh.exe`**（源码在 [nsh-gui](./nsh-gui/README.md)）；旧的
+> Tauri 版源码已移除（可在历史提交中回溯）。设备支持由独立仓库的描述文件声明，**容器里不含任何设备知识**。
 >
 > 贡献/二次开发前请先读 [AGENTS.md](./AGENTS.md)（**授权规则** + 硬性约束 + 验证矩阵 + 已知陷阱）。
 
@@ -36,8 +37,8 @@ cargo run -- read --pack devices\rapoo.vt9pro --cap dpi_gear
 # 4. 发命令（会写设备；先看清楚要写什么）
 cargo run -- action --pack devices\langtu.t88 --cap light_off
 
-# 5. 托盘工具（产品形态，双击 crosshid-gui.exe 同效）
-cargo run -p crosshid-gui
+# 5. 当前默认桌面入口：NSH 版（构建脚本 → 便携 zip + NSIS 安装包；也可直接装 nsh-gui\dist 里的安装包）
+pwsh nsh-gui\tools\build-installer.ps1
 ```
 
 > 安装版没有"程序目录里的设备包"：设备包、`state.toml`、备份都在数据目录
@@ -74,10 +75,10 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 │   ├── settings.rs           数据目录解析（settings.toml）
 │   ├── state.rs              参数记忆 + 状态槽（<数据目录>/state.toml）
 │   └── checksum.rs           内置校验和算法
-├── crates/gui/               ★ Tauri 托盘应用（crosshid-gui.exe）
-│   ├── src/lib.rs            命令层：能力级桥 + 设备界面嵌入
-│   ├── src/sandbox.rs        crosshid:// 自定义协议 + 路径穿越防护
-│   └── ui/                   主窗口前端
+├── nsh-gui/                  ★ 当前默认桌面入口：NSH 版（crosshid-nsh.exe）
+│   ├── src/main.rs           NSH host：设备桥、托盘、设置、安装资源
+│   ├── ui/                   TSX 主窗口（原版风格 header/sidebar/footer）
+│   └── tools/                NSH 构建/NSIS 安装脚本
 ├── devices/                  ⚠ 设备包（= 数据目录/devices，gitignore）
 │                             源码在独立仓库 crosshid-devices，
 │                             用 tools/sync-devices.ps1 生成
@@ -91,7 +92,7 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 │   ├── capture_usb.ps1       一键 USB 抓包（需管理员，USBPcap）
 │   ├── capture_raw.ps1       简化抓包：指定 hub / 时长 / 输出
 │   ├── sync-devices.ps1      设备库 → devices/（含夹具）
-│   └── build-installer.ps1   三件套：设备 → CLI → NSIS 安装包
+│   └── build-installer.ps1   默认入口：委托给 nsh-gui/tools/build-installer.ps1（NSH）
 └── out/                      抓包、备份、临时产物
 ```
 
@@ -106,11 +107,12 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 
 ```bash
 cargo build --release                   # CLI：单文件，无运行时依赖
-cargo build --release -p crosshid-gui   # 托盘 + 设备界面（Tauri）
+pwsh nsh-gui\tools\build-installer.ps1  # 默认产品入口：NSH 版（独立工程，产物在 nsh-gui\dist）
 ```
 
-两个二进制分工固定：`crosshid.exe` 是**控制台**程序（脚本/终端用），
-`crosshid-gui.exe` 是**产品入口**（托盘图标，双击启动）。混用会导致 PowerShell
+`crosshid.exe` 是**控制台**程序（脚本/终端用）；当前产品入口是 NSH 版的
+`crosshid-nsh.exe`（安装目录 `%LOCALAPPDATA%\Programs\CrossHid NSH`，开始菜单「CrossHid NSH」）。
+混用 GUI 程序和 CLI 会导致 PowerShell
 既拿不到输出也拿不到退出码——原因见 [架构设计 §5.4](./docs/架构设计.md)。
 
 | 子命令 | 作用 |
@@ -119,7 +121,7 @@ cargo build --release -p crosshid-gui   # 托盘 + 设备界面（Tauri）
 | `read` | 真机读取（HID 传输层） |
 | `set` | 真机写入（过 L0–L3 闸门，带备份/回读/回滚） |
 | `action` | 固定帧动作（键盘开灯/关灯/亮度） |
-| `tray` | 从 CLI 起托盘（产品形态见 `crosshid-gui.exe`） |
+| `tray` | 从 CLI 起托盘（产品形态见 `crosshid-nsh.exe`） |
 | `menu` | 只打印托盘菜单会是什么（纯离线、可单测） |
 | `verify` | 静态校验（离线，不需要硬件） |
 | `replay` | 执行引擎 + 抓包回放（离线） |
@@ -153,19 +155,21 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 
 ## 托盘工具（产品形态）
 
-`crosshid-gui.exe` 是日常使用的入口，不是 CLI 的套壳：
+当前产品入口是 **NSH 版 `crosshid-nsh.exe`**（源码/构建/安装见 [nsh-gui](./nsh-gui/README.md)）；
+旧的 Tauri `crosshid-gui.exe` 源码已从仓库移除。
 
-- **主窗口**：左侧设备列表（来自 `devices/`，插上/拔掉自动刷新），右侧是当前设备的面板。
-- **托盘**：电量、DPI 档位、灯光开关直接放菜单里，不打开窗口也能操作。
-- **设备自带界面**：设备包可以带 `ui/`（HTML/JS）。它被嵌进一个**独立子 Webview**，
-  通过 `crosshid://` 自定义协议加载，路径穿越会被拦，能力也按窗口受限；
-  没有 `ui/` 的设备用通用面板（按 `capability` 的 `kind` / `range` / `labels` 自动渲染）。
+- **主窗口**：原版风格 header + 左侧设备列表 + 右侧设备面板 + 底部状态栏；设备 HTML 用设备包自己的 `ui/`。
+- **托盘**：电量、DPI 档位、灯光开关、各设备包动作和监听值 tooltip；设置/打开数据目录入口。
+- **设备自带界面**：在 NSH WebView 里加载（设备包 `ui/index.html`），相对资源经每包独立 loopback origin +
+  `baseUrl`/`allowOrigin` 原生加载；动态 `import()`、相对 `new Worker()`、`fetch`、动态图片都可用。
 - **设置**：右上角「设置」/托盘「设置…」可以改**数据目录**（设备包、状态、备份都在它下面），
   带「校验」（列出现有设备包）和「打开目录」，改完自动重启。
-- **边界**：设备界面**只能调能力级接口**（读能力、读值、写值、执行动作），
-  拿不到原始帧构造能力——所以设备包里写的界面即使有 bug 也伤不到别的设备。
+- **安全边界**：设备页 host 调用通过 Rust host 的 session token → pack 绑定，忽略调用方传入的 `pack`；
+  但仍是主窗口内同一个 WebView + per-pack loopback origin，不是 Tauri 的独立子 WebView/label 隔离；
+  当前只适合信任的设备包，未知来源设备包的强隔离仍待做。
+- **悬浮窗**：per-pack AppView / CHDL overlay 尚未产品设计，UI 入口和自动启动已隐藏（`OVERLAYS_ENABLED=false`）。
 
-细节见 [容器使用.md](./docs/容器使用.md)。
+细节见 [容器使用.md](./docs/容器使用.md) 与 [nsh-gui/README.md](./nsh-gui/README.md)。
 
 ---
 

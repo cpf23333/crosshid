@@ -17,16 +17,17 @@
 
 ### 切换默认入口前
 
-- [ ] **最终安装包实装回归**：最后几轮改动后只做过便携目录冒烟，需用当前
-      `nsh-gui/dist/CrossHid-NSH-Setup-0.1.0.exe` 再实际安装一次，确认安装目录、
-      主窗、托盘、T88/Rapoo 的 per-pack AppView、设备 HTML、`settings.scan` 和卸载都正常。
-- [ ] **T88 / Rapoo 真机全能力回归**：逐项过设备 HTML 的 `set` / `action` / `reset`、
-      listen 回显、托盘设备菜单动作和热插拔；重点确认 Rapoo DPI 返回 `code 1`
-      是设备/状态原因还是 NSH 迁移回归。
-- [ ] **切换默认入口**：把日常默认启动入口从 Tauri 切到 NSH；
-      Tauri 源码和旧产物先保留一个使用周期作为回退，确认稳定后再决定是否删除旧入口。
-- [ ] **本地归档 NSH 改动**：`nsh-gui/` 目前还未纳入版本历史；确认可用后做一次本地
-      checkpoint（git 提交仍需用户明确授权，不擅自 commit/push）。
+- [x] **最终安装包实装回归**（2026-12-27）：当前安装包静默安装/启动/卸载/重装通过；
+      安装版主窗与 T88/Rapoo 设备 HTML 正常，无设备包副本，无悬浮窗自动弹出。
+- [x] **T88 / Rapoo 真机核心回归**（2026-12-27）：T88 电池 listen、灯效单高亮、亮度 4→3 写入恢复；
+      Rapoo 电量/DPI 回读、DPI 4→5→4 写入恢复；Rapoo 同值写入 `code 1` 已确认是共享写闸门 L3 的
+      「无操作写」拒绝，不是 NSH 迁移回归（见 `docs/验证记录.md`）。
+- [ ] **真机剩余项**：T88「恢复初始（静态恒亮）」按钮实际点击、托盘设备动作逐项点击、物理热插拔。
+- [x] **切换默认入口并移除旧 Tauri 代码**（2026-12-27）：README 快速开始/产品入口改为 NSH；`tools/build-installer.ps1` 委托给
+      `nsh-gui/tools/build-installer.ps1`；`crates/gui/` 与 Tauri 安装脚本已删除（历史提交 `987d8c9` 可回溯）；
+      NSH 需要的 CHDL JS/CSS 与图标已迁到 `nsh-gui/shared/`、`nsh-gui/icons/`。
+- [x] **本地归档 NSH 改动**（2026-12-27）：已提交 checkpoint `987d8c9`
+      （`feat(nsh): migrate NSH GUI prototype with delivery and device UI parity`）；未 push。
 
 ### 非阻塞增强（当前个人使用可以先不做）
 

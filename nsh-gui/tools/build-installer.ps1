@@ -81,7 +81,7 @@ foreach ($area in 'ui', 'ui-overlay', 'ui-overlay-chdl') {
     }
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'icons') | Out-Null
-$icon = Join-Path $repo 'crates\gui\icons\icon.ico'
+$icon = Join-Path $here 'icons\icon.ico'
 if (-not (Test-Path $icon)) { throw "找不到图标：$icon" }
 Copy-Item $icon (Join-Path $stage 'icons\icon.ico') -Force
 

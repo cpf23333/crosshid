@@ -7,7 +7,7 @@
 | `capture_usb.ps1` | 一键抓 USB 流量（USBPcap，需管理员） |
 | `capture_raw.ps1` | 简化版抓包，指定 hub / 时长 / 输出文件 |
 | `sync-devices.ps1` | 从设备库仓库编译设备包到本仓库 `devices/`（开发用） |
-| `build-installer.ps1` | 一键构建 Windows 安装包（含设备资源与 CLI） |
+| `build-installer.ps1` | 默认入口的一键构建：委托给 `nsh-gui/tools/build-installer.ps1`（NSH 版） |
 
 抓包是**唯一还没进容器**的能力：它依赖 USBPcap 驱动和管理员权限，
 放在容器里没有意义。

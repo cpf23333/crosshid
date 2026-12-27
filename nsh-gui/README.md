@@ -4,7 +4,8 @@
 
 ## 当前完成度快照（第 19 轮）
 
-- **任务栏电量条 v1（2026-12-28）**：原生 Win32 顶层工具窗口挂靠任务栏，只显示 HID 已连接且能读到 `%` 电量的设备；支持纯文字 / 电池图标+百分比、`max_devices`（默认 4）、排序、位置锚点和水平偏移；支持悬浮提示、双击打开主窗口并选中对应设备；自动避开 TrafficMonitor 等任务栏小组件。配置在 `%APPDATA%\crosshid\taskbar.toml`，设置页「任务栏电量条（Windows）」可修改。实现见 `src/taskbar_strip.rs`。
+- **任务栏电量条 v1（2026-12-28）**：原生 Win32 顶层工具窗口挂靠任务栏，只显示 HID 已连接且能读到 `%` 电量的设备；支持纯文字 / 设备图标+百分比、`max_devices`（默认 4）、排序、位置锚点和水平偏移；支持悬浮提示、双击打开主窗口并选中对应设备；自动避开 TrafficMonitor 等任务栏小组件。配置在 `%APPDATA%\crosshid\taskbar.toml`，设置页「任务栏电量条（Windows）」可修改。实现见 `src/taskbar_strip.rs`。
+- **任务栏图标与多行（v2，2026-12-28）**：内置 mouse/keyboard/gamepad/headset/default 五类透明图标；图标优先级为 **用户手动（内置或自定义图片）> 设备包 `[ui.taskbar] icon` > `[device] type`（缺省按 HID usage 尝试推断）> 默认**；设置页可逐设备选择类型或选择 PNG/JPEG，自定义图片保存时复制并标准化到 `%APPDATA%\crosshid\taskbar-icons\<pack>.png`。新增 `rows`（默认 2，1–3）和 `font_px`（默认 12，10–16）配置，按列排布、宽度/高度随内容和行数动态变化；设备包 `DeviceInfo.type` 与 `UiSpec.taskbar` 为可选字段，旧包兼容。
 
 已完成并运行验证：
 

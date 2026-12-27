@@ -67,6 +67,10 @@ pub struct DeviceInfo {
     pub vendor: String,
     #[serde(default)]
     pub model: String,
+    /// 可选设备类型，仅用于通用图标/展示分类，不影响协议：mouse / keyboard /
+    /// gamepad / headset / default。缺省时宿主会尝试按 HID usage 推断。
+    #[serde(default)]
+    pub r#type: Option<String>,
     /// 设备是否支持读回真实状态
     #[serde(default)]
     pub readable: bool,
@@ -376,9 +380,26 @@ pub struct UiSpec {
     /// `generic`       = 忽略设备界面，始终用容器通用渲染器（保持统一外观）
     #[serde(default = "default_ui_mode")]
     pub mode: String,
+    /// `[ui.taskbar]`：任务栏电量条可选的设备自带图标。
+    #[serde(default)]
+    pub taskbar: Option<TaskbarUiSpec>,
     /// `[ui.overlay.*]`：悬浮窗片区声明（可选）
     #[serde(default)]
     pub overlay: Option<crate::overlay_spec::OverlaySpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TaskbarUiSpec {
+    /// 相对设备包 `ui/` 目录的图标文件；宿主只读取该目录内的 PNG/JPEG。
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+pub fn valid_device_type(value: &str) -> bool {
+    matches!(
+        value,
+        "mouse" | "keyboard" | "gamepad" | "headset" | "default"
+    )
 }
 
 fn default_ui_mode() -> String {
@@ -405,6 +426,37 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
     let mut errs = Vec::new();
     if p.pack.id.is_empty() {
         errs.push("pack.id 不能为空".into());
+    }
+    if let Some(ty) = &p.device.r#type {
+        if !valid_device_type(ty) {
+            errs.push(format!(
+                "[device] type 取值非法: {ty}（可选 mouse / keyboard / gamepad / headset / default）"
+            ));
+        }
+    }
+    if let Some(icon) =
+        p.ui.as_ref()
+            .and_then(|ui| ui.taskbar.as_ref())
+            .and_then(|tb| tb.icon.as_deref())
+    {
+        let path = std::path::Path::new(icon);
+        let bad_component = path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
+        if icon.trim().is_empty() || bad_component || !ext_ok {
+            errs.push(format!(
+                "[ui.taskbar].icon 必须是 ui/ 下的相对 PNG/JPEG 路径: {icon}"
+            ));
+        }
     }
     if p.matcher.product_regex.is_none() {
         errs.push("match.product_regex 必填（防借壳 VID）".into());

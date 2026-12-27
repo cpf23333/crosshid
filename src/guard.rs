@@ -174,6 +174,7 @@ pub fn selftest() -> i32 {
         device: crate::pack::DeviceInfo {
             vendor: String::new(),
             model: String::new(),
+            r#type: None,
             readable: true,
             platforms: Vec::new(),
             notes: None,

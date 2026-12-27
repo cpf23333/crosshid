@@ -6,17 +6,24 @@
 //! app-overlay window is involved. Explorer/taskbar reflow is handled by
 //! re-discovering the taskbar on every refresh.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
-    GetPixel, GetTextExtentPoint32W, HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel,
+    GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -43,6 +50,18 @@ pub struct TaskbarConfig {
     pub sort: String,
     pub anchor: String,
     pub offset_x: i32,
+    pub rows: usize,
+    pub font_px: i32,
+    pub icons: BTreeMap<String, IconOverride>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconOverride {
+    /// auto | mouse | keyboard | gamepad | headset | default | custom
+    pub mode: String,
+    /// custom mode only: path relative to the data dir (or an absolute path before save)
+    pub path: String,
 }
 
 impl Default for TaskbarConfig {
@@ -54,6 +73,9 @@ impl Default for TaskbarConfig {
             sort: "pack".into(),
             anchor: "tray-left".into(),
             offset_x: 0,
+            rows: 2,
+            font_px: 12,
+            icons: BTreeMap::new(),
         }
     }
 }
@@ -71,6 +93,14 @@ impl TaskbarConfig {
         }
         self.max_devices = self.max_devices.clamp(1, 8);
         self.offset_x = self.offset_x.clamp(-1000, 1000);
+        self.rows = self.rows.clamp(1, 3);
+        self.font_px = self.font_px.clamp(10, 16);
+        for icon in self.icons.values_mut() {
+            if icon.mode != "custom" && !crosshid::pack::valid_device_type(&icon.mode) {
+                icon.mode = "auto".into();
+            }
+            icon.path = icon.path.trim().to_string();
+        }
         self
     }
 }
@@ -88,7 +118,12 @@ pub fn load_config() -> TaskbarConfig {
 }
 
 pub fn save_config(config: &TaskbarConfig) -> Result<TaskbarConfig, String> {
-    let config = config.clone().normalized();
+    let mut config = config.clone().normalized();
+    for (pack_id, icon) in config.icons.iter_mut() {
+        if icon.mode == "custom" {
+            icon.path = import_custom_icon(pack_id, &icon.path)?;
+        }
+    }
     let path = config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -96,6 +131,82 @@ pub fn save_config(config: &TaskbarConfig) -> Result<TaskbarConfig, String> {
     let body = toml::to_string_pretty(&config).map_err(|e| format!("序列化任务栏配置失败: {e}"))?;
     std::fs::write(&path, body).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
     Ok(config)
+}
+
+fn resolve_data_path(raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        crosshid::settings::data_dir().join(path)
+    }
+}
+
+/// Copy an arbitrary user-selected image into `%APPDATA%/crosshid/taskbar-icons`
+/// as a normalized 64×64 PNG so the original file may later move or disappear.
+fn import_custom_icon(pack_id: &str, raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("请选择自定义图标图片".into());
+    }
+    let src = resolve_data_path(raw);
+    let bytes = std::fs::read(&src).map_err(|e| format!("读取图标 {} 失败: {e}", src.display()))?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("图标文件不能超过 4 MB".into());
+    }
+    let image = image::load_from_memory(&bytes)
+        .map_err(|e| format!("无法识别图标图片（支持 PNG/JPEG）: {e}"))?;
+    let rgba = image.to_rgba8();
+    if rgba.width() == 0 || rgba.height() == 0 || rgba.width() > 4096 || rgba.height() > 4096 {
+        return Err("图标图片尺寸非法（最大 4096×4096）".into());
+    }
+    let resized = image::imageops::resize(&rgba, 64, 64, image::imageops::FilterType::Triangle);
+    let dir = crosshid::settings::data_dir().join("taskbar-icons");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建图标目录失败: {e}"))?;
+    let safe: String = pack_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = format!("{safe}.png");
+    let dst = dir.join(&filename);
+    resized
+        .save(&dst)
+        .map_err(|e| format!("保存图标 {} 失败: {e}", dst.display()))?;
+    Ok(format!("taskbar-icons/{filename}"))
+}
+
+/// Native Windows file picker used by the settings page for a custom icon.
+/// Returns `None` when cancelled. The caller still has to save the config.
+pub fn pick_icon_file() -> Option<String> {
+    unsafe {
+        let mut buf = vec![0u16; 2048];
+        let filter: Vec<u16> = "图片 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0\0"
+            .encode_utf16()
+            .collect();
+        let title = wide("选择任务栏图标");
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
 }
 
 static PENDING_SELECT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -115,8 +226,17 @@ struct Chip {
     name: String,
     short: String,
     pct: i64,
+    icon: IconSource,
     x: i32,
+    y: i32,
     w: i32,
+    h: i32,
+}
+
+#[derive(Clone, Debug)]
+enum IconSource {
+    Builtin(&'static str),
+    File(PathBuf),
 }
 
 struct Ctx {
@@ -165,16 +285,6 @@ fn text_for(style: &str, chip: &Chip) -> String {
     }
 }
 
-fn battery_color(pct: i64) -> u32 {
-    if pct <= 20 {
-        rgb(220, 60, 60)
-    } else if pct <= 50 {
-        rgb(230, 170, 40)
-    } else {
-        rgb(60, 190, 90)
-    }
-}
-
 fn blend(a: u32, b: u32, t: f32) -> u32 {
     let ch = |shift: u32| -> u32 {
         let x = ((a >> shift) & 0xff) as f32;
@@ -191,36 +301,254 @@ fn make_font(px: i32) -> HFONT {
     }
 }
 
-fn measure(chips: &[Chip], style: &str, font_px: i32) -> Vec<Chip> {
+fn load_icon_rgba(icon: &IconSource, px: u32, fg: COLORREF) -> Option<image::RgbaImage> {
+    let (bytes, builtin) = match icon {
+        IconSource::Builtin(kind) => {
+            let bytes: &[u8] = match *kind {
+                "mouse" => include_bytes!("taskbar_icons/mouse.png"),
+                "keyboard" => include_bytes!("taskbar_icons/keyboard.png"),
+                "gamepad" => include_bytes!("taskbar_icons/gamepad.png"),
+                "headset" => include_bytes!("taskbar_icons/headset.png"),
+                _ => include_bytes!("taskbar_icons/default.png"),
+            };
+            (bytes.to_vec(), true)
+        }
+        IconSource::File(path) => match std::fs::read(path) {
+            Ok(bytes) => (bytes, false),
+            Err(_) => (include_bytes!("taskbar_icons/default.png").to_vec(), true),
+        },
+    };
+    let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    if builtin {
+        let r = (fg & 0xff) as u8;
+        let g = ((fg >> 8) & 0xff) as u8;
+        let b = ((fg >> 16) & 0xff) as u8;
+        for p in img.pixels_mut() {
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+        }
+    }
+    if img.width() != px || img.height() != px {
+        img = image::imageops::resize(&img, px, px, image::imageops::FilterType::Triangle);
+    }
+    Some(img)
+}
+
+fn draw_icon(hdc: HDC, icon: &IconSource, x: i32, y: i32, px: i32, fg: COLORREF) {
+    let Some(img) = load_icon_rgba(icon, px.max(1) as u32, fg) else {
+        return;
+    };
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: px,
+                biHeight: -px,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateDIBSection(
+            mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if mem.is_null() || bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            if !mem.is_null() {
+                DeleteDC(mem);
+            }
+            return;
+        }
+        let old = SelectObject(mem, bmp as _);
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (px * px * 4) as usize);
+        for (i, p) in img.pixels().enumerate() {
+            let a = p[3] as u32;
+            pixels[i * 4] = ((p[2] as u32 * a) / 255) as u8;
+            pixels[i * 4 + 1] = ((p[1] as u32 * a) / 255) as u8;
+            pixels[i * 4 + 2] = ((p[0] as u32 * a) / 255) as u8;
+            pixels[i * 4 + 3] = p[3];
+        }
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        AlphaBlend(hdc, x, y, px, px, mem, 0, 0, px, px, blend);
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+    }
+}
+
+fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -> (Vec<Chip>, i32) {
     unsafe {
         let dc = GetDC(std::ptr::null_mut());
         let font = make_font(font_px);
         let old = SelectObject(dc, font as _);
-        let icon_w = if style == "icon" { 20 } else { 0 };
-        let icon_gap = if style == "icon" { 4 } else { 0 };
-        let mut out = Vec::with_capacity(chips.len());
-        let mut x = 6i32;
-        for chip in chips {
-            let label = text_for(style, chip);
+        let icon_px = if cfg.style == "icon" {
+            (font_px + 4).clamp(14, 20)
+        } else {
+            0
+        };
+        let icon_gap = if cfg.style == "icon" { 3 } else { 0 };
+        let count = chips.len();
+        if count == 0 {
+            SelectObject(dc, old);
+            DeleteObject(font as _);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            return (Vec::new(), 40);
+        }
+        let rows = cfg.rows.min(count).max(1);
+        let cols = count.div_ceil(rows);
+        let mut widths = vec![0i32; count];
+        for (i, chip) in chips.iter().enumerate() {
+            let label = text_for(&cfg.style, chip);
             let label_w = label.encode_utf16().collect::<Vec<u16>>();
             let mut sz = SIZE::default();
             GetTextExtentPoint32W(dc, label_w.as_ptr(), label_w.len() as i32, &mut sz);
-            let w = 6 + icon_w + icon_gap + sz.cx + 6;
-            let mut c = chip.clone();
-            c.x = x;
-            c.w = w;
-            x += w + 4;
-            out.push(c);
+            widths[i] = 6 + icon_px + icon_gap + sz.cx + 6;
+        }
+        let mut col_widths = vec![0i32; cols];
+        for (i, width) in widths.iter().enumerate() {
+            let col = i / rows;
+            col_widths[col] = col_widths[col].max(*width);
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut x = 4;
+        for (col, col_w) in col_widths.iter().enumerate() {
+            for row in 0..rows {
+                let i = col * rows + row;
+                if i >= count {
+                    break;
+                }
+                let mut c = chips[i].clone();
+                c.x = x;
+                c.y = 3 + row as i32 * row_h;
+                c.w = *col_w;
+                c.h = row_h;
+                out.push(c);
+            }
+            x += col_w + 4;
         }
         SelectObject(dc, old);
         DeleteObject(font as _);
         ReleaseDC(std::ptr::null_mut(), dc);
-        out
+        (out, x)
     }
 }
 
+fn valid_icon_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+}
+
+fn pack_icon_file(pack_dir: &str, raw: &str) -> Option<PathBuf> {
+    let rel = Path::new(raw);
+    if raw.trim().is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+        || !valid_icon_extension(rel)
+    {
+        return None;
+    }
+    let base = Path::new(pack_dir).join("ui");
+    let base_canon = base.canonicalize().ok()?;
+    let candidate = base.join(rel).canonicalize().ok()?;
+    if !candidate.starts_with(&base_canon) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn user_icon_file(raw: &str) -> Option<PathBuf> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let path = resolve_data_path(raw);
+    if path.is_file() && valid_icon_extension(&path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Resolve the taskbar icon with precedence:
+/// user override > device-pack icon > declared type > HID usage detection > default.
+fn resolve_icon(
+    pack: &crosshid::pack::DevicePack,
+    pack_dir: &str,
+    cfg: &TaskbarConfig,
+) -> IconSource {
+    if let Some(over) = cfg.icons.get(&pack.pack.id) {
+        match over.mode.as_str() {
+            "custom" => {
+                if let Some(path) = user_icon_file(&over.path) {
+                    return IconSource::File(path);
+                }
+                // A missing/broken custom file falls through to automatic sources.
+            }
+            mode if crosshid::pack::valid_device_type(mode) => {
+                return IconSource::Builtin(match mode {
+                    "keyboard" => "keyboard",
+                    "gamepad" => "gamepad",
+                    "headset" => "headset",
+                    "default" => "default",
+                    _ => "mouse",
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(path) = pack
+        .ui
+        .as_ref()
+        .and_then(|ui| ui.taskbar.as_ref())
+        .and_then(|tb| tb.icon.as_deref())
+        .and_then(|raw| pack_icon_file(pack_dir, raw))
+    {
+        return IconSource::File(path);
+    }
+    if let Some(kind) = pack
+        .device
+        .r#type
+        .as_deref()
+        .filter(|t| crosshid::pack::valid_device_type(t))
+    {
+        return IconSource::Builtin(match kind {
+            "keyboard" => "keyboard",
+            "gamepad" => "gamepad",
+            "headset" => "headset",
+            "default" => "default",
+            _ => "mouse",
+        });
+    }
+    if let Some(kind) = crosshid::hid::detect_kind(pack) {
+        return IconSource::Builtin(kind);
+    }
+    IconSource::Builtin("default")
+}
+
 fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
-    let entries: Vec<(Arc<crosshid::pack::DevicePack>, String, String)> = {
+    let entries: Vec<(Arc<crosshid::pack::DevicePack>, String, String, String)> = {
         let packs = state.packs.lock().unwrap();
         packs
             .iter()
@@ -229,13 +557,14 @@ fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
                     loaded.pack.clone(),
                     loaded.pack.pack.name.clone(),
                     loaded.pack.device.model.clone(),
+                    loaded.dir.clone(),
                 )
             })
             .collect()
     };
     let values = state.values.lock().unwrap().clone();
     let mut out = Vec::new();
-    for (pack, name, model) in entries {
+    for (pack, name, model, dir) in entries {
         if !matches!(
             crosshid::hid::probe(&pack),
             crosshid::hid::Probe::Connected { .. }
@@ -255,13 +584,17 @@ fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
                 continue;
             }
             if let Some(pct) = values.get(&format!("{id}:{key}")).copied() {
+                let icon = resolve_icon(&pack, &dir, cfg);
                 out.push(Chip {
                     pack: id.clone(),
                     name: name.clone(),
                     short: short.clone(),
                     pct,
+                    icon,
                     x: 0,
+                    y: 0,
                     w: 0,
+                    h: 0,
                 });
                 break;
             }
@@ -308,6 +641,7 @@ fn paint_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
         SetBkMode(hdc, 1); // TRANSPARENT
         let font = make_font(font_px);
         let old = SelectObject(hdc, font as _);
+        let icon_px = (font_px + 4).clamp(14, 20);
         for (i, chip) in chips.iter().enumerate() {
             if hover == Some(i) {
                 let br = CreateSolidBrush(blend(bg, fg, 0.12));
@@ -315,9 +649,9 @@ fn paint_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
                     hdc,
                     &RECT {
                         left: chip.x,
-                        top: 2,
+                        top: chip.y,
                         right: chip.x + chip.w,
-                        bottom: height - 2,
+                        bottom: chip.y + chip.h,
                     },
                     br,
                 );
@@ -326,72 +660,18 @@ fn paint_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             let mut tx = chip.x + 6;
             if style == "icon" {
                 let ix = tx;
-                let iy = (height - 11) / 2;
-                let outline = CreateSolidBrush(fg);
-                FillRect(
-                    hdc,
-                    &RECT {
-                        left: ix,
-                        top: iy,
-                        right: ix + 20,
-                        bottom: iy + 11,
-                    },
-                    outline,
-                );
-                DeleteObject(outline as _);
-                let inner = CreateSolidBrush(bg);
-                FillRect(
-                    hdc,
-                    &RECT {
-                        left: ix + 2,
-                        top: iy + 2,
-                        right: ix + 18,
-                        bottom: iy + 9,
-                    },
-                    inner,
-                );
-                DeleteObject(inner as _);
-                let fill = ((chip.pct.clamp(0, 100) as i32) * 16 / 100).max(if chip.pct >= 0 {
-                    1
-                } else {
-                    0
-                });
-                if fill > 0 {
-                    let cbr = CreateSolidBrush(battery_color(chip.pct));
-                    FillRect(
-                        hdc,
-                        &RECT {
-                            left: ix + 2,
-                            top: iy + 2,
-                            right: ix + 2 + fill,
-                            bottom: iy + 9,
-                        },
-                        cbr,
-                    );
-                    DeleteObject(cbr as _);
-                }
-                let term = CreateSolidBrush(fg);
-                FillRect(
-                    hdc,
-                    &RECT {
-                        left: ix + 20,
-                        top: iy + 3,
-                        right: ix + 22,
-                        bottom: iy + 8,
-                    },
-                    term,
-                );
-                DeleteObject(term as _);
-                tx += 20 + 4;
+                let iy = chip.y + (chip.h - icon_px) / 2;
+                draw_icon(hdc, &chip.icon, ix, iy, icon_px, fg);
+                tx += icon_px + 3;
             }
             let label = text_for(&style, chip);
             let wlabel = wide(&label);
             SetTextColor(hdc, fg);
             let mut rc = RECT {
                 left: tx,
-                top: 0,
+                top: chip.y,
                 right: chip.x + chip.w - 6,
-                bottom: height,
+                bottom: chip.y + chip.h,
             };
             DrawTextW(
                 hdc,
@@ -542,10 +822,14 @@ fn refresh(ctx: &Arc<Ctx>) {
         let mut tr = RECT::default();
         GetWindowRect(taskbar, &mut tr);
         let task_h = (tr.bottom - tr.top).max(1);
-        let h = (task_h - 14).clamp(26, 40);
-        let font_px = (task_h as f32 * 0.36).clamp(13.0, 22.0) as i32;
-        devices = measure(&devices, &cfg.style, font_px);
-        let width = devices.last().map(|c| c.x + c.w + 6).unwrap_or(40);
+        let rows = cfg.rows.min(devices.len()).max(1);
+        let available_h = (task_h - 6).max(20);
+        let max_row_h = available_h / rows as i32;
+        let row_h = (cfg.font_px + 6).min(max_row_h).max(12);
+        let effective_font = cfg.font_px.min((row_h - 2).max(8));
+        let h = rows as i32 * row_h + 6;
+        let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h);
+        devices = laid_out;
         let mut tray_left = tr.right - 190;
         let tray = FindWindowExW(
             taskbar,
@@ -587,7 +871,7 @@ fn refresh(ctx: &Arc<Ctx>) {
         ui.hover = None;
         ui.width = width;
         ui.height = h;
-        ui.font_px = font_px;
+        ui.font_px = effective_font;
         ui.x = x;
         ui.y = y;
         ui.bg = bg;
@@ -608,7 +892,7 @@ fn refresh(ctx: &Arc<Ctx>) {
 fn chip_at(ui: &Ui, pt: &POINT) -> Option<usize> {
     ui.chips
         .iter()
-        .position(|c| pt.x >= c.x && pt.x < c.x + c.w)
+        .position(|c| pt.x >= c.x && pt.x < c.x + c.w && pt.y >= c.y && pt.y < c.y + c.h)
 }
 
 fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {

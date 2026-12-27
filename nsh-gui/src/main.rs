@@ -1924,6 +1924,11 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             "pack": taskbar_strip::take_pending_select(),
         }));
     });
+    channel.handle("taskbar.pickIcon", move |call| {
+        call.resolve(serde_json::json!({
+            "path": taskbar_strip::pick_icon_file(),
+        }));
+    });
 }
 
 fn main() -> std::process::ExitCode {

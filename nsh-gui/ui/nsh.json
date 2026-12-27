@@ -44,6 +44,7 @@
       "taskbar.get",
       "taskbar.save",
       "taskbar.takeSelect",
+      "taskbar.pickIcon",
       "app.restart"
     ]
   }

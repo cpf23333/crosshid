@@ -377,6 +377,43 @@ pub fn probe(pack: &DevicePack) -> Probe {
     }
 }
 
+/// Best-effort HID usage classification for generic taskbar icons. This is not
+/// part of protocol selection: a pack declaring `[device] type` is authoritative
+/// and callers only use this when the pack did not declare a type. If the
+/// matching VID/PID exposes several conflicting generic usages (common for
+/// composite gaming peripherals), return `None` so the caller falls back to
+/// the default icon.
+pub fn detect_kind(pack: &DevicePack) -> Option<&'static str> {
+    let api = HidApi::new().ok()?;
+    let pids: Vec<u16> = match &pack.matcher.pid {
+        crate::pack::PidList::One(v) => vec![*v as u16],
+        crate::pack::PidList::Many(v) => v.iter().map(|x| *x as u16).collect(),
+    };
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for info in api.device_list() {
+        if info.vendor_id() as u32 != pack.matcher.vid || !pids.contains(&info.product_id()) {
+            continue;
+        }
+        let kind = match (info.usage_page(), info.usage()) {
+            (0x01, 0x02) => Some("mouse"),
+            (0x01, 0x06 | 0x07) => Some("keyboard"),
+            (0x01, 0x04 | 0x05 | 0x08) => Some("gamepad"),
+            (0x0C, 0x05) => Some("headset"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    if kinds.len() == 1 {
+        kinds.first().copied()
+    } else {
+        None
+    }
+}
+
 /// 打开设备包声明的某个通道（用于 listen 能力）。
 pub fn open_channel(
     pack: &crate::pack::DevicePack,

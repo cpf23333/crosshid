@@ -13,11 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel,
-    GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetPixel, GetTextExtentPoint32W, HDC,
+    HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -29,12 +28,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-    EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -52,6 +52,14 @@ pub struct TaskbarConfig {
     pub offset_x: i32,
     pub rows: usize,
     pub font_px: i32,
+    /// auto = sample the taskbar color; none = transparent; `#RRGGBB` = custom solid.
+    pub background: String,
+    /// left | right
+    pub name_align: String,
+    /// left | right
+    pub value_align: String,
+    /// optional extra px between the name block and the battery value
+    pub item_gap: i32,
     pub icons: BTreeMap<String, IconOverride>,
 }
 
@@ -75,6 +83,10 @@ impl Default for TaskbarConfig {
             offset_x: 0,
             rows: 2,
             font_px: 12,
+            background: "auto".into(),
+            name_align: "left".into(),
+            value_align: "left".into(),
+            item_gap: 12,
             icons: BTreeMap::new(),
         }
     }
@@ -95,6 +107,28 @@ impl TaskbarConfig {
         self.offset_x = self.offset_x.clamp(-1000, 1000);
         self.rows = self.rows.clamp(1, 3);
         self.font_px = self.font_px.clamp(10, 16);
+        let bg = self.background.trim().to_ascii_lowercase();
+        self.background = if bg == "auto" || bg == "none" || bg == "transparent" {
+            if bg == "transparent" {
+                "none".into()
+            } else {
+                bg
+            }
+        } else if let Some(hex) = bg.strip_prefix('#')
+            && hex.len() == 6
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            format!("#{}", hex.to_ascii_uppercase())
+        } else {
+            "auto".into()
+        };
+        if self.name_align != "left" && self.name_align != "right" {
+            self.name_align = "left".into();
+        }
+        if self.value_align != "left" && self.value_align != "right" {
+            self.value_align = "left".into();
+        }
+        self.item_gap = self.item_gap.clamp(0, 80);
         for icon in self.icons.values_mut() {
             if icon.mode != "custom" && !crosshid::pack::valid_device_type(&icon.mode) {
                 icon.mode = "auto".into();
@@ -231,6 +265,9 @@ struct Chip {
     y: i32,
     w: i32,
     h: i32,
+    icon_x: i32,
+    name_x: i32,
+    value_x: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -256,7 +293,10 @@ struct Ui {
     x: i32,
     y: i32,
     bg: COLORREF,
+    hover_bg: COLORREF,
     fg: COLORREF,
+    transparent: bool,
+    shown: bool,
     tip_text: String,
     tip_w: i32,
     tip_h: i32,
@@ -277,11 +317,29 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-fn text_for(style: &str, chip: &Chip) -> String {
-    if style == "icon" {
-        format!("{}%", chip.pct)
+fn value_text(chip: &Chip) -> String {
+    format!("{}%", chip.pct)
+}
+
+fn parse_hex_color(raw: &str) -> Option<COLORREF> {
+    let hex = raw.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(rgb(r, g, b))
+}
+
+fn contrast_color(bg: COLORREF) -> COLORREF {
+    let r = (bg & 0xff) as i64;
+    let g = ((bg >> 8) & 0xff) as i64;
+    let b = ((bg >> 16) & 0xff) as i64;
+    if r + g + b > 384 {
+        rgb(31, 31, 31)
     } else {
-        format!("{} {}%", chip.short, chip.pct)
+        rgb(240, 240, 240)
     }
 }
 
@@ -294,10 +352,26 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | (ch(8) << 8) | (ch(16) << 16)
 }
 
-fn make_font(px: i32) -> HFONT {
+fn make_font(px: i32, antialias: bool) -> HFONT {
     unsafe {
         let face = wide("Microsoft YaHei UI");
-        CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
+        let quality = if antialias { 4 } else { 3 };
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            quality,
+            0,
+            face.as_ptr(),
+        )
     }
 }
 
@@ -335,68 +409,25 @@ fn load_icon_rgba(icon: &IconSource, px: u32, fg: COLORREF) -> Option<image::Rgb
     Some(img)
 }
 
-fn draw_icon(hdc: HDC, icon: &IconSource, x: i32, y: i32, px: i32, fg: COLORREF) {
-    let Some(img) = load_icon_rgba(icon, px.max(1) as u32, fg) else {
-        return;
-    };
+fn measure_text(dc: HDC, text: &str) -> i32 {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut sz = SIZE::default();
     unsafe {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: px,
-                biHeight: -px,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mem = CreateCompatibleDC(hdc);
-        let bmp = CreateDIBSection(
-            mem,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if mem.is_null() || bmp.is_null() || bits.is_null() {
-            if !bmp.is_null() {
-                DeleteObject(bmp as _);
-            }
-            if !mem.is_null() {
-                DeleteDC(mem);
-            }
-            return;
-        }
-        let old = SelectObject(mem, bmp as _);
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (px * px * 4) as usize);
-        for (i, p) in img.pixels().enumerate() {
-            let a = p[3] as u32;
-            pixels[i * 4] = ((p[2] as u32 * a) / 255) as u8;
-            pixels[i * 4 + 1] = ((p[1] as u32 * a) / 255) as u8;
-            pixels[i * 4 + 2] = ((p[0] as u32 * a) / 255) as u8;
-            pixels[i * 4 + 3] = p[3];
-        }
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        AlphaBlend(hdc, x, y, px, px, mem, 0, 0, px, px, blend);
-        SelectObject(mem, old);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
+        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut sz);
     }
+    sz.cx
 }
 
-fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -> (Vec<Chip>, i32) {
+fn layout_chips(
+    chips: &[Chip],
+    cfg: &TaskbarConfig,
+    font_px: i32,
+    row_h: i32,
+    transparent: bool,
+) -> (Vec<Chip>, i32) {
     unsafe {
         let dc = GetDC(std::ptr::null_mut());
-        let font = make_font(font_px);
+        let font = make_font(font_px, !transparent);
         let old = SelectObject(dc, font as _);
         let icon_px = if cfg.style == "icon" {
             (font_px + 4).clamp(14, 20)
@@ -415,11 +446,10 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
         let cols = count.div_ceil(rows);
         let mut widths = vec![0i32; count];
         for (i, chip) in chips.iter().enumerate() {
-            let label = text_for(&cfg.style, chip);
-            let label_w = label.encode_utf16().collect::<Vec<u16>>();
-            let mut sz = SIZE::default();
-            GetTextExtentPoint32W(dc, label_w.as_ptr(), label_w.len() as i32, &mut sz);
-            widths[i] = 6 + icon_px + icon_gap + sz.cx + 6;
+            let name_w = measure_text(dc, &chip.short);
+            let value_w = measure_text(dc, &value_text(chip));
+            let left_w = icon_px + icon_gap + name_w;
+            widths[i] = 6 + left_w + cfg.item_gap + value_w + 6;
         }
         let mut col_widths = vec![0i32; cols];
         for (i, width) in widths.iter().enumerate() {
@@ -439,6 +469,23 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
                 c.y = 3 + row as i32 * row_h;
                 c.w = *col_w;
                 c.h = row_h;
+                let name_w = measure_text(dc, &c.short);
+                let value_w = measure_text(dc, &value_text(&c));
+                let left_w = icon_px + icon_gap + name_w;
+                let content_l = x + 6;
+                let content_r = x + *col_w - 6;
+                let (left_x, value_x) = match (cfg.name_align.as_str(), cfg.value_align.as_str()) {
+                    ("left", "left") => (content_l, content_l + left_w + cfg.item_gap),
+                    ("left", "right") => (content_l, content_r - value_w),
+                    ("right", "left") => (content_r - left_w, content_l),
+                    _ => {
+                        let vx = content_r - value_w;
+                        (vx - left_w - cfg.item_gap, vx)
+                    }
+                };
+                c.icon_x = left_x;
+                c.name_x = left_x + icon_px + icon_gap;
+                c.value_x = value_x;
                 out.push(c);
             }
             x += col_w + 4;
@@ -595,6 +642,9 @@ fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
                     y: 0,
                     w: 0,
                     h: 0,
+                    icon_x: 0,
+                    name_x: 0,
+                    value_x: 0,
                 });
                 break;
             }
@@ -609,84 +659,256 @@ fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
     out
 }
 
-fn paint_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
+/// Composite one straight-alpha pixel over a premultiplied BGRA buffer.
+fn blend_pixel_over(dst: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u32) {
+    if a == 0 || idx + 3 >= dst.len() {
+        return;
+    }
+    let inv = 255 - a;
+    let out_b = (b as u32 * a / 255) + (dst[idx] as u32 * inv / 255);
+    let out_g = (g as u32 * a / 255) + (dst[idx + 1] as u32 * inv / 255);
+    let out_r = (r as u32 * a / 255) + (dst[idx + 2] as u32 * inv / 255);
+    let out_a = a + (dst[idx + 3] as u32 * inv / 255);
+    dst[idx] = out_b.min(255) as u8;
+    dst[idx + 1] = out_g.min(255) as u8;
+    dst[idx + 2] = out_r.min(255) as u8;
+    dst[idx + 3] = out_a.min(255) as u8;
+}
+
+fn fill_buffer_rect(buf: &mut [u8], w: i32, h: i32, rect: (i32, i32, i32, i32), color: COLORREF) {
+    let (x, y, rw, rh) = rect;
+    let b = ((color >> 16) & 0xff) as u8;
+    let g = ((color >> 8) & 0xff) as u8;
+    let r = (color & 0xff) as u8;
+    for yy in y.max(0)..(y + rh).min(h) {
+        for xx in x.max(0)..(x + rw).min(w) {
+            let idx = ((yy * w + xx) * 4) as usize;
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = 255;
+        }
+    }
+}
+
+fn draw_text_mask(buf: &mut [u8], w: i32, h: i32, chips: &[Chip], font_px: i32, fg: COLORREF) {
     unsafe {
-        let mut ps: PAINTSTRUCT = std::mem::zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let (width, height, font_px, bg, fg, style, chips, hover) = {
-            let ui = ctx.ui.lock().unwrap();
-            (
-                ui.width,
-                ui.height,
-                ui.font_px,
-                ui.bg,
-                ui.fg,
-                ui.config.style.clone(),
-                ui.chips.clone(),
-                ui.hover,
-            )
-        };
-        let bg_brush = CreateSolidBrush(bg);
-        FillRect(
-            hdc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
             },
-            bg_brush,
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mem = CreateCompatibleDC(std::ptr::null_mut());
+        let bmp = CreateDIBSection(
+            mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
         );
-        DeleteObject(bg_brush as _);
-        SetBkMode(hdc, 1); // TRANSPARENT
-        let font = make_font(font_px);
-        let old = SelectObject(hdc, font as _);
-        let icon_px = (font_px + 4).clamp(14, 20);
-        for (i, chip) in chips.iter().enumerate() {
-            if hover == Some(i) {
-                let br = CreateSolidBrush(blend(bg, fg, 0.12));
-                FillRect(
-                    hdc,
-                    &RECT {
-                        left: chip.x,
-                        top: chip.y,
-                        right: chip.x + chip.w,
-                        bottom: chip.y + chip.h,
-                    },
-                    br,
-                );
-                DeleteObject(br as _);
+        if mem.is_null() || bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
             }
-            let mut tx = chip.x + 6;
-            if style == "icon" {
-                let ix = tx;
-                let iy = chip.y + (chip.h - icon_px) / 2;
-                draw_icon(hdc, &chip.icon, ix, iy, icon_px, fg);
-                tx += icon_px + 3;
+            if !mem.is_null() {
+                DeleteDC(mem);
             }
-            let label = text_for(&style, chip);
-            let wlabel = wide(&label);
-            SetTextColor(hdc, fg);
+            return;
+        }
+        let old = SelectObject(mem, bmp as _);
+        let font = make_font(font_px, true);
+        let old_font = SelectObject(mem, font as _);
+        SetBkMode(mem, 1);
+        SetTextColor(mem, rgb(255, 255, 255));
+        for chip in chips {
+            let name = wide(&chip.short);
             let mut rc = RECT {
-                left: tx,
+                left: chip.name_x,
                 top: chip.y,
                 right: chip.x + chip.w - 6,
                 bottom: chip.y + chip.h,
             };
             DrawTextW(
-                hdc,
-                wlabel.as_ptr(),
-                (wlabel.len() - 1) as i32,
+                mem,
+                name.as_ptr(),
+                (name.len() - 1) as i32,
                 &mut rc,
                 0x20 | 0x4 | 0x800,
             );
+            let value = wide(&value_text(chip));
+            let mut rv = RECT {
+                left: chip.value_x,
+                top: chip.y,
+                right: chip.x + chip.w - 6,
+                bottom: chip.y + chip.h,
+            };
+            DrawTextW(
+                mem,
+                value.as_ptr(),
+                (value.len() - 1) as i32,
+                &mut rv,
+                0x20 | 0x4 | 0x800,
+            );
         }
-        SelectObject(hdc, old);
+        let mask = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+        let fr = (fg & 0xff) as u8;
+        let fg_g = ((fg >> 8) & 0xff) as u8;
+        let fb = ((fg >> 16) & 0xff) as u8;
+        for i in 0..(w * h) as usize {
+            let off = i * 4;
+            let coverage = mask[off].max(mask[off + 1]).max(mask[off + 2]) as u32;
+            if coverage > 0 {
+                blend_pixel_over(buf, off, fr, fg_g, fb, coverage);
+            }
+        }
+        SelectObject(mem, old_font);
         DeleteObject(font as _);
-        EndPaint(hwnd, &ps);
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
     }
 }
 
+/// Render the `background = "none"` mode with per-pixel alpha via UpdateLayeredWindow.
+/// Transparent pixels get alpha=1 (imperceptible) so the whole strip remains hit-testable.
+fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
+    let (w, h, font_px, fg, bg, chips, hover, hover_bg, style, transparent) = {
+        let ui = ctx.ui.lock().unwrap();
+        (
+            ui.width,
+            ui.height,
+            ui.font_px,
+            ui.fg,
+            ui.bg,
+            ui.chips.clone(),
+            ui.hover,
+            ui.hover_bg,
+            ui.config.style.clone(),
+            ui.transparent,
+        )
+    };
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    if transparent {
+        for i in 0..(w * h) as usize {
+            buf[i * 4 + 3] = 1;
+        }
+    } else {
+        fill_buffer_rect(&mut buf, w, h, (0, 0, w, h), bg);
+    }
+    if let Some(i) = hover
+        && let Some(chip) = chips.get(i)
+    {
+        fill_buffer_rect(&mut buf, w, h, (chip.x, chip.y, chip.w, chip.h), hover_bg);
+    }
+    if style == "icon" {
+        let icon_px = (font_px + 4).clamp(14, 20);
+        for chip in &chips {
+            let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, fg) else {
+                continue;
+            };
+            let iy = chip.y + (chip.h - icon_px) / 2;
+            for yy in 0..icon_px {
+                for xx in 0..icon_px {
+                    let px = img.get_pixel(xx as u32, yy as u32);
+                    let x = chip.icon_x + xx;
+                    let y = iy + yy;
+                    if x >= 0 && x < w && y >= 0 && y < h {
+                        blend_pixel_over(
+                            &mut buf,
+                            ((y * w + x) * 4) as usize,
+                            px[0],
+                            px[1],
+                            px[2],
+                            px[3] as u32,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    draw_text_mask(&mut buf, w, h, &chips, font_px, fg);
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mem = CreateCompatibleDC(std::ptr::null_mut());
+        let bmp = CreateDIBSection(
+            mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if mem.is_null() || bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            if !mem.is_null() {
+                DeleteDC(mem);
+            }
+            return;
+        }
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), bits as *mut u8, buf.len());
+        let old = SelectObject(mem, bmp as _);
+        let screen = GetDC(std::ptr::null_mut());
+        let size = SIZE { cx: w, cy: h };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            screen,
+            std::ptr::null(),
+            &size,
+            mem,
+            &src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        enforce_arrow_if_over(hwnd);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+    }
+}
+
+fn paint_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let _ = BeginPaint(hwnd, &mut ps);
+        EndPaint(hwnd, &ps);
+    }
+    render_layered_strip(hwnd, ctx);
+}
 fn paint_tip(hwnd: HWND, ctx: &Arc<Ctx>) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -709,7 +931,7 @@ fn paint_tip(hwnd: HWND, ctx: &Arc<Ctx>) {
         DeleteObject(bg as _);
         SetBkMode(hdc, 1);
         SetTextColor(hdc, rgb(245, 245, 245));
-        let font = make_font(13);
+        let font = make_font(13, true);
         let old = SelectObject(hdc, font as _);
         let wt = wide(&text);
         let mut rc = RECT {
@@ -734,7 +956,7 @@ fn paint_tip(hwnd: HWND, ctx: &Arc<Ctx>) {
 fn measure_tip(text: &str) -> (i32, i32) {
     unsafe {
         let dc = GetDC(std::ptr::null_mut());
-        let font = make_font(13);
+        let font = make_font(13, true);
         let old = SelectObject(dc, font as _);
         let wt = wide(text);
         let mut sz = SIZE::default();
@@ -807,6 +1029,7 @@ fn refresh(ctx: &Arc<Ctx>) {
     if !cfg.enabled || devices.is_empty() {
         ui.chips.clear();
         ui.hover = None;
+        ui.shown = false;
         unsafe {
             ShowWindow(ui.hwnd, SW_HIDE);
             ShowWindow(ui.tip_hwnd, SW_HIDE);
@@ -816,6 +1039,7 @@ fn refresh(ctx: &Arc<Ctx>) {
     unsafe {
         let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
         if taskbar.is_null() {
+            ui.shown = false;
             ShowWindow(ui.hwnd, SW_HIDE);
             return;
         }
@@ -828,7 +1052,8 @@ fn refresh(ctx: &Arc<Ctx>) {
         let row_h = (cfg.font_px + 6).min(max_row_h).max(12);
         let effective_font = cfg.font_px.min((row_h - 2).max(8));
         let h = rows as i32 * row_h + 6;
-        let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h);
+        let transparent = cfg.background == "none";
+        let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h, transparent);
         devices = laid_out;
         let mut tray_left = tr.right - 190;
         let tray = FindWindowExW(
@@ -854,38 +1079,50 @@ fn refresh(ctx: &Arc<Ctx>) {
         };
         let y = tr.top + (task_h - h) / 2;
         let screen = GetDC(std::ptr::null_mut());
-        let mut bg = GetPixel(screen, tr.left + 12, tr.top + task_h / 2);
+        let mut sampled = GetPixel(screen, tr.left + 12, tr.top + task_h / 2);
         ReleaseDC(std::ptr::null_mut(), screen);
-        if bg == u32::MAX {
-            bg = rgb(243, 243, 243);
+        if sampled == u32::MAX {
+            sampled = rgb(243, 243, 243);
         }
-        let r = (bg & 0xff) as i64;
-        let g = ((bg >> 8) & 0xff) as i64;
-        let b = ((bg >> 16) & 0xff) as i64;
-        let fg = if r + g + b > 384 {
-            rgb(31, 31, 31)
+        let (bg, fg, hover_bg) = if transparent {
+            let fg = contrast_color(sampled);
+            (sampled, fg, blend(sampled, fg, 0.12))
+        } else if let Some(custom) = parse_hex_color(&cfg.background) {
+            let fg = contrast_color(custom);
+            (custom, fg, blend(custom, fg, 0.12))
         } else {
-            rgb(240, 240, 240)
+            let fg = contrast_color(sampled);
+            (sampled, fg, blend(sampled, fg, 0.12))
         };
+        let moved = !ui.shown || ui.x != x || ui.y != y || ui.width != width || ui.height != h;
         ui.chips = devices;
-        ui.hover = None;
+        if ui.hover.is_some_and(|i| i >= ui.chips.len()) {
+            ui.hover = None;
+            ShowWindow(ui.tip_hwnd, SW_HIDE);
+        }
         ui.width = width;
         ui.height = h;
         ui.font_px = effective_font;
         ui.x = x;
         ui.y = y;
         ui.bg = bg;
+        ui.hover_bg = hover_bg;
         ui.fg = fg;
-        SetWindowPos(
-            ui.hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            width,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        ui.transparent = transparent;
+        if moved {
+            SetWindowPos(
+                ui.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                width,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            ui.shown = true;
+        }
         InvalidateRect(ui.hwnd, std::ptr::null(), 1);
+        enforce_arrow_if_over(ui.hwnd);
     }
 }
 
@@ -900,6 +1137,9 @@ fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {
     unsafe {
         GetCursorPos(&mut pt);
         windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+        // Keep the arrow over the layered strip even when the system would
+        // otherwise show the previous background app's AppStarting cursor.
+        SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
     }
     let mut ui = ctx.ui.lock().unwrap();
     let next = chip_at(&ui, &pt);
@@ -946,6 +1186,25 @@ fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {
     }
 }
 
+/// Keep the arrow cursor while the pointer is over the layered strip. Some
+/// compositor updates reset it to the previous window's AppStarting cursor.
+fn enforce_arrow_if_over(hwnd: HWND) {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        if pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+        }
+    }
+}
+
 extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(ctx) = CTX.get() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -960,6 +1219,11 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
+            unsafe { SetCursor(cursor) };
+            1
+        }
         WM_MOUSEMOVE => {
             update_hover(ctx, hwnd);
             0
@@ -1053,7 +1317,7 @@ pub fn start(state: Arc<crate::State>) {
             };
             RegisterClassW(&tw);
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 cls.as_ptr(),
                 wide("CrossHid battery strip").as_ptr(),
                 WS_POPUP,

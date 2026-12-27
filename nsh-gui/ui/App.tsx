@@ -163,6 +163,7 @@ function App() {
   const restarting = signal(false);
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
+  const taskbarBgInput = signal("");
   const themeAccent = signal("green");
   const themeCustom = signal("");
   const themeMsg = signal("");
@@ -712,7 +713,13 @@ function App() {
       settingsChanged.set(false);
       taskbarMsg.set("");
       try {
-        taskbarConfig.set(await host.call("taskbar.get"));
+        const tc: any = await host.call("taskbar.get");
+        taskbarConfig.set(tc);
+        if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
+          taskbarBgInput.set(tc.background);
+        } else {
+          taskbarBgInput.set("");
+        }
       } catch (_) {
         taskbarConfig.set(null);
       }
@@ -775,6 +782,15 @@ function App() {
   function taskbarNumberField(field: string, raw: any) {
     const n = Number(String(raw ?? "").trim());
     if (Number.isFinite(n)) taskbarField(field, Math.trunc(n));
+  }
+
+  function applyTaskbarBgInput() {
+    const raw = String(taskbarBgInput() || "").trim();
+    if (!/^#[0-9A-Fa-f]{6}$/.test(raw)) {
+      taskbarMsg.set("背景色必须是 #RRGGBB");
+      return;
+    }
+    taskbarField("background", raw.toUpperCase());
   }
 
   async function saveTaskbarConfig() {
@@ -1091,10 +1107,86 @@ function App() {
                       style={{ borderColor: "#3a414c" }}
                       onPress={() => taskbarField("style", taskbarConfig().style === "text" ? "icon" : "text")}
                     >
-                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                        显示形式：{taskbarConfig().style === "icon" ? "设备图标 + 百分比" : "纯文字"}
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>
+                        显示形式：{taskbarConfig().style === "icon" ? "设备图标 + 名称 + 电量" : "纯文字"}
                       </Text>
                     </View>
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>背景</Text>
+                    {[
+                      ["auto", "自动"],
+                      ["none", "无背景"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: taskbarConfig().background === value ? accent() : "#3a414c",
+                          backgroundColor: taskbarConfig().background === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => {
+                          taskbarBgInput.set("");
+                          taskbarField("background", value);
+                        }}
+                      >
+                        <Text class="text-xs" style={{ color: taskbarConfig().background === value ? accentText() : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Input
+                      class="w-28 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                      value={taskbarBgInput()}
+                      onChange={(e: any) => taskbarBgInput.set(e.value)}
+                      placeholder="#RRGGBB"
+                    />
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c", backgroundColor: "#1b1e24" }}
+                      onPress={applyTaskbarBgInput}
+                    >
+                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>应用背景色</Text>
+                    </View>
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>设备名</Text>
+                    {[
+                      ["left", "靠左"],
+                      ["right", "靠右"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: taskbarConfig().name_align === value ? accent() : "#3a414c",
+                          backgroundColor: taskbarConfig().name_align === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("name_align", value)}
+                      >
+                        <Text class="text-xs" style={{ color: taskbarConfig().name_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>电量</Text>
+                    {[
+                      ["left", "靠左"],
+                      ["right", "靠右"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: taskbarConfig().value_align === value ? accent() : "#3a414c",
+                          backgroundColor: taskbarConfig().value_align === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("value_align", value)}
+                      >
+                        <Text class="text-xs" style={{ color: taskbarConfig().value_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>间距(px)</Text>
+                    <Input
+                      class="w-16 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                      value={String(taskbarConfig().item_gap ?? 12)}
+                      onChange={(e: any) => taskbarNumberField("item_gap", e.value)}
+                    />
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
                     {[

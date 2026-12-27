@@ -1,8 +1,25 @@
 import { Scroll, Text, View, WebView, effect, host, mount, signal } from "nsh";
 import { Input } from "nsh/base";
 import { Application, Tray, Window, currentWindow } from "nsh/desktop";
-import trayIcon from "./tray.png";
+import trayBattery000 from "./tray-battery-000.png";
+import trayBattery020 from "./tray-battery-020.png";
+import trayBattery040 from "./tray-battery-040.png";
+import trayBattery060 from "./tray-battery-060.png";
+import trayBattery080 from "./tray-battery-080.png";
+import trayBattery100 from "./tray-battery-100.png";
+import trayBatteryUnknown from "./tray-battery-unknown.png";
 
+// Same 32px battery glyph as the former Tauri tray (crosshid::tray::battery_rgba),
+// sampled every 20 % (5 % steps were indistinguishable at 16–24 px). NSH's
+// Tray.set takes a bundled image; raw data: URLs do not load as the tray icon.
+const trayBatteryByStep = [
+  trayBattery000, trayBattery020, trayBattery040,
+  trayBattery060, trayBattery080, trayBattery100,
+];
+function trayBatteryIcon(pct: number) {
+  if (!Number.isFinite(pct) || pct < 0) return trayBatteryUnknown;
+  return trayBatteryByStep[Math.min(5, Math.max(0, Math.round(pct / 20)))];
+}
 // 设备包现有 HTML 界面仍调用 window.__TAURI__.core.invoke(cmd,args)；
 // 这里把同一组 dev_* 能力级命令桥到 NSH host，不改设备包 HTML/JS。
 const WEB_SHIM = `(function () {
@@ -163,7 +180,7 @@ function App() {
         submenu: (p.nodes || []).map(trayNode),
       }));
       Tray.set({
-        icon: trayIcon,
+        icon: trayBatteryIcon(Number(plan.battery ?? -1)),
         tooltip: plan.tooltip || "CrossHid NSH 原型",
         onClick: showMainWindow,
         menu: [
@@ -201,7 +218,7 @@ function App() {
   }
   function setupTray() {
     Tray.set({
-      icon: trayIcon,
+      icon: trayBatteryUnknown,
       tooltip: "CrossHid NSH 原型",
       onClick: showMainWindow,
       menu: [

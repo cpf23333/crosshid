@@ -1354,6 +1354,24 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             // 与 Tauri 主窗口的 spawn_tray_refresh 相同：把所有包的 listen 值拼进 tooltip。
             let mut tooltip = String::from("CrossHid");
             let values = s.values.lock().unwrap();
+            // The tray battery icon shows the LOWEST known battery percentage
+            // across all packs (not the first pack's): this is the one that needs
+            // attention. Packs without a received value are ignored; none -> -1.
+            let mut min_battery: Option<i64> = None;
+            for loaded in packs.iter() {
+                for (key, cap) in &loaded.pack.capabilities {
+                    if cap.kind != "listen"
+                        || cap.field.as_ref().and_then(|f| f.unit.as_deref()) != Some("%")
+                    {
+                        continue;
+                    }
+                    let lookup = format!("{}:{}", loaded.pack.pack.id, key);
+                    if let Some(v) = values.get(&lookup).copied() {
+                        min_battery = Some(min_battery.map_or(v, |current| current.min(v)));
+                    }
+                }
+            }
+            let battery_pct = min_battery.unwrap_or(-1);
             for loaded in packs.iter() {
                 for (key, cap) in &loaded.pack.capabilities {
                     if cap.kind != "listen" {
@@ -1370,7 +1388,11 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
                     }
                 }
             }
-            call.resolve(serde_json::json!({ "packs": menus, "tooltip": tooltip }));
+            call.resolve(serde_json::json!({
+                "packs": menus,
+                "tooltip": tooltip,
+                "battery": battery_pct,
+            }));
         });
     }
     {

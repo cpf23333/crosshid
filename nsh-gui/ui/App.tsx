@@ -1317,15 +1317,23 @@ function App() {
                     >
                       <Text class="text-xs" style={{ color: "#c7cdd6" }}>启用：{taskbarConfig().enabled ? "开" : "关"}</Text>
                     </View>
-                    <View
-                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: "#3a414c" }}
-                      onPress={() => taskbarField("style", taskbarConfig().style === "text" ? "icon" : "text")}
-                    >
-                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>
-                        显示形式：{taskbarConfig().style === "icon" ? "设备图标 + 名称 + 电量" : "纯文字"}
-                      </Text>
-                    </View>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>显示形式</Text>
+                    {[
+                      ["text", "纯文字"],
+                      ["icon", "图标 + 名称 + 电量"],
+                      ["compact", "仅图标（省空间）"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().style || "text") === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().style || "text") === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("style", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().style || "text") === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>背景</Text>

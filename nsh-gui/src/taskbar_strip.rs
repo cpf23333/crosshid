@@ -183,7 +183,7 @@ impl Default for TaskbarConfig {
 
 impl TaskbarConfig {
     fn normalized(mut self) -> Self {
-        if self.style != "text" && self.style != "icon" {
+        if !["text", "icon", "compact"].contains(&self.style.as_str()) {
             self.style = "text".into();
         }
         if !["pack", "lowest", "highest"].contains(&self.sort.as_str()) {
@@ -807,7 +807,8 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
         let dc = GetDC(std::ptr::null_mut());
         let font = make_strip_font(&cfg.font_family, font_px, true);
         let old = SelectObject(dc, font as _);
-        let icon_px = if cfg.style == "icon" {
+        let compact = cfg.style == "compact";
+        let icon_px = if cfg.style == "icon" || compact {
             (font_px + 4).clamp(14, 20)
         } else {
             0
@@ -824,10 +825,14 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
         let cols = count.div_ceil(rows);
         let mut widths = vec![0i32; count];
         for (i, chip) in chips.iter().enumerate() {
-            let name_w = measure_text(dc, &chip.short);
-            let value_w = measure_text(dc, &value_text(chip));
-            let left_w = icon_px + icon_gap + name_w;
-            widths[i] = left_w + cfg.item_gap + value_w;
+            if compact {
+                widths[i] = icon_px;
+            } else {
+                let name_w = measure_text(dc, &chip.short);
+                let value_w = measure_text(dc, &value_text(chip));
+                let left_w = icon_px + icon_gap + name_w;
+                widths[i] = left_w + cfg.item_gap + value_w;
+            }
         }
         let mut col_widths = vec![0i32; cols];
         for (i, width) in widths.iter().enumerate() {
@@ -850,23 +855,30 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
                 c.y = row as i32 * row_h;
                 c.w = *col_w;
                 c.h = row_h;
-                let name_w = measure_text(dc, &c.short);
-                let value_w = measure_text(dc, &value_text(&c));
-                let left_w = icon_px + icon_gap + name_w;
-                let content_l = x;
-                let content_r = x + *col_w;
-                let (left_x, value_x) = match (cfg.name_align.as_str(), cfg.value_align.as_str()) {
-                    ("left", "left") => (content_l, content_l + left_w + cfg.item_gap),
-                    ("left", "right") => (content_l, content_r - value_w),
-                    ("right", "left") => (content_r - left_w, content_l),
-                    _ => {
-                        let vx = content_r - value_w;
-                        (vx - left_w - cfg.item_gap, vx)
-                    }
-                };
-                c.icon_x = left_x;
-                c.name_x = left_x + icon_px + icon_gap;
-                c.value_x = value_x;
+                if compact {
+                    c.icon_x = x + (*col_w - icon_px).max(0) / 2;
+                    c.name_x = x;
+                    c.value_x = x;
+                } else {
+                    let name_w = measure_text(dc, &c.short);
+                    let value_w = measure_text(dc, &value_text(&c));
+                    let left_w = icon_px + icon_gap + name_w;
+                    let content_l = x;
+                    let content_r = x + *col_w;
+                    let (left_x, value_x) =
+                        match (cfg.name_align.as_str(), cfg.value_align.as_str()) {
+                            ("left", "left") => (content_l, content_l + left_w + cfg.item_gap),
+                            ("left", "right") => (content_l, content_r - value_w),
+                            ("right", "left") => (content_r - left_w, content_l),
+                            _ => {
+                                let vx = content_r - value_w;
+                                (vx - left_w - cfg.item_gap, vx)
+                            }
+                        };
+                    c.icon_x = left_x;
+                    c.name_x = left_x + icon_px + icon_gap;
+                    c.value_x = value_x;
+                }
                 out.push(c);
             }
             x += col_w + item_space;
@@ -1439,7 +1451,7 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     {
         fill_buffer_rect(&mut buf, w, h, (chip.x, chip.y, chip.w, chip.h), hover_bg);
     }
-    if style == "icon" {
+    if style == "icon" || style == "compact" {
         let icon_px = (font_px + 4).clamp(14, 20);
         for chip in &chips {
             let icon_fg = if chip.stale { dim_fg } else { fg };
@@ -1466,10 +1478,12 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             }
         }
     }
-    let dwrite_ok = font_render == "dwrite"
-        && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
-    if !dwrite_ok {
-        draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+    if style != "compact" {
+        let dwrite_ok = font_render == "dwrite"
+            && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+        if !dwrite_ok {
+            draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+        }
     }
     unsafe {
         let bmi = BITMAPINFO {
@@ -1935,8 +1949,6 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
         let effective_font = metrics.font_px;
         let y = tr.top + (task_h - h) / 2;
         let transparent = cfg.background == "none";
-        let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h);
-        devices = laid_out;
         let mut tray_left = tr.right - 190;
         let tray = FindWindowExW(
             taskbar,
@@ -1951,14 +1963,41 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
                 tray_left = rr.left;
             }
         }
-        let x = match cfg.anchor.as_str() {
-            "taskbar-left" => tr.left + 8 + cfg.offset_x,
-            "taskbar-right" => tr.right - width - 8 - cfg.offset_x,
-            _ => {
-                let limit = left_limit(taskbar, ui.hwnd, &tr, tray_left);
-                limit - width - 8 - cfg.offset_x
+        let own_hwnd = ui.hwnd;
+        let anchor_x = |width: i32, anchor: &str, offset_x: i32| -> i32 {
+            match anchor {
+                "taskbar-left" => tr.left + 8 + offset_x,
+                "taskbar-right" => tr.right - width - 8 - offset_x,
+                _ => {
+                    let limit = left_limit(taskbar, own_hwnd, &tr, tray_left);
+                    limit - width - 8 - offset_x
+                }
             }
         };
+        let (mut laid_out, mut width) = layout_chips(&devices, &cfg, effective_font, row_h);
+        let mut x = anchor_x(width, &cfg.anchor, cfg.offset_x);
+        let mut used_compact = cfg.style == "compact";
+        if !taskbar_room_ok(x, width, tr.left, tr.right) && cfg.style != "compact" {
+            // BatteryHub-like graceful fallback: first try the narrower
+            // icon-only style before giving up and hiding the strip.
+            let mut compact_cfg = cfg.clone();
+            compact_cfg.style = "compact".into();
+            let (compact_out, compact_width) =
+                layout_chips(&devices, &compact_cfg, effective_font, row_h);
+            let compact_x = anchor_x(compact_width, &compact_cfg.anchor, compact_cfg.offset_x);
+            if taskbar_room_ok(compact_x, compact_width, tr.left, tr.right) {
+                laid_out = compact_out;
+                width = compact_width;
+                x = compact_x;
+                used_compact = true;
+            }
+        }
+        devices = laid_out;
+        if used_compact {
+            // render_layered_strip reads ui.config.style; the saved config is
+            // untouched and the next refresh resets ui.config from disk.
+            ui.config.style = "compact".into();
+        }
         if !taskbar_room_ok(x, width, tr.left, tr.right) {
             ui.shown = false;
             ui.hover = None;
@@ -2068,12 +2107,13 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let active_style = ui.config.style.clone();
         let state_key = format!(
-            "shown:{}x{}@{}:{}:row{}:font{}:bg{}:{names}",
-            width, h, x, y, row_h, effective_font, cfg.background
+            "shown:{}x{}@{}:{}:row{}:font{}:bg{}:style{}:{names}",
+            width, h, x, y, row_h, effective_font, cfg.background, active_style
         );
         let state_msg = format!(
-            "strip shown: {width}x{h} at ({x},{y}); rows={rows}, row_h={row_h}, font={effective_font}px, background={}, devices=[{device_desc}]",
+            "strip shown: {width}x{h} at ({x},{y}); rows={rows}, row_h={row_h}, font={effective_font}px, background={}, style={active_style}, devices=[{device_desc}]",
             cfg.background
         );
         set_diag_state(&mut ui, "INFO", &state_key, &state_msg);
@@ -3323,6 +3363,32 @@ unit = "charge"
         // Secondary taskbar not starting at zero.
         assert!(taskbar_room_ok(1928, 100, 1920, 3840));
         assert!(!taskbar_room_ok(1910, 100, 1920, 3840));
+    }
+
+    #[test]
+    fn compact_style_is_icon_only_and_narrower_than_text() {
+        let chips = sample_chips();
+        let compact_cfg = TaskbarConfig {
+            style: "compact".into(),
+            ..Default::default()
+        };
+        let (out, width) = layout_chips(&chips, &compact_cfg, 12, 16);
+        let (_, text_width) = layout_chips(&chips, &TaskbarConfig::default(), 12, 16);
+        assert_eq!(out.len(), 3);
+        assert!(width < text_width, "compact={width}, text={text_width}");
+        assert!(out.iter().all(|c| c.x + c.w <= width));
+        assert!(out.iter().all(|c| c.w >= 14 && c.w <= 20));
+        assert!(
+            out.iter()
+                .all(|c| c.icon_x >= c.x && c.icon_x + c.w <= c.x + c.w)
+        );
+        assert_eq!(out[0].y, 0);
+        assert_eq!(out[1].y, 16);
+        assert_eq!(
+            compact_cfg.normalized().style,
+            "compact",
+            "compact must survive config normalization"
+        );
     }
 
     #[test]

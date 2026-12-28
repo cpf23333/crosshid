@@ -23,17 +23,19 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, FillRect,
-    GetDC, GetDeviceCaps, GetPixel, GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGFONTW,
-    LOGPIXELSY, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
+    GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel, GetTextExtentPoint32W, HDC, HFONT,
+    InvalidateRect, LOGFONTW, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -41,13 +43,16 @@ use windows_sys::Win32::UI::Shell::{
     QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-    EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GetAncestor, GetClientRect, GetCursorPos,
+    CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT,
+    GWLP_HWNDPARENT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
-    IsWindowVisible, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, MSLLHOOKSTRUCT, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx,
+    UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
     WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
@@ -56,6 +61,11 @@ const CONFIG_FILE: &str = "taskbar.toml";
 const LOG_FILE: &str = "taskbar.log";
 const LOG_MAX_BYTES: u64 = 512 * 1024;
 const TIMER_ID: usize = 1;
+const TIMER_ID_BOOST: usize = 2;
+const TIMER_ID_HOVER: usize = 3;
+const HOVER_DELAY_MS: u32 = 300;
+const TOPMOST_BOOST_MS: u64 = 700;
+const TOPMOST_BOOST_INTERVAL_MS: u32 = 15;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WATCHDOG_STALE_MS: u64 = 3_000;
 const WATCHDOG_COOLDOWN_MS: u64 = 5_000;
@@ -65,7 +75,11 @@ const HEARTBEAT_WARN_COOLDOWN_MS: u64 = 30_000;
 
 static TASKBAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOPMOST_BOOST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static STRIP_OWNER_ATTACHED: AtomicBool = AtomicBool::new(false);
+static STRIP_OWNER_BEFORE: AtomicIsize = AtomicIsize::new(0);
 static EXTERNAL_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
+static TOPMOST_GUARD_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 static TEST_RENDER_FAILURE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -471,6 +485,7 @@ struct Ui {
     tip_hwnd: HWND,
     chips: Vec<Chip>,
     hover: Option<usize>,
+    hover_candidate: Option<usize>,
     width: i32,
     height: i32,
     font_px: i32,
@@ -1932,10 +1947,90 @@ fn notification_state_hides_strip(state: i32) -> bool {
     )
 }
 
-fn fullscreen_hides_strip_now() -> bool {
+struct FullscreenCoverCtx {
+    taskbar: HWND,
+    own: HWND,
+    monitor: RECT,
+    found: bool,
+}
+
+fn rect_covers_monitor(rect: &RECT, monitor: &RECT) -> bool {
+    rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom
+}
+
+unsafe extern "system" fn enum_fullscreen_cover(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = unsafe { &mut *(lparam as *mut FullscreenCoverCtx) };
+    if ctx.found || hwnd == ctx.taskbar || hwnd == ctx.own {
+        return 1;
+    }
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
+    }
+    let mut class_name = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32) };
+    if n > 0 {
+        let class = String::from_utf16_lossy(&class_name[..n as usize]);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return 1;
+        }
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return 1;
+    }
+    if rect_covers_monitor(&rect, &ctx.monitor) {
+        ctx.found = true;
+        return 0;
+    }
+    1
+}
+
+fn monitor_rect_for_window(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        Some(info.rcMonitor)
+    }
+}
+
+/// Hide only when a visible fullscreen window actually covers the monitor
+/// whose taskbar owns this strip. SHQueryUserNotificationState alone is too
+/// broad: a fullscreen browser/game on another monitor keeps QUNS_BUSY while
+/// the primary desktop/taskbar is fully usable.
+fn fullscreen_hides_strip_now(own: HWND) -> bool {
     unsafe {
         let mut state = 0;
-        SHQueryUserNotificationState(&mut state) >= 0 && notification_state_hides_strip(state)
+        if SHQueryUserNotificationState(&mut state) < 0 || !notification_state_hides_strip(state) {
+            return false;
+        }
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if taskbar.is_null() {
+            return false;
+        }
+        let Some(monitor) = monitor_rect_for_window(taskbar) else {
+            return false;
+        };
+        let mut ctx = FullscreenCoverCtx {
+            taskbar,
+            own,
+            monitor,
+            found: false,
+        };
+        EnumWindows(Some(enum_fullscreen_cover), &mut ctx as *mut _ as isize);
+        ctx.found
     }
 }
 
@@ -2162,7 +2257,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         ui.last_known.clear();
         ui.alert_states.clear();
     }
-    if cfg.enabled && cfg.hide_in_fullscreen && fullscreen_hides_strip_now() {
+    if cfg.enabled && cfg.hide_in_fullscreen && fullscreen_hides_strip_now(ui.hwnd) {
         ui.chips.clear();
         ui.hover = None;
         ui.shown = false;
@@ -2174,7 +2269,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             &mut ui,
             "INFO",
             "hidden:fullscreen",
-            "strip hidden: fullscreen app/game active (SHQueryUserNotificationState)",
+            "strip hidden: fullscreen window covers this taskbar monitor",
         );
         return;
     }
@@ -2462,6 +2557,35 @@ fn raise_strip_above_taskbar(hwnd: HWND) -> bool {
     }
 }
 
+/// Temporarily make the strip an owned window of Shell_TrayWnd. Owned
+/// windows are always above their owner, so activating/clicking the taskbar
+/// cannot cover the strip during the few frames in which Explorer promotes
+/// the taskbar. The original owner (normally none) is restored when the
+/// topmost boost ends, so an Explorer restart cannot destroy the strip.
+fn attach_strip_owner(hwnd: HWND, taskbar: HWND) {
+    if taskbar.is_null() || STRIP_OWNER_ATTACHED.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let previous = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, taskbar as isize);
+        STRIP_OWNER_BEFORE.store(previous, Ordering::SeqCst);
+        STRIP_OWNER_ATTACHED.store(true, Ordering::SeqCst);
+    }
+}
+
+fn restore_strip_owner(hwnd: HWND) {
+    if !STRIP_OWNER_ATTACHED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_HWNDPARENT,
+            STRIP_OWNER_BEFORE.load(Ordering::SeqCst),
+        );
+    }
+}
+
 fn taskbar_room_ok(x: i32, width: i32, taskbar_left: i32, taskbar_right: i32) -> bool {
     let margin = 4;
     x >= taskbar_left + margin && x + width <= taskbar_right - margin
@@ -2473,7 +2597,7 @@ fn chip_at(ui: &Ui, pt: &POINT) -> Option<usize> {
         .position(|c| pt.x >= c.x && pt.x < c.x + c.w && pt.y >= c.y && pt.y < c.y + c.h)
 }
 
-fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {
+fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND, force: bool) {
     let mut pt = POINT::default();
     unsafe {
         GetCursorPos(&mut pt);
@@ -2485,7 +2609,24 @@ fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {
     let mut ui = ctx.ui.lock().unwrap();
     let next = chip_at(&ui, &pt);
     if next == ui.hover {
+        ui.hover_candidate = next;
         return;
+    }
+    if !force && next.is_some() {
+        // Don't flash the hover highlight/tooltip when the cursor merely
+        // crosses the strip on its way to the taskbar. Wait until the cursor
+        // rests on a chip for HOVER_DELAY_MS; every WM_MOUSEMOVE re-arms it.
+        ui.hover_candidate = next;
+        unsafe {
+            SetTimer(hwnd, TIMER_ID_HOVER, HOVER_DELAY_MS, None);
+        }
+        return;
+    }
+    ui.hover_candidate = next;
+    if next.is_none() {
+        unsafe {
+            KillTimer(hwnd, TIMER_ID_HOVER);
+        }
     }
     ui.hover = next;
     unsafe {
@@ -2663,6 +2804,60 @@ fn heartbeat_action(now: u64, heartbeat: u64, last_warn: u64) -> HeartbeatAction
 /// the taskbar message loop stalls; this thread only reads atomics, logs a
 /// stale heartbeat, and posts WM_TIMER in case the timer notification was lost.
 /// It never blocks on the taskbar UI mutex.
+/// Independent 5ms poll of the physical left button/cursor while it is inside
+/// Shell_TrayWnd. This cannot be starved by HID probes on the taskbar thread:
+/// the moment a click begins, the guard attaches owner + repeatedly raises the
+/// strip for 700ms, closing the sub-tick blank frames that the taskbar-thread
+/// boost timer still left when that thread was busy in refresh().
+fn start_topmost_guard() {
+    if TOPMOST_GUARD_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("crosshid-taskbar-topmost-guard".into())
+        .spawn(move || {
+            loop {
+                let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+                if !hwnd.is_null() {
+                    unsafe {
+                        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                        if !taskbar.is_null() {
+                            let mut point = POINT::default();
+                            let mut rect = RECT::default();
+                            let inside_taskbar = GetCursorPos(&mut point) != 0
+                                && GetWindowRect(taskbar, &mut rect) != 0
+                                && point.x >= rect.left
+                                && point.x < rect.right
+                                && point.y >= rect.top
+                                && point.y < rect.bottom;
+                            let left_down = GetAsyncKeyState(0x01) < 0;
+                            let now = now_ms();
+                            if inside_taskbar && left_down {
+                                TOPMOST_BOOST_UNTIL_MS
+                                    .store(now + TOPMOST_BOOST_MS, Ordering::Relaxed);
+                                let was_attached = STRIP_OWNER_ATTACHED.load(Ordering::SeqCst);
+                                attach_strip_owner(hwnd, taskbar);
+                                if !was_attached {
+                                    raise_strip_above_taskbar(hwnd);
+                                }
+                            }
+                            if now <= TOPMOST_BOOST_UNTIL_MS.load(Ordering::Relaxed) {
+                                let was_attached = STRIP_OWNER_ATTACHED.load(Ordering::SeqCst);
+                                attach_strip_owner(hwnd, taskbar);
+                                if !was_attached {
+                                    raise_strip_above_taskbar(hwnd);
+                                }
+                            } else if STRIP_OWNER_ATTACHED.load(Ordering::SeqCst) {
+                                restore_strip_owner(hwnd);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+}
+
 fn start_external_watchdog() {
     if EXTERNAL_WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -2706,12 +2901,140 @@ fn start_external_watchdog() {
         });
 }
 
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let message = wparam as u32;
+        if message == WM_LBUTTONDOWN || message == WM_LBUTTONUP {
+            let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+            let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                    if !taskbar.is_null() {
+                        let mut rect = RECT::default();
+                        if GetWindowRect(taskbar, &mut rect) != 0
+                            && info.pt.x >= rect.left
+                            && info.pt.x < rect.right
+                            && info.pt.y >= rect.top
+                            && info.pt.y < rect.bottom
+                        {
+                            // Clicking the taskbar does not necessarily change
+                            // GetForegroundWindow (many shell windows are not
+                            // activatable), so the foreground WinEvent misses
+                            // this click. The low-level mouse hook fires before
+                            // Explorer handles it; arm the rapid topmost boost
+                            // from here and raise synchronously.
+                            TOPMOST_BOOST_UNTIL_MS
+                                .store(now_ms() + TOPMOST_BOOST_MS, Ordering::Relaxed);
+                            attach_strip_owner(hwnd, taskbar);
+                            SetTimer(hwnd, TIMER_ID_BOOST, TOPMOST_BOOST_INTERVAL_MS, None);
+                            raise_strip_above_taskbar(hwnd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        unsafe {
+            // A foreground change can promote Shell_TrayWnd above our topmost
+            // strip or enter/leave a fullscreen app. Refresh immediately
+            // instead of waiting up to one second for the normal timer.
+            // Raise synchronously first: refresh() probes HID devices and can
+            // take tens/hundreds of ms, during which the taskbar would visibly
+            // cover the strip.
+            let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            let foreground = GetForegroundWindow();
+            let foreground_root = if foreground.is_null() {
+                foreground
+            } else {
+                GetAncestor(foreground, GA_ROOT)
+            };
+            let mut class_buf = [0u16; 64];
+            let class_len = if foreground_root.is_null() {
+                0
+            } else {
+                GetClassNameW(
+                    foreground_root,
+                    class_buf.as_mut_ptr(),
+                    class_buf.len() as i32,
+                )
+            };
+            let foreground_is_taskbar = if foreground_root.is_null() || class_len <= 0 {
+                false
+            } else {
+                let class = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                foreground_root == taskbar
+                    || matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+            };
+            // The taskbar gets promoted to the top of the topmost band when it
+            // is clicked. At that instant WindowFromPoint may still report our
+            // strip, so waiting for the occlusion check is too late -> a flash.
+            // Raise synchronously whenever the taskbar becomes foreground.
+            let taskbar_rise = foreground_is_taskbar
+                || (!taskbar.is_null() && taskbar_occludes_strip(hwnd, taskbar));
+            if taskbar_rise {
+                attach_strip_owner(hwnd, taskbar);
+                raise_strip_above_taskbar(hwnd);
+                // Explorer may promote Shell_TrayWnd again a few milliseconds
+                // after the foreground event. Re-assert rapidly for a short
+                // window instead of only once, otherwise the strip still
+                // disappears for a frame and appears to flash.
+                TOPMOST_BOOST_UNTIL_MS.store(now_ms() + TOPMOST_BOOST_MS, Ordering::Relaxed);
+                SetTimer(hwnd, TIMER_ID_BOOST, TOPMOST_BOOST_INTERVAL_MS, None);
+                // Do NOT queue the heavy refresh here: HID probes run on this
+                // same thread and can block 100s of ms, starving the 15ms boost
+                // timer exactly while Explorer is still re-promoting taskbar.
+                // The normal 1s timer handles refresh after the boost settles.
+            } else {
+                // Entering/leaving fullscreen or another app: ask for a prompt
+                // full refresh (the boost timer is not needed in this path).
+                PostMessageW(hwnd, WM_TIMER, 0, 0);
+            }
+        }
+    }
+}
+
 extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(ctx) = CTX.get() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
         WM_TIMER => {
+            if wparam == TIMER_ID_HOVER {
+                unsafe {
+                    KillTimer(hwnd, TIMER_ID_HOVER);
+                }
+                update_hover(ctx, hwnd, true);
+                return 0;
+            }
+            if wparam == TIMER_ID_BOOST {
+                if now_ms() <= TOPMOST_BOOST_UNTIL_MS.load(Ordering::Relaxed) {
+                    // Owner protection (set before this timer is armed, and
+                    // kept alive by the 5ms guard thread) already keeps us
+                    // above Shell_TrayWnd. Do not call SetWindowPos every
+                    // 15ms: only call it on the attach transition.
+                } else {
+                    restore_strip_owner(hwnd);
+                    unsafe {
+                        KillTimer(hwnd, TIMER_ID_BOOST);
+                    }
+                }
+                return 0;
+            }
             TASKBAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
             refresh(ctx);
             // Also paint directly on the tick: a freshly shown layered window
@@ -2738,7 +3061,7 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             1
         }
         WM_MOUSEMOVE => {
-            update_hover(ctx, hwnd);
+            update_hover(ctx, hwnd, false);
             0
         }
         WM_MOUSELEAVE => {
@@ -2872,12 +3195,28 @@ pub fn start(state: Arc<crate::State>) {
                 ui.hwnd = hwnd;
                 ui.tip_hwnd = tip;
             }
+            let foreground_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                Some(foreground_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), module, 0);
             SetTimer(hwnd, TIMER_ID, 1000, None);
             refresh(&ctx);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if !foreground_hook.is_null() {
+                UnhookWinEvent(foreground_hook);
+            }
+            if !mouse_hook.is_null() {
+                UnhookWindowsHookEx(mouse_hook);
             }
             DestroyWindow(hwnd);
             DestroyWindow(tip);
@@ -2886,6 +3225,7 @@ pub fn start(state: Arc<crate::State>) {
             log_line("INFO", "taskbar thread exited");
         });
     start_external_watchdog();
+    start_topmost_guard();
 }
 
 #[cfg(test)]
@@ -3352,6 +3692,56 @@ mod tests {
         for state in [0, 5, 6, 7, 99] {
             assert!(!notification_state_hides_strip(state), "state={state}");
         }
+    }
+
+    #[test]
+    fn fullscreen_cover_must_span_the_whole_taskbar_monitor() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let secondary = RECT {
+            left: 2560,
+            top: 0,
+            right: 4271,
+            bottom: 1067,
+        };
+        let fullscreen_primary = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        assert!(rect_covers_monitor(&fullscreen_primary, &primary));
+        assert!(!rect_covers_monitor(&fullscreen_primary, &secondary));
+        // Fullscreen browser/game on the secondary monitor must not hide a
+        // strip anchored to the primary taskbar.
+        let fullscreen_secondary = RECT {
+            left: 2560,
+            top: 0,
+            right: 4271,
+            bottom: 1067,
+        };
+        assert!(rect_covers_monitor(&fullscreen_secondary, &secondary));
+        assert!(!rect_covers_monitor(&fullscreen_secondary, &primary));
+        // A normal maximized window leaving the taskbar exposed is not fullscreen.
+        let maximized = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        assert!(!rect_covers_monitor(&maximized, &primary));
+        // Observed Chrome window on the secondary monitor did not cover its bottom.
+        let observed_chrome = RECT {
+            left: 2555,
+            top: -5,
+            right: 4272,
+            bottom: 1024,
+        };
+        assert!(!rect_covers_monitor(&observed_chrome, &secondary));
     }
 
     #[test]

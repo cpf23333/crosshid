@@ -164,6 +164,14 @@ function App() {
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
   const taskbarBgInput = signal("");
+  const taskbarDirty = signal(false);
+  const taskbarSaving = signal(false);
+  const unsavedPrompt = signal(false);
+  const fontPickerOpen = signal(false);
+  const fontQuery = signal("");
+  const installedFonts = signal<string[]>([]);
+  const fontsLoading = signal(false);
+  const fontsMsg = signal("");
   const iconEditorPack = signal("");
   const iconEditorDevice = () => packs().find((p: any) => p.id === iconEditorPack());
   const taskbarFontUnit = () => (taskbarConfig()?.font_unit === "px" ? "px" : "pt");
@@ -743,6 +751,10 @@ function App() {
   }
 
   async function openSettings() {
+    if (view() === "settings" && taskbarDirty()) {
+      unsavedPrompt.set(true);
+      return;
+    }
     try {
       const s: any = await host.call("settings.get");
       settings.set(s);
@@ -751,6 +763,8 @@ function App() {
       settingsScan.set([]);
       settingsChanged.set(false);
       taskbarMsg.set("");
+      taskbarDirty.set(false);
+      taskbarSaving.set(false);
       try {
         const tc: any = await host.call("taskbar.get");
         taskbarConfig.set(tc);
@@ -810,6 +824,7 @@ function App() {
     const cfg = taskbarConfig();
     if (!cfg) return;
     taskbarConfig.set({ ...cfg, [field]: value });
+    taskbarDirty.set(true);
     taskbarMsg.set("有未保存的修改，点击「保存任务栏设置」后生效");
   }
 
@@ -829,18 +844,84 @@ function App() {
 
   async function saveTaskbarConfig() {
     const cfg = taskbarConfig();
-    if (!cfg) return;
+    if (!cfg || taskbarSaving()) return;
     const seq = ++taskbarSaveSeq;
+    taskbarSaving.set(true);
     try {
       const saved: any = await host.call("taskbar.save", { config: cfg });
       if (seq === taskbarSaveSeq) {
         taskbarConfig.set(saved);
+        taskbarDirty.set(false);
         taskbarMsg.set("任务栏设置已保存");
         await refreshIconPreviews();
       }
     } catch (e: any) {
       if (seq === taskbarSaveSeq) taskbarMsg.set("保存失败: " + (e.message || e));
+    } finally {
+      if (seq === taskbarSaveSeq) taskbarSaving.set(false);
     }
+  }
+
+  async function openTaskbarLog() {
+    try {
+      await host.call("taskbar.openLog");
+      taskbarMsg.set("已打开任务栏日志");
+    } catch (e: any) {
+      taskbarMsg.set("打开任务栏日志失败: " + (e.message || e));
+    }
+  }
+
+  async function loadInstalledFonts() {
+    if (fontsLoading()) return;
+    fontsLoading.set(true);
+    fontsMsg.set("");
+    try {
+      const r: any = await host.call("taskbar.fonts");
+      installedFonts.set(Array.isArray(r?.fonts) ? r.fonts : []);
+    } catch (e: any) {
+      fontsMsg.set("读取已安装字体失败: " + (e.message || e));
+    } finally {
+      fontsLoading.set(false);
+    }
+  }
+
+  function openFontPicker() {
+    fontQuery.set("");
+    fontPickerOpen.set(true);
+    void loadInstalledFonts();
+  }
+
+  function filteredFonts() {
+    const q = fontQuery().trim().toLowerCase();
+    const list = installedFonts();
+    return q ? list.filter((name) => name.toLowerCase().includes(q)) : list;
+  }
+
+  function goBackFromSettings() {
+    if (view() === "settings" && taskbarDirty()) {
+      unsavedPrompt.set(true);
+      return;
+    }
+    view.set("devices");
+  }
+
+  async function discardTaskbarDraft() {
+    unsavedPrompt.set(false);
+    taskbarDirty.set(false);
+    try {
+      const tc: any = await host.call("taskbar.get");
+      taskbarConfig.set(tc);
+      taskbarDirty.set(false);
+      taskbarSaving.set(false);
+      if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
+        taskbarBgInput.set(tc.background);
+      } else {
+        taskbarBgInput.set("");
+      }
+    } catch (e: any) {
+      taskbarMsg.set("读取任务栏设置失败: " + (e.message || e));
+    }
+    view.set("devices");
   }
 
   async function applyAccent(value: string) {
@@ -906,6 +987,8 @@ function App() {
       // not be written accidentally by the icon modal's auto-save.
       const tc: any = await host.call("taskbar.get");
       taskbarConfig.set(tc);
+      taskbarDirty.set(false);
+      taskbarSaving.set(false);
       if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
         taskbarBgInput.set(tc.background);
       } else {
@@ -985,7 +1068,7 @@ function App() {
           <View
             class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
             style={{ borderColor: "#3a414c" }}
-            onPress={() => view.set("devices")}
+            onPress={goBackFromSettings}
           >
             <Text class="text-xs" style={{ color: "#e6e8ec" }}>← 返回设备列表</Text>
           </View>
@@ -1340,6 +1423,13 @@ function App() {
                       value={String(taskbarConfig().font_family ?? "Microsoft YaHei")}
                       onChange={(e: any) => taskbarField("font_family", e.value)}
                     />
+                    <View
+                      class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
+                      onPress={openFontPicker}
+                    >
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>选择字体…</Text>
+                    </View>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>字号</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
@@ -1398,10 +1488,24 @@ function App() {
                   <View class="flex-row items-center gap-2">
                     <View
                       class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ backgroundColor: accentSolid(), borderColor: accent() }}
-                      onPress={() => saveTaskbarConfig()}
+                      style={{
+                        backgroundColor: taskbarDirty() && !taskbarSaving() ? accentSolid() : "#2a2f37",
+                        borderColor: taskbarDirty() && !taskbarSaving() ? accent() : "#3a414c",
+                      }}
+                      onPress={() => {
+                        if (taskbarDirty() && !taskbarSaving()) saveTaskbarConfig();
+                      }}
                     >
-                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>保存任务栏设置</Text>
+                      <Text class="text-xs" style={{ color: taskbarDirty() ? "#e6e8ec" : "#8b93a1" }}>
+                        {taskbarSaving() ? "保存中…" : "保存任务栏设置"}
+                      </Text>
+                    </View>
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
+                      onPress={() => openTaskbarLog()}
+                    >
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>打开任务栏日志</Text>
                     </View>
                     {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
                   </View>
@@ -1780,6 +1884,137 @@ function App() {
             ) : (
               <Text class="text-xs" style={{ color: "#d95555" }}>未找到设备包</Text>
             )}
+          </View>
+        </View>
+      ) : null}
+      {fontPickerOpen() ? (
+        <View
+          class="items-center justify-center"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.55)",
+          }}
+        >
+          <View
+            class="w-[560px] rounded-xl border p-4 gap-3"
+            style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}
+          >
+            <View class="flex-row items-center justify-between">
+              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>选择已安装字体</Text>
+              <View
+                class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ borderColor: "#3a414c" }}
+                onPress={() => fontPickerOpen.set(false)}
+              >
+                <Text class="text-xs" style={{ color: "#c7cdd6" }}>关闭</Text>
+              </View>
+            </View>
+            <View class="rounded-lg border p-3 gap-1" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                预览 · {taskbarConfig()?.font_family || "Microsoft YaHei"} ·{" "}
+                {taskbarFontUnit() === "px"
+                  ? String(taskbarConfig()?.font_px ?? 12) + "px"
+                  : String(taskbarConfig()?.font_pt ?? 9) + "pt"}
+              </Text>
+              <Text
+                style={{
+                  color: "#e6e8ec",
+                  fontFamily: taskbarConfig()?.font_family || "Microsoft YaHei",
+                  fontSize: taskbarFontUnit() === "px"
+                    ? Math.max(14, taskbarConfig()?.font_px ?? 12)
+                    : Math.max(14, Math.round((taskbarConfig()?.font_pt ?? 9) * 4 / 3)),
+                }}
+              >
+                T88 93%  VT9 PRO 54%
+              </Text>
+            </View>
+            <Input
+              class="h-8 rounded-md px-2"
+              style={{ backgroundColor: "#14161a", color: "#e6e8ec" }}
+              value={fontQuery()}
+              onChange={(e: any) => fontQuery.set(e.value)}
+            />
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>
+              {fontsLoading()
+                ? "正在读取已安装字体…"
+                : `已安装字体 ${installedFonts().length} 个 · 匹配 ${filteredFonts().length} 个`}
+            </Text>
+            {fontsMsg() ? <Text class="text-xs" style={{ color: "#d95555" }}>{fontsMsg()}</Text> : null}
+            <Scroll class="h-[330px]">
+              <View class="gap-1">
+                {filteredFonts().map((name) => (
+                  <View
+                    class="flex-row items-center justify-between rounded-md px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                    style={{
+                      backgroundColor: taskbarConfig()?.font_family === name ? accentSolid() : "transparent",
+                    }}
+                    onPress={() => taskbarField("font_family", name)}
+                  >
+                    <Text
+                      class="text-sm"
+                      style={{
+                        color: taskbarConfig()?.font_family === name ? "#e6e8ec" : "#c7cdd6",
+                        fontFamily: name,
+                      }}
+                    >
+                      {name}
+                    </Text>
+                    {taskbarConfig()?.font_family === name ? (
+                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>当前</Text>
+                    ) : null}
+                  </View>
+                ))}
+                {!fontsLoading() && filteredFonts().length === 0 ? (
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>没有匹配的字体</Text>
+                ) : null}
+              </View>
+            </Scroll>
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>
+              选择只修改草稿，返回设置页后点击「保存任务栏设置」才生效。
+            </Text>
+          </View>
+        </View>
+      ) : null}
+      {unsavedPrompt() ? (
+        <View
+          class="items-center justify-center"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.55)",
+          }}
+        >
+          <View
+            class="w-[440px] rounded-xl border p-4 gap-3"
+            style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}
+          >
+            <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>放弃未保存的修改？</Text>
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>
+              任务栏设置还有未保存的修改。返回设备列表将放弃这些修改。
+            </Text>
+            <View class="flex-row justify-end gap-2">
+              <View
+                class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ borderColor: "#3a414c" }}
+                onPress={() => unsavedPrompt.set(false)}
+              >
+                <Text class="text-xs" style={{ color: "#c7cdd6" }}>继续编辑</Text>
+              </View>
+              <View
+                class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ backgroundColor: accentSolid(), borderColor: accent() }}
+                onPress={() => discardTaskbarDraft()}
+              >
+                <Text class="text-xs" style={{ color: "#e6e8ec" }}>放弃修改并返回</Text>
+              </View>
+            </View>
           </View>
         </View>
       ) : null}

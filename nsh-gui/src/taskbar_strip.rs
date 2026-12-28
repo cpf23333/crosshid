@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDeviceCaps, GetPixel,
-    GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGPIXELSY, PAINTSTRUCT, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, FillRect,
+    GetDC, GetDeviceCaps, GetPixel, GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGFONTW,
+    LOGPIXELSY, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -439,12 +439,56 @@ fn append_log(path: &Path, level: &str, message: &str) {
     );
 }
 
+pub fn log_path() -> PathBuf {
+    crosshid::settings::data_dir().join(LOG_FILE)
+}
+
 fn log_line(level: &str, message: &str) {
-    append_log(
-        &crosshid::settings::data_dir().join(LOG_FILE),
-        level,
-        message,
-    );
+    append_log(&log_path(), level, message);
+}
+
+/// Enumerate installed GDI font family names for the settings font picker.
+pub fn list_installed_fonts() -> Vec<String> {
+    unsafe extern "system" fn collect_face(
+        lf: *const LOGFONTW,
+        _metric: *const TEXTMETRICW,
+        _font_type: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        let out = unsafe { &mut *(lparam as *mut Vec<String>) };
+        let face = unsafe { &(*lf).lfFaceName };
+        let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+        if len > 0 {
+            let name = String::from_utf16_lossy(&face[..len]);
+            // "@..." are vertical writing variants of the same family.
+            if !name.starts_with('@') && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        1
+    }
+
+    let mut fonts = Vec::new();
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return fonts;
+        }
+        let lf = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        EnumFontFamiliesExW(
+            dc,
+            &lf,
+            Some(collect_face),
+            &mut fonts as *mut Vec<String> as LPARAM,
+            0,
+        );
+        ReleaseDC(std::ptr::null_mut(), dc);
+    }
+    fonts.sort_by_key(|name| name.to_lowercase());
+    fonts
 }
 
 fn reset_config_diag() {
@@ -1807,10 +1851,7 @@ pub fn start(state: Arc<crate::State>) {
         .spawn(move || unsafe {
             log_line(
                 "INFO",
-                &format!(
-                    "taskbar thread started; log={}",
-                    crosshid::settings::data_dir().join(LOG_FILE).display()
-                ),
+                &format!("taskbar thread started; log={}", log_path().display()),
             );
             let module = GetModuleHandleW(std::ptr::null());
             let cls = wide("CrossHidTaskbarStrip");
@@ -2602,5 +2643,19 @@ unit = "{unit}"
         let body = fs::read_to_string(&path).unwrap();
         assert!(body.contains("rotation marker"), "{body}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_fonts_are_sorted_unique_and_hide_vertical_variants() {
+        let fonts = list_installed_fonts();
+        assert!(!fonts.is_empty(), "Windows should expose system fonts");
+        assert!(fonts.iter().all(|f| !f.starts_with('@')));
+        let mut copy = fonts.clone();
+        copy.sort_by_key(|name| name.to_lowercase());
+        assert_eq!(fonts, copy);
+        let mut unique = fonts.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(fonts.len(), unique.len());
     }
 }

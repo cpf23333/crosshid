@@ -2016,6 +2016,32 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             }
         });
     }
+    channel.handle("taskbar.fonts", move |call| {
+        call.resolve(serde_json::json!({
+            "fonts": taskbar_strip::list_installed_fonts(),
+        }));
+    });
+    channel.handle("taskbar.openLog", move |call| {
+        let path = taskbar_strip::log_path();
+        if !path.exists() {
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return call.reject(format!("创建日志目录失败: {e}"));
+            }
+            if let Err(e) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                return call.reject(format!("创建任务栏日志失败: {e}"));
+            }
+        }
+        match std::process::Command::new("notepad.exe").arg(&path).spawn() {
+            Ok(_) => call.resolve(serde_json::json!({ "ok": true, "path": path })),
+            Err(e) => call.reject(format!("打开任务栏日志失败: {e}")),
+        }
+    });
 }
 
 fn main() -> std::process::ExitCode {

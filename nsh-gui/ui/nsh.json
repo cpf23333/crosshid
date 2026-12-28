@@ -48,6 +48,8 @@
       "taskbar.takeSelect",
       "taskbar.pickIcon",
       "taskbar.iconPreview",
+      "taskbar.fonts",
+      "taskbar.openLog",
       "app.restart"
     ]
   }

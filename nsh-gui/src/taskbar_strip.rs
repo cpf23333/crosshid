@@ -42,13 +42,14 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION, IsWindowVisible,
-    LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GetAncestor, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
+    IsWindowVisible, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -458,6 +459,7 @@ struct Diag {
     watchdog_recoveries: u32,
     awaiting_first_render: bool,
     invalid_sample_logged: bool,
+    taskbar_occluded_repair_open: bool,
 }
 
 #[derive(Default)]
@@ -2327,6 +2329,23 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
                 }
             }
         }
+        if ui.shown && taskbar_occludes_strip(ui.hwnd, taskbar) {
+            if raise_strip_above_taskbar(ui.hwnd) && !ui.diag.taskbar_occluded_repair_open {
+                ui.diag.taskbar_occluded_repair_open = true;
+                log_line(
+                    "WARN",
+                    &format!(
+                        "strip was occluded by taskbar despite WS_EX_TOPMOST; raised to topmost ({width}x{h} at {x},{y})"
+                    ),
+                );
+            }
+        } else if ui.diag.taskbar_occluded_repair_open {
+            ui.diag.taskbar_occluded_repair_open = false;
+            log_line(
+                "INFO",
+                &format!("strip is no longer occluded by taskbar ({width}x{h} at {x},{y})"),
+            );
+        }
         let names = ui
             .chips
             .iter()
@@ -2374,6 +2393,40 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
 
 fn strip_visible(enabled: bool, device_count: usize) -> bool {
     enabled && device_count > 0
+}
+
+/// True when the taskbar is above our topmost strip at its centre point.
+/// Some shell/desktop transitions can re-order topmost windows while our
+/// WS_EX_TOPMOST style remains set; the strip window is then visible but
+/// completely covered by Shell_TrayWnd.
+fn taskbar_occludes_strip(hwnd: HWND, taskbar: HWND) -> bool {
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 || rect.right <= rect.left || rect.bottom <= rect.top
+        {
+            return false;
+        }
+        let point = POINT {
+            x: rect.left + (rect.right - rect.left) / 2,
+            y: rect.top + (rect.bottom - rect.top) / 2,
+        };
+        let top = WindowFromPoint(point);
+        !top.is_null() && GetAncestor(top, GA_ROOT) == taskbar
+    }
+}
+
+fn raise_strip_above_taskbar(hwnd: HWND) -> bool {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) != 0
+    }
 }
 
 fn taskbar_room_ok(x: i32, width: i32, taskbar_left: i32, taskbar_right: i32) -> bool {

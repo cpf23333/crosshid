@@ -88,7 +88,8 @@
       比阈值高 >10pp 或充电后重新武装；缺失/休眠不重复触发；触发写 WARN `battery alert:`，可选 `MessageBeep` 声音（默认关）；
       每设备可改阈值/禁用提醒。**满电通知已加（2026-12-28）**：`full_charge_alert=true` 默认开；同一充电周期需先看到充电中
       低于 100%，首次到 100% 写 `battery alert: full ...`（可选同一声音）；已在 100% 开始充电不触发、未拔电不重复、换周期重置。
-      未做：Windows Toast、全屏静默。
+      **全屏静默首版（2026-12-28）**：`quiet_fullscreen=true` 时用 `SHQueryUserNotificationState` 判定全屏/忙碌/演示/静默/锁屏，
+      事件暂存（去重）不写日志不响铃，状态恢复后补写日志并最多响一次。未做：Windows Toast。
 - [x] **一键诊断报告（2026-12-28 首版）**：设置页「生成诊断报告」调用 `taskbar.diagnostics`，写 `%APPDATA%\crosshid\diagnostics.txt`
       并打开 Notepad；含 app/OS/arch、data_dir、taskbar.toml、设备包列表/能力/当前值、taskbar.log 最近 32 KiB。
       未做：HID 接口/集合枚举与自动脱敏（报告含本地路径注意复查），无自动上传。

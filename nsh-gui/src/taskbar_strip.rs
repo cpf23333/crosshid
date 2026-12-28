@@ -35,6 +35,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows_sys::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
     EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
@@ -135,6 +139,8 @@ pub struct TaskbarConfig {
     pub low_battery_followups: bool,
     /// Notify once when a charging device is seen reaching 100%.
     pub full_charge_alert: bool,
+    /// Defer alert logs/sound while Windows reports a quiet/full-screen state.
+    pub quiet_fullscreen: bool,
     /// Record local battery history (30-day JSON) for hover time-left estimates.
     pub history_enabled: bool,
     #[serde(default)]
@@ -177,6 +183,7 @@ impl Default for TaskbarConfig {
             low_battery_sound: false,
             low_battery_followups: true,
             full_charge_alert: true,
+            quiet_fullscreen: true,
             history_enabled: true,
             device_overrides: BTreeMap::new(),
             icons: BTreeMap::new(),
@@ -469,6 +476,7 @@ struct Ui {
     config: TaskbarConfig,
     last_known: BTreeMap<String, LastKnown>,
     alert_states: BTreeMap<String, BatteryAlertState>,
+    pending_alerts: Vec<BatteryAlertEvent>,
     history: crate::battery_history::HistoryStore,
     history_loaded: bool,
     diag: Diag,
@@ -1861,6 +1869,53 @@ fn evaluate_battery_alerts(
     events
 }
 
+fn notification_state_is_quiet(state: i32) -> bool {
+    matches!(
+        state,
+        QUNS_NOT_PRESENT
+            | QUNS_BUSY
+            | QUNS_RUNNING_D3D_FULL_SCREEN
+            | QUNS_PRESENTATION_MODE
+            | QUNS_QUIET_TIME
+    )
+}
+
+fn fullscreen_quiet_now() -> bool {
+    unsafe {
+        let mut state = 0;
+        if SHQueryUserNotificationState(&mut state) >= 0 {
+            notification_state_is_quiet(state)
+        } else {
+            false
+        }
+    }
+}
+
+/// Keep alert events pending while Windows is in a full-screen / quiet state;
+/// once quiet ends, return the pending events plus any new ones exactly once.
+fn emit_or_defer_alerts(
+    pending: &mut Vec<BatteryAlertEvent>,
+    events: Vec<BatteryAlertEvent>,
+    quiet: bool,
+) -> Vec<BatteryAlertEvent> {
+    if quiet {
+        for event in events {
+            if !pending.contains(&event) {
+                pending.push(event);
+            }
+        }
+        Vec::new()
+    } else {
+        let mut out = std::mem::take(pending);
+        for event in events {
+            if !out.contains(&event) {
+                out.push(event);
+            }
+        }
+        out
+    }
+}
+
 fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chip>) {
     let mut ui = ctx.ui.lock().unwrap();
     ui.config = cfg.clone();
@@ -1887,6 +1942,8 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
             .map(|c| c.pack.clone())
             .collect();
         let events = evaluate_battery_alerts(&devices, &cfg, &mut ui.alert_states, &charging);
+        let quiet = cfg.quiet_fullscreen && fullscreen_quiet_now();
+        let events = emit_or_defer_alerts(&mut ui.pending_alerts, events, quiet);
         for event in &events {
             log_line(
                 "WARN",
@@ -2613,6 +2670,7 @@ mod tests {
         assert!(!cfg.low_battery_sound);
         assert!(cfg.low_battery_followups);
         assert!(cfg.full_charge_alert);
+        assert!(cfg.quiet_fullscreen);
         assert!(cfg.history_enabled);
         assert!(cfg.icons.is_empty());
     }
@@ -2929,6 +2987,41 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn quiet_notification_states_defer_and_then_flush_alerts_once() {
+        for state in [
+            QUNS_NOT_PRESENT,
+            QUNS_BUSY,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            QUNS_PRESENTATION_MODE,
+            QUNS_QUIET_TIME,
+        ] {
+            assert!(notification_state_is_quiet(state), "state={state}");
+        }
+        for state in [0, 5, 7, 99] {
+            assert!(!notification_state_is_quiet(state), "state={state}");
+        }
+        let event = |pct| BatteryAlertEvent {
+            pack: "p".into(),
+            name: "P".into(),
+            kind: "low",
+            pct,
+        };
+        let mut pending = Vec::new();
+        assert!(emit_or_defer_alerts(&mut pending, vec![event(20)], true).is_empty());
+        assert!(emit_or_defer_alerts(&mut pending, vec![event(20)], true).is_empty());
+        assert!(emit_or_defer_alerts(&mut pending, vec![event(10)], true).is_empty());
+        assert_eq!(
+            pending.len(),
+            2,
+            "duplicate pending event is not added twice"
+        );
+        let flushed = emit_or_defer_alerts(&mut pending, vec![event(10)], false);
+        assert_eq!(flushed.len(), 2);
+        assert!(pending.is_empty());
+        assert!(emit_or_defer_alerts(&mut pending, Vec::new(), false).is_empty());
     }
 
     #[test]

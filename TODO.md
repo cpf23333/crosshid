@@ -20,12 +20,17 @@
 - [x] **补齐离线自动化测试**（2026-12-28）：`TaskbarConfig` 默认值 / 归一化 / 背景别名 / 字体家族、
       DPI / 字号换算（96/120/144/192）与 32px 双行/三行/大字号 clamp、图标优先级（custom 缺失回退）、
       四种对齐边界的 GDI 布局、零/单/多设备可见性与命中、看门狗时机、日志 512 KiB 轮转；
-      `cargo test --bin crosshid-nsh` 16 个测试全绿。
+      `cargo test --bin crosshid-nsh` 17 个测试全绿（含下方看门狗失败注入）。
 - [x] **任务栏诊断日志与看门狗**（2026-12-28）：`%APPDATA%\crosshid\taskbar.log` 状态变化日志、
       `UpdateLayeredWindow` / `GetPixel` / `SetWindowPos` 失败记录、3 秒无成功渲染触发 hide/show + 重绘、
       5 秒冷却；已用真实 release 冒烟（当前设备休眠时记录 started + hidden:no-battery，无刷新/渲染错误）。
-- [ ] **验证任务栏重建状态切换**：需要在本地交互性桌面验证 Explorer 重启、任务栏重建、显示/隐藏切换；
-      无电量/单设备/多设备已由纯状态测试覆盖，仍需真实设备唤醒后的显示日志复核。
+- [x] **看门狗失败注入恢复实测（离线，2026-12-28）**：测试内仅允许 `#[cfg(test)]` 注入
+      `UpdateLayeredWindow` 一次失败；在真实离屏 layered HWND 上调用渲染，确认连续失败计数=1 后
+      `watchdog_tick` 触发一次恢复（hide/show + SetWindowPos + 立即重绘），第二次渲染成功、
+      failures 归零、`last_render_ok_ms` 刷新、`watchdog_recoveries=1`；`ui.shown` 留给下一 refresh tick。
+- [ ] **验证任务栏重建状态切换（需本地交互桌面）**：Explorer 重启、任务栏重建、显示/隐藏切换。
+- [ ] **真实设备唤醒后复核显示日志**：确认 `taskbar.log` 出现 `strip shown ...` 与
+      `first layered frame rendered ...`。
 - [ ] **评估可选字体渲染升级**：DirectWrite / Direct2D 实验版，与现有 GDI ClearType alpha 方案对比后决定。
 - [ ] **安装包实际安装冒烟**（改动本机环境，需用户明确授权）：安装 / 启动 / 托盘 / 任务栏窗口 /
       数据目录；确认发布目录没有 `devices/` 副本。

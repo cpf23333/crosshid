@@ -13,6 +13,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -49,6 +52,24 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WATCHDOG_STALE_MS: u64 = 3_000;
 const WATCHDOG_COOLDOWN_MS: u64 = 5_000;
 const ERROR_LOG_INTERVAL_MS: u64 = 5_000;
+
+#[cfg(test)]
+static TEST_RENDER_FAILURE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-only failure injection for the layered-window call. Production builds
+/// compile this to a constant false and have no test hook.
+fn take_forced_render_failure() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RENDER_FAILURE_CALLS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -1197,19 +1218,28 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let ok = UpdateLayeredWindow(
-            hwnd,
-            screen,
-            std::ptr::null(),
-            &size,
-            mem,
-            &src,
-            0,
-            &blend,
-            ULW_ALPHA,
-        );
+        let injected = take_forced_render_failure();
+        let ok = if injected {
+            0
+        } else {
+            UpdateLayeredWindow(
+                hwnd,
+                screen,
+                std::ptr::null(),
+                &size,
+                mem,
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            )
+        };
         let err = if ok == 0 {
-            windows_sys::Win32::Foundation::GetLastError()
+            if injected {
+                5 // ERROR_ACCESS_DENIED, synthetic test-injection error
+            } else {
+                windows_sys::Win32::Foundation::GetLastError()
+            }
         } else {
             0
         };
@@ -2233,6 +2263,90 @@ mod tests {
         }
         assert_eq!(chip_at(&ui, &point(0, 0)), None);
         assert_eq!(chip_at(&ui, &point(10_000, 10_000)), None);
+    }
+
+    #[test]
+    fn watchdog_recovers_after_injected_layered_render_failure() {
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let class_name = wide(&format!("CrossHidTaskbarTest{}", std::process::id()));
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: module,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                wide("CrossHid watchdog test strip").as_ptr(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                80,
+                32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                module,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            let cfg = TaskbarConfig {
+                background: "none".into(),
+                ..Default::default()
+            };
+            let chips = sample_chips();
+            let (chips, width) = layout_chips(&chips[..1], &cfg, 12, 32);
+            let ctx = Arc::new(Ctx {
+                state: crate::taskbar_test_state(),
+                ui: Mutex::new(Ui {
+                    hwnd,
+                    chips,
+                    width,
+                    height: 32,
+                    font_px: 12,
+                    x: -32000,
+                    y: -32000,
+                    fg: rgb(31, 31, 31),
+                    bg: rgb(243, 243, 243),
+                    transparent: true,
+                    shown: true,
+                    config: cfg,
+                    ..Default::default()
+                }),
+            });
+
+            // Force exactly one UpdateLayeredWindow failure, then let the
+            // watchdog's own repaint succeed on the real offscreen HWND.
+            TEST_RENDER_FAILURE_CALLS.store(1, Ordering::SeqCst);
+            render_layered_strip(hwnd, &ctx);
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert_eq!(ui.diag.consecutive_render_failures, 1);
+                assert_eq!(ui.diag.render_fail_total, 1);
+                assert_eq!(ui.diag.render_ok_total, 0);
+                assert_eq!(ui.diag.last_render_ok_ms, 0);
+            }
+            watchdog_tick(hwnd, &ctx);
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert_eq!(ui.diag.watchdog_recoveries, 1);
+                assert_eq!(ui.diag.consecutive_render_failures, 0);
+                assert_eq!(ui.diag.render_fail_total, 1);
+                assert!(ui.diag.render_ok_total >= 1);
+                assert!(ui.diag.last_render_ok_ms > 0);
+                // The watchdog leaves SW_SHOWWINDOW to the next refresh tick.
+                assert!(!ui.shown);
+            }
+            // No second recovery while ui.shown is false.
+            watchdog_tick(hwnd, &ctx);
+            assert_eq!(ctx.ui.lock().unwrap().diag.watchdog_recoveries, 1);
+
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]

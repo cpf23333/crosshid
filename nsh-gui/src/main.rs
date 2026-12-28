@@ -75,6 +75,22 @@ impl State {
     }
 }
 
+#[cfg(test)]
+fn taskbar_test_state() -> Arc<State> {
+    Arc::new(State {
+        packs: Arc::new(Mutex::new(Vec::new())),
+        values: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        appviews_started: Arc::new(AtomicBool::new(false)),
+        appview_hwnds: Arc::new(Mutex::new(Vec::new())),
+        appview_visible: Arc::new(AtomicBool::new(false)),
+        appview_click_through: Arc::new(AtomicBool::new(false)),
+        chdl_started: Arc::new(AtomicBool::new(false)),
+        chdl_visible: Arc::new(AtomicBool::new(false)),
+        chdl_hwnd: Arc::new(Mutex::new(None)),
+        device_session: Arc::new(Mutex::new(None)),
+    })
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct PackInfo {

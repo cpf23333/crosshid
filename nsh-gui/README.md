@@ -9,8 +9,9 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 [cpf23333/crosshid-devices](https://github.com/cpf23333/crosshid-devices)。
 开发时 clone 到 `..\crosshid-devices`，再运行 `pwsh tools\sync-devices.ps1 -DataDir "$env:APPDATA\crosshid"`
 把设备包构建到数据目录的 `devices/`；安装版也读取同一数据目录，不携带设备包副本。
-当前雷柏设备包实测为本机 **VT9 PRO V2**（接收器 `24AE:14A9`）；VT9 PRO 一代（旧接收器 `24AE:1601`）尚未验证，
-当前设备包只匹配 V2 的 PID；若需支持一代应先在设备库侧抓包验证并新增/适配变体包。
+当前雷柏设备包在本机实测为 **VT9 PRO V2**（当前通过接收器 `24AE:14A9` 接入）；社区资料也把 `24AE:14A9` 指向 V2，
+但不是官方排他保证（接收器/固件/有线连接都可能改变 PID）。VT9 PRO 一代和其他变体尚未验证；
+当前设备包只匹配已实测的 `0x14A9`；若需支持其他变体应先在设备库侧抓包验证并新增/适配变体包。
 
 ## 当前状态快照（2026-12-28）
 

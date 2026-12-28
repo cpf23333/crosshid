@@ -28,8 +28,9 @@ pwsh tools\sync-devices.ps1 -DataDir "$env:APPDATA\crosshid"
 ```
 
 `tools\sync-devices.ps1` 会把设备库编译到 `<数据目录>\devices`；运行 GUI 时也要使用同一个数据目录
-（默认 `%APPDATA%\crosshid`）。当前雷柏设备包实测为 **VT9 PRO V2**（接收器 `24AE:14A9`），
-VT9 PRO 一代和其他变体尚未验证，不能直接套用 V2 设备包。
+（默认 `%APPDATA%\crosshid`）。当前雷柏设备包在本机实测为 **VT9 PRO V2**（当前通过接收器 `24AE:14A9` 接入）；
+社区资料也把 `24AE:14A9` 指向 VT9 PRO V2，但不是厂商官方排他保证。VT9 PRO 一代和其他变体尚未验证，
+不能直接套用 V2 设备包。
 
 ---
 

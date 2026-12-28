@@ -28,6 +28,10 @@
       `UpdateLayeredWindow` 一次失败；在真实离屏 layered HWND 上调用渲染，确认连续失败计数=1 后
       `watchdog_tick` 触发一次恢复（hide/show + SetWindowPos + 立即重绘），第二次渲染成功、
       failures 归零、`last_render_ok_ms` 刷新、`watchdog_recoveries=1`；`ui.shown` 留给下一 refresh tick。
+- [x] **外部心跳看门狗（2026-12-28）**：独立线程 `crosshid-taskbar-watchdog` 每秒读
+      `TASKBAR_HEARTBEAT_MS`（`WM_TIMER` 更新）；>5 秒无心跳记 WARN（30 秒冷却）并
+      `PostMessageW(WM_TIMER)` 尝试唤醒丢失的定时器，恢复后记 INFO；纯状态机测试验证
+      warn/冷却/再次 warn/Recovered。不阻塞 UI 锁。
 - [x] **假设备完整显示链路集成测试**（2026-12-28）：最小假 `DevicePack` + 假 values 的
       `collect_devices_with`（无值、单设备、多设备、排序、上限、单位非 `%`、断开过滤）；
       测试用离屏 layered HWND 走 `refresh_with_devices` → 无电量隐藏 → 单设备 shown/首帧日志 →

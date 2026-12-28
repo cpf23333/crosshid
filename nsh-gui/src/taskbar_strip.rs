@@ -10,11 +10,12 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -37,11 +38,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
     EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -52,6 +53,12 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WATCHDOG_STALE_MS: u64 = 3_000;
 const WATCHDOG_COOLDOWN_MS: u64 = 5_000;
 const ERROR_LOG_INTERVAL_MS: u64 = 5_000;
+const HEARTBEAT_STALE_MS: u64 = 5_000;
+const HEARTBEAT_WARN_COOLDOWN_MS: u64 = 30_000;
+
+static TASKBAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static EXTERNAL_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 static TEST_RENDER_FAILURE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1747,12 +1754,87 @@ fn watchdog_tick(hwnd: HWND, ctx: &Arc<Ctx>) {
     paint_strip(hwnd, ctx);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeartbeatAction {
+    None,
+    Warn { stale_ms: u64 },
+    Recovered { downtime_ms: u64 },
+}
+
+fn heartbeat_action(now: u64, heartbeat: u64, last_warn: u64) -> HeartbeatAction {
+    if heartbeat == 0 {
+        return HeartbeatAction::None;
+    }
+    let age = now.saturating_sub(heartbeat);
+    if age >= HEARTBEAT_STALE_MS {
+        if last_warn == 0 || now.saturating_sub(last_warn) >= HEARTBEAT_WARN_COOLDOWN_MS {
+            HeartbeatAction::Warn { stale_ms: age }
+        } else {
+            HeartbeatAction::None
+        }
+    } else if last_warn != 0 {
+        HeartbeatAction::Recovered {
+            downtime_ms: now.saturating_sub(last_warn),
+        }
+    } else {
+        HeartbeatAction::None
+    }
+}
+
+/// Independent monitor thread. The same-thread watchdog above cannot run if
+/// the taskbar message loop stalls; this thread only reads atomics, logs a
+/// stale heartbeat, and posts WM_TIMER in case the timer notification was lost.
+/// It never blocks on the taskbar UI mutex.
+fn start_external_watchdog() {
+    if EXTERNAL_WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("crosshid-taskbar-watchdog".into())
+        .spawn(move || {
+            let mut last_warn = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = now_ms();
+                let heartbeat = TASKBAR_HEARTBEAT_MS.load(Ordering::Relaxed);
+                match heartbeat_action(now, heartbeat, last_warn) {
+                    HeartbeatAction::None => {}
+                    HeartbeatAction::Warn { stale_ms } => {
+                        last_warn = now;
+                        let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+                        log_line(
+                            "WARN",
+                            &format!(
+                                "external watchdog: taskbar heartbeat stale for {stale_ms}ms (last={heartbeat}); posting WM_TIMER hwnd={hwnd:p}"
+                            ),
+                        );
+                        if !hwnd.is_null() {
+                            unsafe {
+                                PostMessageW(hwnd, WM_TIMER, 0, 0);
+                            }
+                        }
+                    }
+                    HeartbeatAction::Recovered { downtime_ms } => {
+                        last_warn = 0;
+                        log_line(
+                            "INFO",
+                            &format!(
+                                "external watchdog: taskbar heartbeat recovered after {downtime_ms}ms (heartbeat={heartbeat})"
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+}
+
 extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(ctx) = CTX.get() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
         WM_TIMER => {
+            TASKBAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
             refresh(ctx);
             // Also paint directly on the tick: a freshly shown layered window
             // could otherwise stay visually blank until the next invalidation
@@ -1853,6 +1935,7 @@ pub fn start(state: Arc<crate::State>) {
                 "INFO",
                 &format!("taskbar thread started; log={}", log_path().display()),
             );
+            TASKBAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
             let module = GetModuleHandleW(std::ptr::null());
             let cls = wide("CrossHidTaskbarStrip");
             let tip_cls = wide("CrossHidTaskbarTip");
@@ -1904,6 +1987,7 @@ pub fn start(state: Arc<crate::State>) {
             if hwnd.is_null() || tip.is_null() {
                 return;
             }
+            TASKBAR_HWND.store(hwnd as isize, Ordering::Relaxed);
             {
                 let mut ui = ctx.ui.lock().unwrap();
                 ui.hwnd = hwnd;
@@ -1918,8 +2002,11 @@ pub fn start(state: Arc<crate::State>) {
             }
             DestroyWindow(hwnd);
             DestroyWindow(tip);
+            TASKBAR_HWND.store(0, Ordering::Relaxed);
+            TASKBAR_HEARTBEAT_MS.store(0, Ordering::Relaxed);
             log_line("INFO", "taskbar thread exited");
         });
+    start_external_watchdog();
 }
 
 #[cfg(test)]
@@ -2389,6 +2476,38 @@ unit = "{unit}"
         assert!(watchdog_due(11_000, 6_000, 6_000, true));
         assert!(watchdog_due(10_000, 7_000, 0, true));
         assert!(!watchdog_due(10_000, 7_001, 0, true));
+    }
+
+    #[test]
+    fn external_heartbeat_warns_cools_down_and_reports_recovery() {
+        let now = 1_000_000u64;
+        assert_eq!(heartbeat_action(now, 0, 0), HeartbeatAction::None);
+        assert_eq!(heartbeat_action(now, now - 999, 0), HeartbeatAction::None);
+        assert_eq!(
+            heartbeat_action(now, now - HEARTBEAT_STALE_MS, 0),
+            HeartbeatAction::Warn {
+                stale_ms: HEARTBEAT_STALE_MS
+            }
+        );
+        // Already warned 10s ago: stay quiet during the 30s cooldown.
+        assert_eq!(
+            heartbeat_action(now, now - HEARTBEAT_STALE_MS, now - 10_000),
+            HeartbeatAction::None
+        );
+        // Cooldown elapsed: warn again.
+        assert_eq!(
+            heartbeat_action(now, now - HEARTBEAT_STALE_MS, now - 30_000),
+            HeartbeatAction::Warn {
+                stale_ms: HEARTBEAT_STALE_MS
+            }
+        );
+        // Fresh heartbeat after a warning reports recovery and resets.
+        assert_eq!(
+            heartbeat_action(now, now - 1_000, now - 10_000),
+            HeartbeatAction::Recovered {
+                downtime_ms: 10_000
+            }
+        );
     }
 
     #[test]

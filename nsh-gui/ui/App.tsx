@@ -871,6 +871,15 @@ function App() {
     }
   }
 
+  async function openTaskbarDiagnostics() {
+    try {
+      const r: any = await host.call("taskbar.diagnostics");
+      taskbarMsg.set(r?.opened ? "诊断报告已生成并打开: " + (r?.path || "") : "诊断报告已生成: " + (r?.path || ""));
+    } catch (e: any) {
+      taskbarMsg.set("生成诊断报告失败: " + (e.message || e));
+    }
+  }
+
   async function loadInstalledFonts() {
     if (fontsLoading()) return;
     fontsLoading.set(true);
@@ -961,6 +970,29 @@ function App() {
     const icons = { ...(cfg.icons || {}) };
     icons[packId] = { ...iconOverrideFor(packId), ...patch };
     taskbarConfig.set({ ...cfg, icons });
+    taskbarSaveSeq++;
+    if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
+    taskbarSaveTimer = setTimeout(() => {
+      taskbarSaveTimer = null;
+      saveTaskbarConfig();
+    }, 150);
+  }
+
+  function deviceOverrideFor(packId: string) {
+    return (taskbarConfig()?.device_overrides || {})[packId] || {
+      hidden: false,
+      name: "",
+      alert_threshold: null,
+      alerts_disabled: false,
+    };
+  }
+
+  function setDeviceOverride(packId: string, patch: any) {
+    const cfg = taskbarConfig();
+    if (!cfg) return;
+    const overrides = { ...(cfg.device_overrides || {}) };
+    overrides[packId] = { ...deviceOverrideFor(packId), ...patch };
+    taskbarConfig.set({ ...cfg, device_overrides: overrides });
     taskbarSaveSeq++;
     if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
     taskbarSaveTimer = setTimeout(() => {
@@ -1500,11 +1532,99 @@ function App() {
                       DirectWrite 实验路径失败会自动回退 GDI；需点保存任务栏设置生效。
                     </Text>
                   </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>休眠/无新读数</Text>
+                    {[
+                      [true, "保留上次电量并变淡"],
+                      [false, "保留但正常亮度"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().dim_sleeping ?? true) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().dim_sleeping ?? true) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("dim_sleeping", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().dim_sleeping ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>保留(秒)</Text>
+                    <Input
+                      class="w-20 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                      value={String(taskbarConfig().stale_grace_secs ?? 300)}
+                      onChange={(e: any) => taskbarNumberField("stale_grace_secs", e.value)}
+                    />
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      0=立即隐藏，默认 300 秒（最长 3600）；悬浮显示上次读数距今多久。
+                    </Text>
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>低电量提醒</Text>
+                    {[
+                      [true, "开启"],
+                      [false, "关闭"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().low_battery_alert ?? true) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().low_battery_alert ?? true) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("low_battery_alert", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_alert ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>阈值(%)</Text>
+                    <Input
+                      class="w-16 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                      value={String(taskbarConfig().low_battery_threshold ?? 20)}
+                      onChange={(e: any) => taskbarNumberField("low_battery_threshold", e.value)}
+                    />
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>10%/5% 跟催</Text>
+                    {[
+                      [true, "开"],
+                      [false, "关"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().low_battery_followups ?? true) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().low_battery_followups ?? true) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("low_battery_followups", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_followups ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>声音</Text>
+                    {[
+                      [true, "开"],
+                      [false, "关"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().low_battery_sound ?? false) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().low_battery_sound ?? false) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("low_battery_sound", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_sound ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      仅新鲜 0–100% 读数触发；一次放电一次，比阈值高 10 以上或充电后重新武装；阈值 5–40%，默认 20；触发写 taskbar.log，声音默认关。
+                    </Text>
+                  </View>
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                    设备图标：在左侧设备卡片的「图标…」中按设备单独配置。
+                    设备图标：在左侧设备卡片的「图标…」中按设备单独配置；优先显示当前读数，无新读数时在保留时间内显示上次电量。
                   </Text>
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                    只显示已连接且能读到电量的设备；悬浮显示详情，双击设备打开主窗口并选中。
+                    悬浮显示详情，双击设备打开主窗口并选中。
                   </Text>
                   <View class="flex-row items-center gap-2">
                     <View
@@ -1527,6 +1647,13 @@ function App() {
                       onPress={() => openTaskbarLog()}
                     >
                       <Text class="text-xs" style={{ color: "#c7cdd6" }}>打开任务栏日志</Text>
+                    </View>
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
+                      onPress={() => openTaskbarDiagnostics()}
+                    >
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>生成诊断报告</Text>
                     </View>
                     {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
                   </View>
@@ -1846,7 +1973,7 @@ function App() {
           >
             <View class="flex-row items-center justify-between">
               <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>
-                任务栏图标 · {iconEditorDevice() ? iconEditorDevice().name : iconEditorPack()}
+                任务栏设备设置 · {iconEditorDevice() ? iconEditorDevice().name : iconEditorPack()}
               </Text>
               <View
                 class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
@@ -1900,6 +2027,67 @@ function App() {
                     当前图片：{iconOverrideFor(iconEditorPack()).path}
                   </Text>
                 ) : null}
+                <View class="rounded-lg border p-2 gap-2" style={{ borderColor: "#2a2f37" }}>
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏显示与提醒（自动保存）</Text>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>名称</Text>
+                    <Input
+                      class="w-64 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#14161a", color: "#e6e8ec" }}
+                      value={String(deviceOverrideFor(iconEditorPack()).name || "")}
+                      onChange={(e: any) => setDeviceOverride(iconEditorPack(), { name: e.value })}
+                    />
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>留空使用设备包名称（最多 40 字）</Text>
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    {[
+                      [false, "任务栏显示"],
+                      [true, "任务栏隐藏"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (deviceOverrideFor(iconEditorPack()).hidden ?? false) === value ? accent() : "#3a414c",
+                          backgroundColor: (deviceOverrideFor(iconEditorPack()).hidden ?? false) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => setDeviceOverride(iconEditorPack(), { hidden: value })}
+                      >
+                        <Text class="text-xs" style={{ color: (deviceOverrideFor(iconEditorPack()).hidden ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>提醒阈值(%)</Text>
+                    <Input
+                      class="w-16 h-8 rounded-md px-2"
+                      style={{ backgroundColor: "#14161a", color: "#e6e8ec" }}
+                      value={String(deviceOverrideFor(iconEditorPack()).alert_threshold ?? "")}
+                      onChange={(e: any) => {
+                        const raw = String(e.value ?? "").trim();
+                        if (raw === "") {
+                          setDeviceOverride(iconEditorPack(), { alert_threshold: null });
+                        } else {
+                          const n = Number(raw);
+                          if (Number.isFinite(n)) setDeviceOverride(iconEditorPack(), { alert_threshold: Math.trunc(n) });
+                        }
+                      }}
+                    />
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>留空跟随全局</Text>
+                    {[
+                      [false, "允许提醒"],
+                      [true, "禁用提醒"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (deviceOverrideFor(iconEditorPack()).alerts_disabled ?? false) === value ? accent() : "#3a414c",
+                          backgroundColor: (deviceOverrideFor(iconEditorPack()).alerts_disabled ?? false) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => setDeviceOverride(iconEditorPack(), { alerts_disabled: value })}
+                      >
+                        <Text class="text-xs" style={{ color: (deviceOverrideFor(iconEditorPack()).alerts_disabled ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
                 {taskbarMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarMsg()}</Text> : null}
               </View>
             ) : (

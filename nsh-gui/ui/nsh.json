@@ -50,6 +50,7 @@
       "taskbar.iconPreview",
       "taskbar.fonts",
       "taskbar.openLog",
+      "taskbar.diagnostics",
       "app.restart"
     ]
   }

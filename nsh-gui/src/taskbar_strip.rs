@@ -6,7 +6,7 @@
 //! app-overlay window is involved. Explorer/taskbar reflow is handled by
 //! re-discovering the taskbar on every refresh.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +26,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetPixel, GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGFONTW,
     LOGPIXELSY, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
@@ -78,6 +79,20 @@ fn take_forced_render_failure() -> bool {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeviceOverride {
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub name: String,
+    /// None = follow the global threshold; Some(5..=40) overrides it.
+    #[serde(default)]
+    pub alert_threshold: Option<i32>,
+    /// Per-device notification mute (does not hide the strip item).
+    #[serde(default)]
+    pub alerts_disabled: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskbarConfig {
@@ -106,6 +121,20 @@ pub struct TaskbarConfig {
     pub value_align: String,
     /// optional extra px between the name block and the battery value
     pub item_gap: i32,
+    /// Draw a last-known value dimmed when the device has no fresh reading.
+    pub dim_sleeping: bool,
+    /// Keep last-known values for this many seconds (0 = hide immediately).
+    pub stale_grace_secs: u32,
+    /// Enable low-battery alerts (log + optional sound) once per discharge.
+    pub low_battery_alert: bool,
+    /// Alert threshold in percent (5-40).
+    pub low_battery_threshold: i32,
+    /// Also beep when a low-battery alert fires.
+    pub low_battery_sound: bool,
+    /// Follow the first alert with reminders at 10% and 5%.
+    pub low_battery_followups: bool,
+    #[serde(default)]
+    pub device_overrides: BTreeMap<String, DeviceOverride>,
     pub icons: BTreeMap<String, IconOverride>,
 }
 
@@ -137,6 +166,13 @@ impl Default for TaskbarConfig {
             name_align: "left".into(),
             value_align: "left".into(),
             item_gap: 6,
+            dim_sleeping: true,
+            stale_grace_secs: 300,
+            low_battery_alert: true,
+            low_battery_threshold: 20,
+            low_battery_sound: false,
+            low_battery_followups: true,
+            device_overrides: BTreeMap::new(),
             icons: BTreeMap::new(),
         }
     }
@@ -192,6 +228,15 @@ impl TaskbarConfig {
             self.value_align = "left".into();
         }
         self.item_gap = self.item_gap.clamp(0, 80);
+        self.stale_grace_secs = self.stale_grace_secs.min(3600);
+        self.low_battery_threshold = self.low_battery_threshold.clamp(5, 40);
+        self.device_overrides.retain(|id, _| !id.trim().is_empty());
+        for ov in self.device_overrides.values_mut() {
+            ov.name = ov.name.trim().chars().take(40).collect();
+            if let Some(threshold) = ov.alert_threshold {
+                ov.alert_threshold = Some(threshold.clamp(5, 40));
+            }
+        }
         for icon in self.icons.values_mut() {
             if icon.mode != "custom" && !crosshid::pack::valid_device_type(&icon.mode) {
                 icon.mode = "auto".into();
@@ -346,6 +391,14 @@ struct Chip {
     name: String,
     short: String,
     pct: i64,
+    /// True when this is a retained last-known value, not a fresh reading.
+    stale: bool,
+    /// Age of the retained reading when stale.
+    age_secs: u64,
+    /// Fresh reading at or below the configured low-battery threshold.
+    low: bool,
+    /// Fresh charging state reported by a generic `unit = "charge"` listen capability.
+    charging: bool,
     icon: IconSource,
     x: i32,
     y: i32,
@@ -365,6 +418,12 @@ enum IconSource {
 struct Ctx {
     state: Arc<crate::State>,
     ui: Mutex<Ui>,
+}
+
+#[derive(Clone)]
+struct LastKnown {
+    chip: Chip,
+    seen_ms: u64,
 }
 
 #[derive(Default)]
@@ -395,13 +454,41 @@ struct Ui {
     bg: COLORREF,
     hover_bg: COLORREF,
     fg: COLORREF,
+    dim_fg: COLORREF,
     transparent: bool,
     shown: bool,
     tip_text: String,
     tip_w: i32,
     tip_h: i32,
     config: TaskbarConfig,
+    last_known: BTreeMap<String, LastKnown>,
+    alert_states: BTreeMap<String, BatteryAlertState>,
     diag: Diag,
+}
+
+#[derive(Clone, Debug)]
+struct BatteryAlertState {
+    armed: bool,
+    fired_10: bool,
+    fired_5: bool,
+}
+
+impl Default for BatteryAlertState {
+    fn default() -> Self {
+        Self {
+            armed: true,
+            fired_10: false,
+            fired_5: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatteryAlertEvent {
+    pack: String,
+    name: String,
+    kind: &'static str,
+    pct: i64,
 }
 
 // HWNDs are only touched on the strip's own window thread; the Arc is shared
@@ -543,7 +630,11 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 fn value_text(chip: &Chip) -> String {
-    format!("{}%", chip.pct)
+    if chip.charging {
+        format!("{}% ⚡", chip.pct)
+    } else {
+        format!("{}%", chip.pct)
+    }
 }
 
 fn parse_hex_color(raw: &str) -> Option<COLORREF> {
@@ -955,11 +1046,29 @@ fn collect_devices_with(
             continue;
         }
         let id = pack.pack.id.clone();
-        let short = if model.trim().is_empty() {
+        let ov = cfg.device_overrides.get(&id);
+        if ov.is_some_and(|o| o.hidden) {
+            continue;
+        }
+        let mut name = name;
+        let mut short = if model.trim().is_empty() {
             name.clone()
         } else {
             model.clone()
         };
+        if let Some(custom) = ov.map(|o| o.name.trim()).filter(|s| !s.is_empty()) {
+            name = custom.to_string();
+            short = custom.to_string();
+        }
+        let charging = pack.capabilities.iter().find_map(|(key, cap)| {
+            if cap.kind == "listen"
+                && cap.field.as_ref().and_then(|f| f.unit.as_deref()) == Some("charge")
+            {
+                values.get(&format!("{id}:{key}")).copied()
+            } else {
+                None
+            }
+        }) == Some(2);
         for (key, cap) in &pack.capabilities {
             if cap.kind != "listen"
                 || cap.field.as_ref().and_then(|f| f.unit.as_deref()) != Some("%")
@@ -973,6 +1082,10 @@ fn collect_devices_with(
                     name: name.clone(),
                     short: short.clone(),
                     pct,
+                    stale: false,
+                    age_secs: 0,
+                    low: false,
+                    charging,
                     icon,
                     x: 0,
                     y: 0,
@@ -1027,6 +1140,7 @@ fn fill_buffer_rect(buf: &mut [u8], w: i32, h: i32, rect: (i32, i32, i32, i32), 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text_mask(
     buf: &mut [u8],
     w: i32,
@@ -1035,6 +1149,7 @@ fn draw_text_mask(
     font_px: i32,
     font_family: &str,
     fg: COLORREF,
+    dim_fg: COLORREF,
 ) {
     unsafe {
         let bmi = BITMAPINFO {
@@ -1105,17 +1220,23 @@ fn draw_text_mask(
             );
         }
         let mask = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-        let fr = (fg & 0xff) as u8;
-        let fg_g = ((fg >> 8) & 0xff) as u8;
-        let fb = ((fg >> 16) & 0xff) as u8;
-        for i in 0..(w * h) as usize {
-            let off = i * 4;
-            // GDI ClearType writes subpixel RGB coverage. Recover luminance
-            // alpha the same way TrafficMonitor's GDI path does.
-            let sum = mask[off] as u32 + mask[off + 1] as u32 + mask[off + 2] as u32;
-            let coverage = ((sum as f32) * 0.334).min(255.0) as u32;
-            if coverage > 0 {
-                blend_pixel_over(buf, off, fr, fg_g, fb, coverage);
+        for chip in chips {
+            let color = if chip.stale { dim_fg } else { fg };
+            let fr = (color & 0xff) as u8;
+            let fg_g = ((color >> 8) & 0xff) as u8;
+            let fb = ((color >> 16) & 0xff) as u8;
+            for yy in chip.y.max(0)..(chip.y + chip.h).min(h) {
+                for xx in chip.x.max(0)..(chip.x + chip.w).min(w) {
+                    let off = ((yy * w + xx) * 4) as usize;
+                    // GDI ClearType writes subpixel RGB coverage. Recover
+                    // luminance alpha the same way TrafficMonitor's GDI path
+                    // does, but per chip so stale text can be dimmed.
+                    let sum = mask[off] as u32 + mask[off + 1] as u32 + mask[off + 2] as u32;
+                    let coverage = ((sum as f32) * 0.334).min(255.0) as u32;
+                    if coverage > 0 {
+                        blend_pixel_over(buf, off, fr, fg_g, fb, coverage);
+                    }
+                }
             }
         }
         SelectObject(mem, old_font);
@@ -1188,11 +1309,11 @@ fn blend_premul_over(dst: &mut [u8], idx: usize, b: u8, g: u8, r: u8, a: u8) {
 
 /// Experimental DirectWrite/Direct2D text path. Returns false on any
 /// initialization/draw failure so the caller can fall back to GDI.
-fn draw_text_directwrite(
+fn draw_text_directwrite_group(
     buf: &mut [u8],
     w: i32,
     h: i32,
-    chips: &[Chip],
+    chips: &[&Chip],
     font_px: i32,
     font_family: &str,
     fg: COLORREF,
@@ -1236,6 +1357,32 @@ fn draw_text_directwrite(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_text_directwrite(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    chips: &[Chip],
+    font_px: i32,
+    font_family: &str,
+    fg: COLORREF,
+    dim_fg: COLORREF,
+) -> bool {
+    let regular: Vec<&Chip> = chips.iter().filter(|chip| !chip.stale).collect();
+    let stale: Vec<&Chip> = chips.iter().filter(|chip| chip.stale).collect();
+    if !regular.is_empty()
+        && !draw_text_directwrite_group(buf, w, h, &regular, font_px, font_family, fg)
+    {
+        return false;
+    }
+    if !stale.is_empty()
+        && !draw_text_directwrite_group(buf, w, h, &stale, font_px, font_family, dim_fg)
+    {
+        return false;
+    }
+    true
+}
+
 /// Render both opaque and transparent modes with per-pixel alpha via UpdateLayeredWindow.
 /// Transparent pixels get alpha=1 (imperceptible) so the whole strip remains hit-testable.
 fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
@@ -1246,6 +1393,7 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
         font_family,
         font_render,
         fg,
+        dim_fg,
         bg,
         chips,
         hover,
@@ -1261,6 +1409,7 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             ui.config.font_family.clone(),
             ui.config.font_render.clone(),
             ui.fg,
+            ui.dim_fg,
             ui.bg,
             ui.chips.clone(),
             ui.hover,
@@ -1288,7 +1437,8 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     if style == "icon" {
         let icon_px = (font_px + 4).clamp(14, 20);
         for chip in &chips {
-            let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, fg) else {
+            let icon_fg = if chip.stale { dim_fg } else { fg };
+            let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
                 continue;
             };
             let iy = chip.y + (chip.h - icon_px) / 2;
@@ -1312,9 +1462,9 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
         }
     }
     let dwrite_ok = font_render == "dwrite"
-        && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg);
+        && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
     if !dwrite_ok {
-        draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg);
+        draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
     }
     unsafe {
         let bmi = BITMAPINFO {
@@ -1525,9 +1675,186 @@ fn refresh(ctx: &Arc<Ctx>) {
     refresh_with_devices(ctx, cfg, devices);
 }
 
+fn sort_and_limit(chips: &mut Vec<Chip>, cfg: &TaskbarConfig) {
+    match cfg.sort.as_str() {
+        "lowest" => chips.sort_by_key(|c| c.pct),
+        "highest" => chips.sort_by_key(|c| std::cmp::Reverse(c.pct)),
+        _ => {}
+    }
+    chips.truncate(cfg.max_devices);
+}
+
+fn age_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒前")
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else {
+        format!("{} 小时前", secs / 3600)
+    }
+}
+
+/// Merge fresh readings with last-known values for devices that went quiet.
+/// A quiet device is kept for `stale_grace_secs` (default 300 s); its chip is
+/// flagged stale and gets the age of the last real reading. Age is monotonic
+/// per cache entry and a fresh reading refreshes `seen_ms` immediately.
+fn merge_last_known(
+    mut fresh: Vec<Chip>,
+    last: &mut BTreeMap<String, LastKnown>,
+    cfg: &TaskbarConfig,
+    now: u64,
+) -> Vec<Chip> {
+    let grace_ms = cfg.stale_grace_secs as u64 * 1000;
+    if cfg.stale_grace_secs == 0 {
+        last.clear();
+        return fresh;
+    }
+    let fresh_ids: BTreeSet<String> = fresh.iter().map(|c| c.pack.clone()).collect();
+    for chip in &fresh {
+        // Never retain the stale flag/age from a cached source.
+        let mut base = chip.clone();
+        base.stale = false;
+        base.age_secs = 0;
+        last.insert(
+            chip.pack.clone(),
+            LastKnown {
+                chip: base,
+                seen_ms: now,
+            },
+        );
+    }
+    last.retain(|pack, known| {
+        fresh_ids.contains(pack) || now.saturating_sub(known.seen_ms) <= grace_ms
+    });
+    let mut out: Vec<Chip> = std::mem::take(&mut fresh);
+    for (pack, known) in last.iter() {
+        if fresh_ids.contains(pack) {
+            continue;
+        }
+        let age_ms = now.saturating_sub(known.seen_ms);
+        let mut chip = known.chip.clone();
+        chip.stale = true;
+        chip.age_secs = age_ms / 1000;
+        chip.low = false;
+        chip.charging = false;
+        out.push(chip);
+    }
+    sort_and_limit(&mut out, cfg);
+    out
+}
+
+/// Hysteresis for low-battery alerts. Only fresh 0..=100 readings are eligible;
+/// stale values are ignored but their state is kept. A first alert fires once
+/// when the level reaches the threshold, then optional 10%/5% reminders follow.
+/// It re-arms only after the level climbs more than 10 points above the
+/// threshold (or when charging starts; the caller can reset via `rearm`).
+fn evaluate_battery_alerts(
+    devices: &[Chip],
+    cfg: &TaskbarConfig,
+    states: &mut BTreeMap<String, BatteryAlertState>,
+    charging: &BTreeSet<String>,
+) -> Vec<BatteryAlertEvent> {
+    if !cfg.low_battery_alert {
+        states.clear();
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    for chip in devices {
+        if chip.stale || !(0..=100).contains(&chip.pct) {
+            continue;
+        }
+        let ov = cfg.device_overrides.get(&chip.pack);
+        if ov.is_some_and(|o| o.alerts_disabled) {
+            continue;
+        }
+        let threshold = ov
+            .and_then(|o| o.alert_threshold)
+            .unwrap_or(cfg.low_battery_threshold) as i64;
+        let state = states.entry(chip.pack.clone()).or_default();
+        let is_charging = charging.contains(&chip.pack);
+        if is_charging || chip.pct > threshold + 10 {
+            state.armed = true;
+            state.fired_10 = false;
+            state.fired_5 = false;
+        }
+        if !is_charging && state.armed && chip.pct <= threshold {
+            state.armed = false;
+            state.fired_10 = chip.pct <= 10;
+            state.fired_5 = chip.pct <= 5;
+            events.push(BatteryAlertEvent {
+                pack: chip.pack.clone(),
+                name: chip.name.clone(),
+                kind: "low",
+                pct: chip.pct,
+            });
+        } else if !is_charging && !state.armed && cfg.low_battery_followups {
+            if !state.fired_10 && chip.pct <= 10 {
+                state.fired_10 = true;
+                state.fired_5 = chip.pct <= 5;
+                events.push(BatteryAlertEvent {
+                    pack: chip.pack.clone(),
+                    name: chip.name.clone(),
+                    kind: "10%",
+                    pct: chip.pct,
+                });
+            } else if !state.fired_5 && chip.pct <= 5 {
+                state.fired_5 = true;
+                events.push(BatteryAlertEvent {
+                    pack: chip.pack.clone(),
+                    name: chip.name.clone(),
+                    kind: "5%",
+                    pct: chip.pct,
+                });
+            }
+        }
+    }
+    events
+}
+
 fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chip>) {
     let mut ui = ctx.ui.lock().unwrap();
     ui.config = cfg.clone();
+    if cfg.enabled {
+        devices = merge_last_known(devices, &mut ui.last_known, &cfg, now_ms());
+        devices.retain(|c| !cfg.device_overrides.get(&c.pack).is_some_and(|o| o.hidden));
+        ui.last_known
+            .retain(|pack, _| !cfg.device_overrides.get(pack).is_some_and(|o| o.hidden));
+        for chip in &mut devices {
+            let ov = cfg.device_overrides.get(&chip.pack);
+            let threshold = ov
+                .and_then(|o| o.alert_threshold)
+                .unwrap_or(cfg.low_battery_threshold) as i64;
+            chip.low = cfg.low_battery_alert
+                && !ov.is_some_and(|o| o.alerts_disabled)
+                && !chip.stale
+                && !chip.charging
+                && (0..=100).contains(&chip.pct)
+                && chip.pct <= threshold;
+        }
+        let charging: BTreeSet<String> = devices
+            .iter()
+            .filter(|c| !c.stale && c.charging)
+            .map(|c| c.pack.clone())
+            .collect();
+        let events = evaluate_battery_alerts(&devices, &cfg, &mut ui.alert_states, &charging);
+        for event in &events {
+            log_line(
+                "WARN",
+                &format!(
+                    "battery alert: {} {} {}%",
+                    event.kind, event.name, event.pct
+                ),
+            );
+        }
+        if !events.is_empty() && cfg.low_battery_sound {
+            unsafe {
+                MessageBeep(0x30); // MB_ICONWARNING
+            }
+        }
+    } else {
+        ui.last_known.clear();
+        ui.alert_states.clear();
+    }
     if !strip_visible(cfg.enabled, devices.len()) {
         ui.chips.clear();
         ui.hover = None;
@@ -1641,6 +1968,11 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
         ui.bg = bg;
         ui.hover_bg = hover_bg;
         ui.fg = fg;
+        ui.dim_fg = if cfg.dim_sleeping {
+            blend(fg, bg, 0.45)
+        } else {
+            fg
+        };
         ui.transparent = transparent;
         let mut show_error = None;
         if moved {
@@ -1668,13 +2000,25 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
         let names = ui
             .chips
             .iter()
-            .map(|c| c.pack.as_str())
+            .map(|c| {
+                if c.stale {
+                    format!("{}*", c.pack)
+                } else {
+                    c.pack.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
         let device_desc = ui
             .chips
             .iter()
-            .map(|c| format!("{}={}%", c.short, c.pct))
+            .map(|c| {
+                if c.stale {
+                    format!("{}={}% stale{}s", c.short, c.pct, c.age_secs)
+                } else {
+                    format!("{}={}%", c.short, c.pct)
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let state_key = format!(
@@ -1727,7 +2071,23 @@ fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {
     }
     if let Some(i) = next {
         let chip = ui.chips[i].clone();
-        ui.tip_text = format!("{} · 已连接 · 电量 {}%", chip.name, chip.pct);
+        ui.tip_text = if chip.stale {
+            format!(
+                "{} · 上次读数 {} · 电量 {}%（可能休眠或暂无新读数）",
+                chip.name,
+                age_text(chip.age_secs),
+                chip.pct,
+            )
+        } else if chip.charging {
+            format!("{} · 已连接 · 电量 {}% · 充电中", chip.name, chip.pct)
+        } else if chip.low {
+            format!(
+                "{} · 已连接 · 电量 {}% · 电量低，建议充电",
+                chip.name, chip.pct
+            )
+        } else {
+            format!("{} · 已连接 · 电量 {}%", chip.name, chip.pct)
+        };
         let (w, h) = measure_tip(&ui.tip_text);
         ui.tip_w = w;
         ui.tip_h = h;
@@ -2109,6 +2469,12 @@ mod tests {
         assert_eq!(cfg.font_pt, 9);
         assert_eq!(cfg.font_px, 12);
         assert_eq!(cfg.item_gap, 6);
+        assert!(cfg.dim_sleeping);
+        assert_eq!(cfg.stale_grace_secs, 300);
+        assert!(cfg.low_battery_alert);
+        assert_eq!(cfg.low_battery_threshold, 20);
+        assert!(!cfg.low_battery_sound);
+        assert!(cfg.low_battery_followups);
         assert!(cfg.icons.is_empty());
     }
 
@@ -2121,6 +2487,9 @@ mod tests {
         assert_eq!(cfg.font_px, 12);
         assert_eq!(cfg.item_gap, 6);
         assert_eq!(cfg.rows, 2);
+        assert!(cfg.dim_sleeping);
+        assert_eq!(cfg.stale_grace_secs, 300);
+        assert_eq!(cfg.low_battery_threshold, 20);
     }
 
     #[test]
@@ -2148,6 +2517,8 @@ mod tests {
             name_align: "center".into(),
             value_align: "top".into(),
             item_gap: 999,
+            stale_grace_secs: 99999,
+            low_battery_threshold: 100,
             icons,
             ..Default::default()
         }
@@ -2166,6 +2537,8 @@ mod tests {
         assert_eq!(cfg.name_align, "left");
         assert_eq!(cfg.value_align, "left");
         assert_eq!(cfg.item_gap, 80);
+        assert_eq!(cfg.stale_grace_secs, 3600);
+        assert_eq!(cfg.low_battery_threshold, 40);
         assert_eq!(cfg.icons["pack"].mode, "auto");
         assert_eq!(cfg.icons["pack"].path, "icon.png");
 
@@ -2185,6 +2558,157 @@ mod tests {
         assert_eq!(low.font_pt, 5);
         assert_eq!(low.font_px, 6);
         assert_eq!(low.item_gap, 0);
+    }
+
+    #[test]
+    fn last_known_survives_quiet_devices_then_expires() {
+        let cfg = TaskbarConfig {
+            background: "none".into(),
+            ..Default::default()
+        };
+        let chips = sample_chips();
+        let mut last = BTreeMap::new();
+        let t0 = 1_000u64;
+        let fresh = merge_last_known(
+            vec![chips[0].clone(), chips[1].clone()],
+            &mut last,
+            &cfg,
+            t0,
+        );
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|c| !c.stale && c.age_secs == 0));
+
+        // One device goes quiet: its last value is retained as stale with age.
+        let quiet = merge_last_known(vec![chips[0].clone()], &mut last, &cfg, t0 + 10_000);
+        assert_eq!(quiet.len(), 2);
+        let retained = quiet.iter().find(|c| c.pack == chips[1].pack).unwrap();
+        assert!(retained.stale);
+        assert_eq!(retained.pct, chips[1].pct);
+        assert_eq!(retained.age_secs, 10);
+        let current = quiet.iter().find(|c| c.pack == chips[0].pack).unwrap();
+        assert!(!current.stale);
+        assert_eq!(current.age_secs, 0);
+
+        // A fresh reading after being stale re-arms the stored value.
+        let back = merge_last_known(
+            vec![chips[0].clone(), chips[1].clone()],
+            &mut last,
+            &cfg,
+            t0 + 20_000,
+        );
+        assert!(back.iter().all(|c| !c.stale && c.age_secs == 0));
+
+        // Nothing fresh at grace exactly -> still retained; one ms past -> gone.
+        let at_limit = merge_last_known(vec![], &mut last, &cfg, t0 + 20_000 + 300_000);
+        assert_eq!(at_limit.len(), 2);
+        assert!(at_limit.iter().all(|c| c.stale));
+        let expired = merge_last_known(vec![], &mut last, &cfg, t0 + 20_000 + 300_001);
+        assert!(expired.is_empty());
+        assert!(last.is_empty());
+    }
+
+    #[test]
+    fn last_known_grace_zero_disables_retention_and_ages_are_human_readable() {
+        let mut last = BTreeMap::new();
+        let cfg = TaskbarConfig {
+            stale_grace_secs: 0,
+            ..Default::default()
+        };
+        let chips = sample_chips();
+        assert_eq!(
+            merge_last_known(vec![chips[0].clone()], &mut last, &cfg, 1).len(),
+            1
+        );
+        assert!(merge_last_known(vec![], &mut last, &cfg, 2).is_empty());
+        assert_eq!(age_text(0), "0 秒前");
+        assert_eq!(age_text(59), "59 秒前");
+        assert_eq!(age_text(300), "5 分钟前");
+        assert_eq!(age_text(7_200), "2 小时前");
+    }
+
+    #[test]
+    fn battery_alert_fires_once_then_followups_and_rearms_with_hysteresis() {
+        let cfg = TaskbarConfig {
+            low_battery_threshold: 20,
+            low_battery_alert: true,
+            low_battery_followups: true,
+            ..Default::default()
+        };
+        let mut chip = sample_chips().remove(0);
+        let mut states = BTreeMap::new();
+        let no_charge = BTreeSet::new();
+        let mut tick = |pct: i64| {
+            chip.pct = pct;
+            evaluate_battery_alerts(std::slice::from_ref(&chip), &cfg, &mut states, &no_charge)
+        };
+
+        assert!(tick(25).is_empty());
+        assert_eq!(tick(20)[0].kind, "low");
+        assert!(tick(20).is_empty(), "same discharge must not alert twice");
+        assert_eq!(tick(10)[0].kind, "10%");
+        assert!(tick(10).is_empty());
+        assert_eq!(tick(5)[0].kind, "5%");
+        assert!(tick(4).is_empty());
+
+        // Still disarmed until strictly more than 10 points above threshold.
+        assert!(tick(30).is_empty());
+        assert!(tick(20).is_empty());
+        assert!(tick(31).is_empty(), "31 only re-arms");
+        assert_eq!(tick(20)[0].kind, "low");
+        assert!(tick(20).is_empty());
+    }
+
+    #[test]
+    fn battery_alert_ignores_stale_and_charging_and_resets_when_disabled() {
+        let cfg = TaskbarConfig {
+            low_battery_threshold: 20,
+            low_battery_alert: true,
+            low_battery_followups: true,
+            ..Default::default()
+        };
+        let mut chip = sample_chips().remove(0);
+        chip.pct = 10;
+        let mut states = BTreeMap::new();
+        let mut charging = BTreeSet::new();
+        let mut stale = chip.clone();
+        stale.stale = true;
+        assert!(
+            evaluate_battery_alerts(std::slice::from_ref(&stale), &cfg, &mut states, &charging)
+                .is_empty()
+        );
+        charging.insert(chip.pack.clone());
+        assert!(
+            evaluate_battery_alerts(std::slice::from_ref(&chip), &cfg, &mut states, &charging)
+                .is_empty()
+        );
+        // Start charging re-arms; once on battery at low level it alerts again.
+        charging.clear();
+        assert_eq!(
+            evaluate_battery_alerts(std::slice::from_ref(&chip), &cfg, &mut states, &charging)[0]
+                .kind,
+            "low"
+        );
+        let disabled = TaskbarConfig {
+            low_battery_alert: false,
+            ..cfg.clone()
+        };
+        assert!(
+            evaluate_battery_alerts(
+                std::slice::from_ref(&chip),
+                &disabled,
+                &mut states,
+                &charging
+            )
+            .is_empty()
+        );
+        assert!(states.is_empty());
+        // Invalid fresh readings are ignored and never arm/alert.
+        let mut invalid = chip.clone();
+        invalid.pct = 101;
+        assert!(
+            evaluate_battery_alerts(std::slice::from_ref(&invalid), &cfg, &mut states, &charging)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2267,6 +2791,7 @@ mod tests {
             12,
             &cfg.font_family,
             rgb(31, 31, 31),
+            rgb(120, 120, 120),
         );
         assert!(ok, "DirectWrite experimental path should initialize");
         assert_ne!(
@@ -2431,6 +2956,10 @@ mod tests {
                 name: format!("Device {i}"),
                 short: short.into(),
                 pct: 54 + i as i64,
+                stale: false,
+                age_secs: 0,
+                low: false,
+                charging: false,
                 icon: IconSource::Builtin("mouse"),
                 x: 0,
                 y: 0,
@@ -2534,6 +3063,115 @@ unit = "{unit}"
         // A disconnected fake device contributes no chip even with a stale value.
         let none_connected = |_: &crosshid::pack::DevicePack| false;
         assert!(collect_devices_with(&state, &cfg, none_connected).is_empty());
+    }
+
+    #[test]
+    fn charging_listen_capability_with_charge_unit_sets_chip_flag() {
+        let src = r#"
+[pack]
+id = "fake.charge"
+name = "Fake Charge"
+
+[device]
+model = "CHARGE"
+
+[match]
+vid = 1
+pid = 2
+
+[capabilities.battery]
+kind = "listen"
+
+[capabilities.battery.field]
+offset = 0
+type = "u8"
+unit = "%"
+
+[capabilities.charging]
+kind = "listen"
+
+[capabilities.charging.field]
+offset = 1
+type = "u8"
+unit = "charge"
+"#;
+        let pack: crosshid::pack::DevicePack = toml::from_str(src).unwrap();
+        let state = crate::taskbar_test_state_with(vec![(String::new(), Arc::new(pack))]);
+        let cfg = TaskbarConfig::default();
+        let connected = |_: &crosshid::pack::DevicePack| true;
+        {
+            let mut values = state.values.lock().unwrap();
+            values.insert("fake.charge:battery".into(), 42);
+            values.insert("fake.charge:charging".into(), 2);
+        }
+        let chip = collect_devices_with(&state, &cfg, connected).remove(0);
+        assert!(chip.charging);
+        assert_eq!(value_text(&chip), "42% ⚡");
+
+        state
+            .values
+            .lock()
+            .unwrap()
+            .insert("fake.charge:charging".into(), 1);
+        let chip = collect_devices_with(&state, &cfg, connected).remove(0);
+        assert!(!chip.charging);
+        assert_eq!(value_text(&chip), "42%");
+
+        // unit=charge is not a percentage and cannot be mistaken for battery.
+        state.values.lock().unwrap().remove("fake.charge:battery");
+        assert!(collect_devices_with(&state, &cfg, connected).is_empty());
+    }
+
+    #[test]
+    fn device_override_renames_hides_and_sets_alert_policy() {
+        let state = crate::taskbar_test_state_with(vec![(
+            String::new(),
+            fake_pack("fake.ov", "Fake OV", "FAKE OV", "%"),
+        )]);
+        state
+            .values
+            .lock()
+            .unwrap()
+            .insert("fake.ov:battery".into(), 25);
+        let connected = |_: &crosshid::pack::DevicePack| true;
+        let mut cfg = TaskbarConfig::default();
+        cfg.device_overrides.insert(
+            "fake.ov".into(),
+            DeviceOverride {
+                hidden: false,
+                name: "  My Mouse  ".into(),
+                alert_threshold: Some(30),
+                alerts_disabled: false,
+            },
+        );
+        let mut cfg = cfg.normalized();
+        assert_eq!(cfg.device_overrides["fake.ov"].name, "My Mouse");
+        let chip = collect_devices_with(&state, &cfg, connected).remove(0);
+        assert_eq!(chip.name, "My Mouse");
+        assert_eq!(chip.short, "My Mouse");
+
+        let mut states = BTreeMap::new();
+        let no_charge = BTreeSet::new();
+        // Global threshold is 20, but this device's threshold is 30.
+        assert_eq!(
+            evaluate_battery_alerts(std::slice::from_ref(&chip), &cfg, &mut states, &no_charge)
+                .len(),
+            1
+        );
+        let mut muted = cfg.clone();
+        muted
+            .device_overrides
+            .get_mut("fake.ov")
+            .unwrap()
+            .alerts_disabled = true;
+        states.clear();
+        assert!(
+            evaluate_battery_alerts(std::slice::from_ref(&chip), &muted, &mut states, &no_charge)
+                .is_empty()
+        );
+
+        cfg.device_overrides.get_mut("fake.ov").unwrap().hidden = true;
+        assert!(collect_devices_with(&state, &cfg, connected).is_empty());
     }
 
     #[test]
@@ -2707,6 +3345,9 @@ unit = "{unit}"
                 background: "none".into(),
                 font_unit: "px".into(),
                 font_px: 12,
+                // This old sequence checks immediate hide; last-known grace is
+                // covered separately by merge_last_known tests.
+                stale_grace_secs: 0,
                 ..Default::default()
             };
             let ctx = Arc::new(Ctx {

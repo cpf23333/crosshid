@@ -6,8 +6,10 @@ mod device_http;
 mod dw_text;
 mod taskbar_strip;
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crosshid::caps::CapInfo;
 use crosshid::pack::{self, DevicePack};
@@ -1187,6 +1189,102 @@ fn normalize_theme_accent(raw: &str) -> Result<String, String> {
     Err("主题色必须是 green / blue / orange / purple，或 #RRGGBB".into())
 }
 
+/// Build a local, user-shareable diagnostics report (no automatic upload).
+fn diagnostics_report_text(state: &State) -> String {
+    let dir = settings::data_dir();
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut text = String::new();
+    let _ = writeln!(text, "CrossHid NSH diagnostics");
+    let _ = writeln!(text, "generated_unix: {unix}");
+    let _ = writeln!(text, "app_version: {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        text,
+        "os: {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(text, "data_dir: {}", dir.display());
+    let _ = writeln!(
+        text,
+        "local time note: report contains local paths and logs; review before sharing."
+    );
+
+    let _ = writeln!(text, "\n## Taskbar config (taskbar.toml)");
+    let cfg = taskbar_strip::load_config();
+    match toml::to_string_pretty(&cfg) {
+        Ok(s) => text.push_str(&s),
+        Err(e) => {
+            let _ = writeln!(text, "(serialize failed: {e})");
+        }
+    }
+
+    let _ = writeln!(text, "\n## Device packs and current values");
+    let values = state.values.lock().unwrap().clone();
+    let packs = state.packs.lock().unwrap();
+    if packs.is_empty() {
+        let _ = writeln!(text, "(no device packs loaded)");
+    }
+    for loaded in packs.iter() {
+        let p = &loaded.pack;
+        let _ = writeln!(
+            text,
+            "- pack {} | {} | version={} | model={} | type={} | readable={} | dir={}",
+            p.pack.id,
+            p.pack.name,
+            p.pack.version.as_deref().unwrap_or("?"),
+            p.device.model,
+            p.device.r#type.as_deref().unwrap_or("?"),
+            p.device.readable,
+            loaded.dir
+        );
+        for (key, cap) in &p.capabilities {
+            let unit = cap
+                .field
+                .as_ref()
+                .and_then(|f| f.unit.as_deref())
+                .unwrap_or("");
+            let value = values
+                .get(&format!("{}:{}", p.pack.id, key))
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into());
+            let _ = writeln!(
+                text,
+                "  - capability {key}: kind={} channel={} unit={} value={value}",
+                cap.kind,
+                cap.channel.as_deref().unwrap_or("-"),
+                unit
+            );
+        }
+    }
+    drop(packs);
+    drop(values);
+
+    let _ = writeln!(text, "\n## taskbar.log tail (last 32 KiB)");
+    match std::fs::read(taskbar_strip::log_path()) {
+        Ok(bytes) => {
+            let tail = &bytes[bytes.len().saturating_sub(32 * 1024)..];
+            text.push_str(&String::from_utf8_lossy(tail));
+        }
+        Err(e) => {
+            let _ = writeln!(text, "(taskbar.log unavailable: {e})");
+        }
+    }
+    text
+}
+
+/// Write a local, user-shareable diagnostics report (no automatic upload).
+fn write_diagnostics_report(state: &State) -> Result<std::path::PathBuf, String> {
+    let dir = settings::data_dir();
+    let path = dir.join("diagnostics.txt");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    std::fs::write(&path, diagnostics_report_text(state))
+        .map_err(|e| format!("写入诊断报告失败: {e}"))?;
+    Ok(path)
+}
+
 fn install_handlers(channel: &HostChannel, state: Arc<State>) {
     channel.handle("overlay.html", move |call| {
         call.resolve(serde_json::json!({ "html": chdl_overlay_html() }));
@@ -2043,6 +2141,26 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             Err(e) => call.reject(format!("打开任务栏日志失败: {e}")),
         }
     });
+    {
+        let s = state.clone();
+        channel.handle(
+            "taskbar.diagnostics",
+            move |call| match write_diagnostics_report(&s) {
+                Ok(path) => {
+                    let opened = std::process::Command::new("notepad.exe")
+                        .arg(&path)
+                        .spawn()
+                        .is_ok();
+                    call.resolve(serde_json::json!({
+                        "ok": true,
+                        "path": path.to_string_lossy(),
+                        "opened": opened,
+                    }));
+                }
+                Err(e) => call.reject(e),
+            },
+        );
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -2137,5 +2255,18 @@ mod tests {
         assert!(!out.contains("data:"), "{out}");
         assert!(out.contains(r#"src="../secret.txt""#), "{out}");
         let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn diagnostics_report_has_expected_sections() {
+        let state = taskbar_test_state();
+        let text = diagnostics_report_text(&state);
+        assert!(text.contains("CrossHid NSH diagnostics"));
+        assert!(text.contains("app_version:"));
+        assert!(text.contains("## Taskbar config (taskbar.toml)"));
+        assert!(text.contains("low_battery_threshold"));
+        assert!(text.contains("stale_grace_secs"));
+        assert!(text.contains("## Device packs and current values"));
+        assert!(text.contains("## taskbar.log tail"));
     }
 }

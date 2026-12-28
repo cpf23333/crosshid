@@ -23,6 +23,10 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 - **任务栏诊断（2026-12-28）**：原生任务栏线程写 `%APPDATA%\crosshid\taskbar.log`（512 KiB 轮转 `.1`），按状态变化记录启动、隐藏原因、布局/设备变化、首帧渲染成功、`SetWindowPos` / `UpdateLayeredWindow` 失败与看门狗恢复，不逐秒刷屏。若应为可见但连续 3 秒没有成功分层渲染，1 秒定时器上的看门狗会强制 hide/show + `SetWindowPos` + 重绘（最多每 5 秒一次），并记录结果。日志 I/O 失败不影响任务栏。另有独立线程 `crosshid-taskbar-watchdog` 每秒检查 `WM_TIMER` 心跳：>5 秒无心跳记 WARN（30 秒冷却）并 `PostMessageW(WM_TIMER)` 尝试唤醒；心跳恢复记 INFO。它只读原子量、不阻塞 UI 锁；若任务栏线程彻底卡死，只能留下诊断记录。
 - **设置页体验（2026-12-28）**：字体输入旁「选择字体…」打开已安装字体的搜索选择弹窗（GDI 枚举 169 个系统字体；选择只改草稿并实时预览）；任务栏设置未修改时保存按钮置灰、保存中显示「保存中…」；有未保存修改点返回/设置会弹出「放弃未保存的修改？」确认（继续编辑 / 放弃修改并返回，放弃会重新读取磁盘草稿）；新增「打开任务栏日志」按钮（Notepad 打开 `taskbar.log`）。
 - **DirectWrite 实验渲染（2026-12-28）**：`taskbar.toml` 新增 `font_render = "gdi" | "dwrite"`（默认 `gdi`），设置页「文字渲染」可切换；`dwrite` 走 `src/dw_text.rs` 的独立 Win32 Direct2D/DirectWrite 实现：IDWriteTextLayout（NO_SNAP|CLIP、垂直居中、单行不换行）→ ID2D1DCRenderTarget（GDI 兼容、预乘 BGRA、96 DPI 目标）→ 逐像素预乘 alpha 合成进任务栏层；失败自动回退 GDI mask。线程内缓存 DWrite/D2D factory、DC render target 与文本格式。已生成 `target/taskbar-dwrite-default.png` / `taskbar-dwrite-grayscale.png` 预览，仍需人眼验收是否设为默认。
+- **休眠 last-known（2026-12-28）**：`dim_sleeping`（默认 true）/`stale_grace_secs`（默认 300，0–3600）；无新读数时保留上次电量并 dim，可正常亮度，hover 显示 age（「上次读数 5 分钟前 · 可能休眠或暂无新读数」）；新鲜读数恢复；`last_known` 线程内存缓存，重启清空。设置页「休眠/无新读数」可调。
+- **低电量提醒（2026-12-28）**：`low_battery_alert`（默认 true）、`low_battery_threshold`（5–40，默认 20）、`low_battery_followups`（默认 true，10%/5% 跟催）、`low_battery_sound`（默认 false）；仅 fresh 0–100%、非充电触发一次，比阈值高 >10pp 或充电后重新武装；触发写 `taskbar.log` WARN `battery alert:` 并可 `MessageBeep`；设置页可调；每设备阈值/禁用见设备设置。未做 Windows Toast/全屏静默/满电通知。
+- **充电状态（2026-12-28 首版）**：设备包可选 listen `field.unit = "charge"`（0 未知 / 1 未充电 / 2 充电中）；Rapoo V2 加 `capabilities.charging`（status report 去掉 ID 后 offset 6，来自 Halo/BatteryHub 社区解析；真机充电回读待复核）；任务栏值文本追加 ⚡、hover「充电中」，充电时不触发告警并重新武装。
+- **诊断报告 & 设备设置（2026-12-28 首版）**：设置页「生成诊断报告」→ `%APPDATA%\crosshid\diagnostics.txt`（app/OS/arch、data_dir、taskbar.toml、设备包/能力/当前值、taskbar.log 最近 32 KiB）并打开 Notepad，无自动上传；「任务栏设备设置」弹窗新增名称、任务栏显示/隐藏、每设备告警阈值、禁用提醒（自动保存），保留图标/自定义图片。
 
 已完成并运行验证：
 

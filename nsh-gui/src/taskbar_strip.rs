@@ -1929,6 +1929,23 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
                 limit - width - 8 - cfg.offset_x
             }
         };
+        if !taskbar_room_ok(x, width, tr.left, tr.right) {
+            ui.shown = false;
+            ui.hover = None;
+            ShowWindow(ui.hwnd, SW_HIDE);
+            ShowWindow(ui.tip_hwnd, SW_HIDE);
+            let msg = format!(
+                "strip hidden: insufficient taskbar room (needed width={width}, x={x}, taskbar=[{},{})",
+                tr.left, tr.right
+            );
+            set_diag_state(
+                &mut ui,
+                "WARN",
+                &format!("hidden:no-room:{}:{}:{}:{}", width, x, tr.left, tr.right),
+                &msg,
+            );
+            return;
+        }
         let screen = GetDC(std::ptr::null_mut());
         let mut sampled = GetPixel(screen, tr.left + 12, tr.top + task_h / 2);
         ReleaseDC(std::ptr::null_mut(), screen);
@@ -2043,6 +2060,11 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
 
 fn strip_visible(enabled: bool, device_count: usize) -> bool {
     enabled && device_count > 0
+}
+
+fn taskbar_room_ok(x: i32, width: i32, taskbar_left: i32, taskbar_right: i32) -> bool {
+    let margin = 4;
+    x >= taskbar_left + margin && x + width <= taskbar_right - margin
 }
 
 fn chip_at(ui: &Ui, pt: &POINT) -> Option<usize> {
@@ -3239,6 +3261,22 @@ unit = "charge"
         assert!(out[2].x > out[0].x);
         assert_eq!(out[0].x, dpi_scale(8, screen_dpi()));
         assert!(out.iter().all(|c| c.x + c.w <= width));
+    }
+
+    #[test]
+    fn taskbar_room_rejects_strips_that_would_overhang_the_bar() {
+        assert!(!taskbar_room_ok(0, 100, 0, 1920));
+        assert!(!taskbar_room_ok(3, 100, 0, 1920)); // needs 4px margin at the left
+        assert!(taskbar_room_ok(4, 100, 0, 1920));
+        assert!(taskbar_room_ok(8, 100, 0, 1920));
+        assert!(taskbar_room_ok(1812, 100, 0, 1920));
+        assert!(!taskbar_room_ok(1817, 100, 0, 1920));
+        assert!(!taskbar_room_ok(1700, 300, 0, 1920));
+        // Right-side anchors with negative offsets that pull the strip off-screen.
+        assert!(!taskbar_room_ok(-50, 300, 0, 1920));
+        // Secondary taskbar not starting at zero.
+        assert!(taskbar_room_ok(1928, 100, 1920, 3840));
+        assert!(!taskbar_room_ok(1910, 100, 1920, 3840));
     }
 
     #[test]

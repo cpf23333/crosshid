@@ -36,18 +36,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
     EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION, IsWindowVisible,
+    LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -143,6 +144,8 @@ pub struct TaskbarConfig {
     pub full_charge_alert: bool,
     /// Defer alert logs/sound while Windows reports a quiet/full-screen state.
     pub quiet_fullscreen: bool,
+    /// Show a Windows notification-area balloon for low/full alerts (opt-in).
+    pub toast_notifications: bool,
     /// Record local battery history (30-day JSON) for hover time-left estimates.
     pub history_enabled: bool,
     #[serde(default)]
@@ -187,6 +190,7 @@ impl Default for TaskbarConfig {
             low_battery_followups: true,
             full_charge_alert: true,
             quiet_fullscreen: true,
+            toast_notifications: false,
             history_enabled: true,
             device_overrides: BTreeMap::new(),
             icons: BTreeMap::new(),
@@ -1941,6 +1945,96 @@ fn emit_or_defer_alerts(
     }
 }
 
+static NOTIFY_ICON_ADDED: AtomicBool = AtomicBool::new(false);
+const NOTIFY_ICON_UID: u32 = 0x4358;
+
+fn copy_wide(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    for (to, ch) in dst.iter_mut().zip(text.encode_utf16()) {
+        *to = ch;
+    }
+}
+
+fn toast_alert_text(event: &BatteryAlertEvent) -> (String, String, bool) {
+    if event.kind == "full" {
+        (
+            "CrossHid · 已充满".into(),
+            format!("{} 已充满（{}%）", event.name, event.pct),
+            false,
+        )
+    } else if event.kind == "low" {
+        (
+            "CrossHid · 低电量".into(),
+            format!("{} 电量 {}%（已达到告警阈值）", event.name, event.pct),
+            true,
+        )
+    } else {
+        (
+            "CrossHid · 低电量".into(),
+            format!("{} 电量 {}%（{}）", event.name, event.pct, event.kind),
+            true,
+        )
+    }
+}
+
+/// Show a Windows notification-area balloon. The first call registers a
+/// dedicated hidden tray icon for the strip window; later calls reuse it.
+/// Returns false when Shell_NotifyIconW rejects the request.
+fn show_taskbar_toast(hwnd: HWND, title: &str, body: &str, warning: bool) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        if !NOTIFY_ICON_ADDED.load(Ordering::SeqCst) {
+            let mut add: NOTIFYICONDATAW = std::mem::zeroed();
+            add.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            add.hWnd = hwnd;
+            add.uID = NOTIFY_ICON_UID;
+            add.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            add.uCallbackMessage = 0x8000 + NOTIFY_ICON_UID;
+            add.hIcon = LoadIconW(std::ptr::null_mut(), IDI_INFORMATION);
+            copy_wide(&mut add.szTip, "CrossHid 电量提醒");
+            let mut ok = Shell_NotifyIconW(NIM_ADD, &add) != 0;
+            if !ok {
+                let mut modify = add;
+                modify.uFlags = NIF_ICON | NIF_TIP;
+                ok = Shell_NotifyIconW(NIM_MODIFY, &modify) != 0;
+            }
+            if !ok {
+                return false;
+            }
+            NOTIFY_ICON_ADDED.store(true, Ordering::SeqCst);
+        }
+        let mut info: NOTIFYICONDATAW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        info.hWnd = hwnd;
+        info.uID = NOTIFY_ICON_UID;
+        info.uFlags = NIF_INFO;
+        copy_wide(&mut info.szInfo, body);
+        copy_wide(&mut info.szInfoTitle, title);
+        info.dwInfoFlags = if warning {
+            NIIF_WARNING | NIIF_NOSOUND
+        } else {
+            NIIF_INFO | NIIF_NOSOUND
+        };
+        info.Anonymous.uTimeout = 5000;
+        Shell_NotifyIconW(NIM_MODIFY, &info) != 0
+    }
+}
+
+fn remove_taskbar_toast(hwnd: HWND) {
+    if !NOTIFY_ICON_ADDED.swap(false, Ordering::SeqCst) || hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut delete: NOTIFYICONDATAW = std::mem::zeroed();
+        delete.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        delete.hWnd = hwnd;
+        delete.uID = NOTIFY_ICON_UID;
+        Shell_NotifyIconW(NIM_DELETE, &delete);
+    }
+}
+
 #[cfg(test)]
 fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, devices: Vec<Chip>) {
     // Test/back-compat helper: every device passed here is treated as still
@@ -2003,6 +2097,21 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         if !events.is_empty() && cfg.low_battery_sound {
             unsafe {
                 MessageBeep(0x30); // MB_ICONWARNING
+            }
+        }
+        if cfg.toast_notifications && !events.is_empty() {
+            let hwnd = ui.hwnd;
+            for event in &events {
+                let (title, body, warning) = toast_alert_text(event);
+                if !show_taskbar_toast(hwnd, &title, &body, warning) {
+                    log_line(
+                        "WARN",
+                        &format!(
+                            "toast notification failed: kind={} pack={}",
+                            event.kind, event.pack
+                        ),
+                    );
+                }
             }
         }
         if cfg.history_enabled {
@@ -2581,6 +2690,7 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_DESTROY => {
+            remove_taskbar_toast(hwnd);
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -2719,6 +2829,7 @@ mod tests {
         assert!(cfg.low_battery_followups);
         assert!(cfg.full_charge_alert);
         assert!(cfg.quiet_fullscreen);
+        assert!(!cfg.toast_notifications);
         assert!(cfg.history_enabled);
         assert!(cfg.icons.is_empty());
     }
@@ -3139,6 +3250,27 @@ mod tests {
         assert_eq!(flushed.len(), 2);
         assert!(pending.is_empty());
         assert!(emit_or_defer_alerts(&mut pending, Vec::new(), false).is_empty());
+    }
+
+    #[test]
+    fn toast_text_distinguishes_low_followup_and_full_events() {
+        let event = |kind| BatteryAlertEvent {
+            pack: "p".into(),
+            name: "Mouse".into(),
+            kind,
+            pct: if kind == "full" { 100 } else { 10 },
+        };
+        let (title, body, warning) = toast_alert_text(&event("low"));
+        assert!(title.contains("低电量"));
+        assert!(body.contains("Mouse") && body.contains("10%"));
+        assert!(warning);
+        let (_, body, warning) = toast_alert_text(&event("10%"));
+        assert!(body.contains("10%"));
+        assert!(warning);
+        let (title, body, warning) = toast_alert_text(&event("full"));
+        assert!(title.contains("已充满"));
+        assert!(body.contains("Mouse") && body.contains("100%"));
+        assert!(!warning);
     }
 
     #[test]

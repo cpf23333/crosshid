@@ -5,12 +5,31 @@
 目标不是"一款软件支持所有品牌"（做不到），而是「**一个框架 + N 个设备描述文件**」：
 核心统一，设备支持逐步积累，像 OpenRGB / libratbag 那样长起来。
 
-> **当前状态：Windows 端到端打通。** 雷柏 VT9 PRO、狼途 T88 两个品牌的私有 HID
+> **当前状态：Windows 端到端打通。** 雷柏 VT9 PRO V2、狼途 T88 两个品牌的私有 HID
 > 通道均已在纯用户态读通、写通（不装官方驱动、不用内核驱动、不反编译）。默认桌面入口
 > 已切换到 **NSH 版 `crosshid-nsh.exe`**（源码在 [nsh-gui](./nsh-gui/README.md)）；旧的
 > Tauri 版源码已移除（可在历史提交中回溯）。设备支持由独立仓库的描述文件声明，**容器里不含任何设备知识**。
 >
 > 贡献/二次开发前请先读 [AGENTS.md](./AGENTS.md)（**授权规则** + 硬性约束 + 验证矩阵 + 已知陷阱）。
+
+---
+
+## 设备库（独立仓库）
+
+设备支持（`device.toml`、设备界面、抓包夹具）不在本仓库内，而在独立设备库
+[cpf23333/crosshid-devices](https://github.com/cpf23333/crosshid-devices)。
+本仓库只包含通用容器/引擎和 GUI；**安装包也不携带设备包**。
+
+开发时把设备库 clone 到本仓库的同级目录 `..\crosshid-devices`（或设置 `CROSSHID_DEVICES_REPO`）：
+
+```powershell
+git clone https://github.com/cpf23333/crosshid-devices.git ..\crosshid-devices
+pwsh tools\sync-devices.ps1 -DataDir "$env:APPDATA\crosshid"
+```
+
+`tools\sync-devices.ps1` 会把设备库编译到 `<数据目录>\devices`；运行 GUI 时也要使用同一个数据目录
+（默认 `%APPDATA%\crosshid`）。当前雷柏设备包实测为 **VT9 PRO V2**（接收器 `24AE:14A9`），
+VT9 PRO 一代和其他变体尚未验证，不能直接套用 V2 设备包。
 
 ---
 
@@ -80,7 +99,7 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 │   ├── ui/                   TSX 主窗口（原版风格 header/sidebar/footer）
 │   └── tools/                NSH 构建/NSIS 安装脚本
 ├── devices/                  ⚠ 设备包（= 数据目录/devices，gitignore）
-│                             源码在独立仓库 crosshid-devices，
+│                             源码在独立仓库 [crosshid-devices](https://github.com/cpf23333/crosshid-devices)，
 │                             用 tools/sync-devices.ps1 生成
 ├── docs/
 │   ├── 架构设计.md           ★ 已落地的架构：分层、职责、决策、边界、已知缺口

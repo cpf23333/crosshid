@@ -1,8 +1,18 @@
-# CrossHid × NSH 迁移试验（进行中）
+# CrossHid NSH 桌面版（Windows）
 
-目标：把 CrossHid 的 GUI 从 Tauri/WebView2 迁到 NSH，**复用现有 Rust 引擎/HID/guard/verify/replay**。
+CrossHid 的当前默认桌面入口，使用 NSH 实现，复用现有 Rust 引擎 / HID / guard / verify / replay。
+NSH 版已完成从原型到默认桌面入口的切换；旧 Tauri 源码已移除（可在历史提交回溯）。
 
-## 当前完成度快照（第 19 轮）
+## 设备库
+
+NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在独立仓库
+[cpf23333/crosshid-devices](https://github.com/cpf23333/crosshid-devices)。
+开发时 clone 到 `..\crosshid-devices`，再运行 `pwsh tools\sync-devices.ps1 -DataDir "$env:APPDATA\crosshid"`
+把设备包构建到数据目录的 `devices/`；安装版也读取同一数据目录，不携带设备包副本。
+当前雷柏设备包实测为本机 **VT9 PRO V2**（接收器 `24AE:14A9`）；VT9 PRO 一代（旧接收器 `24AE:1601`）尚未验证，
+当前设备包只匹配 V2 的 PID；若需支持一代应先在设备库侧抓包验证并新增/适配变体包。
+
+## 当前状态快照（2026-12-28）
 
 - **任务栏电量条 v1（2026-12-28）**：原生 Win32 顶层工具窗口挂靠任务栏，只显示 HID 已连接且能读到 `%` 电量的设备；支持纯文字 / 设备图标+设备名+电量、`max_devices`（默认 4）、排序、位置锚点和水平偏移；支持悬浮提示、双击打开主窗口并选中对应设备；自动避开 TrafficMonitor 等任务栏小组件。配置在 `%APPDATA%\crosshid\taskbar.toml`，设置页「任务栏电量条（Windows）」可修改。实现见 `src/taskbar_strip.rs`。
 - **任务栏图标与多行（v2，2026-12-28）**：内置 mouse/keyboard/gamepad/headset/default 五类透明图标；图标优先级为 **用户手动（内置或自定义图片）> 设备包 `[ui.taskbar] icon` > `[device] type`（缺省按 HID usage 尝试推断）> 默认**；设备列表卡片左侧显示当前生效的任务栏图标预览，右侧 `⋮` 直接打开该设备的任务栏图标弹窗，可选择类型或 PNG/JPEG，自定义图片保存时复制并标准化到 `%APPDATA%\crosshid\taskbar-icons\<pack>.png`。新增 `rows`（默认 2，1–3）、`font_family`（任意已安装字体名，默认 `Microsoft YaHei`）、`font_unit`（`pt` 默认 / `px`；pt 按任务栏 DPI 用 `pt*dpi/72` 换算，96 DPI 下 9pt=12px）以及 `font_pt`（默认 9，5–24）、`font_px`（固定像素，默认 12，6–32）配置，按列排布、宽度/高度随内容和行数动态变化；设备包 `DeviceInfo.type` 与 `UiSpec.taskbar` 为可选字段，旧包兼容。

@@ -22,8 +22,6 @@
 
 ### 设备库 / 回归基线
 
-- [ ] **设备库 verify/replay 基线对齐**：本地设备库的设备包与旧 fixtures 不匹配，
-      verify/replay 8 组中 7 组失败（未修改设备库；属既有基线问题），需要设备库侧更新夹具/包后再作为回归门。
 - [ ] **VT9 PRO 一代/4K 支持**（设备库侧，待硬件）：BatteryHub `DEVICES.md` 记录 1K `24AE:185A`、4K `24AE:1601`、
       `24AE:1211` 未明；V2 的 `24AE:14A9` 仅是本机实测组合，其他变体需抓包/真机后独立适配，不能把 PID 盲加到 V2 包。
 
@@ -34,9 +32,7 @@
 
 - [ ] **Windows Toast 通知**：目前低电量/满电提醒是 WARN 日志 + 可选提示音 + 全屏静默，还没有系统通知。
 - [ ] **自由拖动 / 多显示器位置记忆 / 托盘回退**：当前只有 anchor/offset 与空间不足隐藏、compact 缩窄；无拖动、多屏记忆或托盘图标回退。
-- [ ] **独立「保留已断开设备」开关**：last-known 目前统一按宽限期保留，不区分“漏 poll/休眠”和“已断开”。
-- [ ] **诊断报告 HID 接口枚举与自动脱敏**：当前报告含设备包/能力/值、配置和日志，但不枚举 HID 接口/集合，也不自动脱敏本地路径。
-- [ ] **历史图表 / hover 卡片 / 12h forecast**：当前只有 battery-history.json 和保守预计续航，无图表、预测或卡片。
+- [ ] **历史图表 / hover 卡片 UI**：数据层已有 `chart_points`（24h/7d/30d 窗口）、`forecast_points`（12h 线性外推/触零停止）和报告摘要，但还没有图表、hover 卡片。
 - [ ] **其余样式与相同类型区分**（P3）：Classic/Pixel 风格、Bar/Ring/Tray、两个同类设备自动取 3 字母 caption 尚未实现。
 
 > 明确不借鉴：Now Playing / App volumes / Mic mute / 快捷键 / HeadsetControl / 闲置蓝牙手柄断开 /

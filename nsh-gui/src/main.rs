@@ -1210,7 +1210,7 @@ fn diagnostics_report_text(state: &State) -> String {
     let _ = writeln!(text, "data_dir: {}", dir.display());
     let _ = writeln!(
         text,
-        "local time note: report contains local paths and logs; review before sharing."
+        "privacy: local user-profile paths are replaced; device names/HID products and logs remain, review before sharing."
     );
 
     let _ = writeln!(text, "\n## Taskbar config (taskbar.toml)");
@@ -1222,9 +1222,25 @@ fn diagnostics_report_text(state: &State) -> String {
         }
     }
 
+    let _ = writeln!(text, "\n## HID interfaces (hidapi scan)");
+    match crosshid::hid::scan(None, None) {
+        Ok(interfaces) => {
+            if interfaces.is_empty() {
+                let _ = writeln!(text, "(no HID interfaces reported)");
+            }
+            for line in interfaces {
+                let _ = writeln!(text, "- {line}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(text, "(HID scan failed: {e})");
+        }
+    }
+
     let _ = writeln!(text, "\n## Device packs and current values");
     let values = state.values.lock().unwrap().clone();
     let packs = state.packs.lock().unwrap();
+    let history = crate::battery_history::load();
     if packs.is_empty() {
         let _ = writeln!(text, "(no device packs loaded)");
     }
@@ -1259,6 +1275,41 @@ fn diagnostics_report_text(state: &State) -> String {
                 unit
             );
         }
+        let count_24h = crate::battery_history::chart_points(
+            &history,
+            &p.pack.id,
+            unix,
+            crate::battery_history::RANGE_24H_SECS,
+        )
+        .len();
+        let count_7d = crate::battery_history::chart_points(
+            &history,
+            &p.pack.id,
+            unix,
+            crate::battery_history::RANGE_7D_SECS,
+        )
+        .len();
+        let count_30d = crate::battery_history::chart_points(
+            &history,
+            &p.pack.id,
+            unix,
+            crate::battery_history::RANGE_30D_SECS,
+        )
+        .len();
+        let eta = crate::battery_history::estimate_remaining_minutes(&history, &p.pack.id, unix);
+        let forecast =
+            crate::battery_history::forecast_points(&history, &p.pack.id, unix, 12 * 3600)
+                .map(|points| {
+                    points
+                        .last()
+                        .map(|p| format!("{} points, last {}% at t={}", points.len(), p.pct, p.t))
+                        .unwrap_or_else(|| "empty".into())
+                })
+                .unwrap_or_else(|| "none".into());
+        let _ = writeln!(
+            text,
+            "  - history: samples_24h={count_24h}, samples_7d={count_7d}, samples_30d={count_30d}, eta_minutes={eta:?}, forecast_12h={forecast}"
+        );
     }
     drop(packs);
     drop(values);
@@ -1273,7 +1324,24 @@ fn diagnostics_report_text(state: &State) -> String {
             let _ = writeln!(text, "(taskbar.log unavailable: {e})");
         }
     }
-    text
+    redact_diagnostics_text(&text)
+}
+
+/// Remove the current Windows user profile/name from the local report.
+fn redact_diagnostics_text(input: &str) -> String {
+    let mut out = input.to_string();
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        out = out.replace(&profile, "%USERPROFILE%");
+    }
+    if let Ok(user) = std::env::var("USERNAME")
+        && !user.trim().is_empty()
+    {
+        out = out.replace(&format!("\\Users\\{user}"), "\\Users\\<user>");
+        out = out.replace(&format!("/Users/{user}"), "/Users/<user>");
+    }
+    out
 }
 
 /// Write a local, user-shareable diagnostics report (no automatic upload).
@@ -2267,7 +2335,33 @@ mod tests {
         assert!(text.contains("## Taskbar config (taskbar.toml)"));
         assert!(text.contains("low_battery_threshold"));
         assert!(text.contains("stale_grace_secs"));
+        assert!(text.contains("## HID interfaces (hidapi scan)"));
         assert!(text.contains("## Device packs and current values"));
         assert!(text.contains("## taskbar.log tail"));
+    }
+
+    #[test]
+    fn diagnostics_report_redacts_user_profile_paths() {
+        if let Ok(profile) = std::env::var("USERPROFILE")
+            && !profile.is_empty()
+        {
+            let input =
+                format!("data_dir: {profile}\\crosshid\nlog: {profile}\\crosshid\\taskbar.log");
+            let redacted = redact_diagnostics_text(&input);
+            assert!(!redacted.contains(&profile), "{redacted}");
+            assert!(redacted.contains("%USERPROFILE%\\crosshid"), "{redacted}");
+        }
+        if let Ok(user) = std::env::var("USERNAME")
+            && !user.is_empty()
+        {
+            let input = format!("D:\\Users\\{user}\\project and /Users/{user}/project");
+            let redacted = redact_diagnostics_text(&input);
+            assert!(
+                !redacted.contains(&format!("\\Users\\{user}")),
+                "{redacted}"
+            );
+            assert!(redacted.contains("\\Users\\<user>\\project"), "{redacted}");
+            assert!(redacted.contains("/Users/<user>/project"), "{redacted}");
+        }
     }
 }

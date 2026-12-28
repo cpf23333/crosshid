@@ -15,6 +15,9 @@ pub const CHARGING_TRANSITION_SECS: u64 = 60;
 pub const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 pub const ESTIMATE_WINDOW_SECS: u64 = 24 * 60 * 60;
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const RANGE_24H_SECS: u64 = 24 * 60 * 60;
+pub const RANGE_7D_SECS: u64 = 7 * 24 * 60 * 60;
+pub const RANGE_30D_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistorySample {
@@ -22,6 +25,12 @@ pub struct HistorySample {
     pub pct: i64,
     #[serde(default)]
     pub charging: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForecastPoint {
+    pub t: u64,
+    pub pct: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -128,10 +137,10 @@ fn enforce_size_cap(store: &mut HistoryStore) {
     }
 }
 
-/// Conservative remaining-time estimate: 4+ recent on-battery samples over at
-/// least 2 h with at least a 3 percentage-point drop. Gaps/charging samples
-/// are not interpolated. Returns minutes, capped at 7 days.
-pub fn estimate_remaining_minutes(store: &HistoryStore, pack: &str, unix: u64) -> Option<i64> {
+/// The same conservative trend used by ETA and forecast: 4+ recent
+/// on-battery samples over at least 2 h with at least a 3 percentage-point
+/// drop. Returns the last sample and rate in percentage points per minute.
+fn recent_trend(store: &HistoryStore, pack: &str, unix: u64) -> Option<(HistorySample, f64)> {
     let device = store.devices.get(pack)?;
     let recent: Vec<&HistorySample> = device
         .samples
@@ -141,8 +150,8 @@ pub fn estimate_remaining_minutes(store: &HistoryStore, pack: &str, unix: u64) -
     if recent.len() < 4 {
         return None;
     }
-    let first = recent.first()?;
-    let last = recent.last()?;
+    let first = *recent.first()?;
+    let last = *recent.last()?;
     let span = last.t.checked_sub(first.t)?;
     if span < 2 * 60 * 60 {
         return None;
@@ -152,12 +161,70 @@ pub fn estimate_remaining_minutes(store: &HistoryStore, pack: &str, unix: u64) -
         return None;
     }
     let rate_per_min = drop as f64 / (span as f64 / 60.0);
+    Some((last.clone(), rate_per_min))
+}
+
+/// Conservative remaining-time estimate: 4+ recent on-battery samples over at
+/// least 2 h with at least a 3 percentage-point drop. Gaps/charging samples
+/// are not interpolated. Returns minutes, capped at 7 days.
+pub fn estimate_remaining_minutes(store: &HistoryStore, pack: &str, unix: u64) -> Option<i64> {
+    let (last, rate_per_min) = recent_trend(store, pack, unix)?;
     let minutes = (last.pct as f64 / rate_per_min).round();
     if minutes.is_finite() && (1.0..=7.0 * 24.0 * 60.0).contains(&minutes) {
         Some(minutes as i64)
     } else {
         None
     }
+}
+
+/// Data-layer points for a future chart: samples in the requested window,
+/// sorted by time, with charging samples retained and marked.
+pub fn chart_points(
+    store: &HistoryStore,
+    pack: &str,
+    unix: u64,
+    window_secs: u64,
+) -> Vec<HistorySample> {
+    let Some(device) = store.devices.get(pack) else {
+        return Vec::new();
+    };
+    let cutoff = unix.saturating_sub(window_secs);
+    let mut points: Vec<HistorySample> = device
+        .samples
+        .iter()
+        .filter(|s| s.t >= cutoff && s.t <= unix)
+        .cloned()
+        .collect();
+    points.sort_by_key(|s| s.t);
+    points
+}
+
+/// Hourly future projection from the current position using the same
+/// conservative recent trend as the ETA. Returns None when ETA conditions are
+/// not met; stops early once the projected level reaches zero.
+pub fn forecast_points(
+    store: &HistoryStore,
+    pack: &str,
+    unix: u64,
+    horizon_secs: u64,
+) -> Option<Vec<ForecastPoint>> {
+    let (last, rate_per_min) = recent_trend(store, pack, unix)?;
+    let elapsed_minutes = unix.saturating_sub(last.t) as f64 / 60.0;
+    let start_pct = (last.pct as f64 - rate_per_min * elapsed_minutes).max(0.0);
+    let hours = (horizon_secs / 3600).max(1);
+    let mut out = Vec::new();
+    for step in 1..=hours {
+        let pct = (start_pct - rate_per_min * (step as f64 * 60.0)).round() as i64;
+        let pct = pct.max(0);
+        out.push(ForecastPoint {
+            t: unix.saturating_add(step * 3600),
+            pct,
+        });
+        if pct == 0 {
+            break;
+        }
+    }
+    Some(out)
 }
 
 pub fn eta_text(minutes: i64) -> String {
@@ -254,6 +321,57 @@ mod tests {
             estimate_remaining_minutes(&small, "p", 10_000 + 4 * 1800),
             None
         );
+    }
+
+    #[test]
+    fn chart_points_filter_and_sort_while_keeping_charging_markers() {
+        let mut store = HistoryStore::default();
+        record_sample(&mut store, "p", 1_000, 80, false);
+        record_sample(&mut store, "p", 1_000 + 1800, 79, false);
+        record_sample(&mut store, "p", 1_000 + 3600, 60, true);
+        record_sample(&mut store, "p", 1_000 + 10_000, 78, false);
+        let day = chart_points(&store, "p", 1_000 + 10_000, RANGE_24H_SECS);
+        assert_eq!(day.len(), 4);
+        assert!(day.windows(2).all(|w| w[0].t <= w[1].t));
+        assert!(day[2].charging);
+        let short = chart_points(&store, "p", 1_000 + 10_000, 6_000);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].t, 1_000 + 10_000);
+        assert!(chart_points(&store, "missing", 1_000, RANGE_24H_SECS).is_empty());
+    }
+
+    #[test]
+    fn forecast_uses_the_conservative_trend_and_clamps_at_zero() {
+        let mut store = HistoryStore::default();
+        for i in 0..5 {
+            assert!(record_sample(
+                &mut store,
+                "p",
+                1000 + i * 1800,
+                80 - i as i64,
+                false
+            ));
+        }
+        let now = 1000 + 4 * 1800;
+        let points = forecast_points(&store, "p", now, 12 * 3600).unwrap();
+        assert_eq!(points.len(), 12);
+        // 76% at 2 points/hour: after one hour 74%, after 12 hours 52%.
+        assert_eq!(points[0].pct, 74);
+        assert_eq!(points[0].t, now + 3600);
+        assert_eq!(points[11].pct, 52);
+        assert!(points.windows(2).all(|w| w[0].pct >= w[1].pct));
+        // A low level reaches zero and stops early.
+        let mut low = HistoryStore::default();
+        for i in 0..5 {
+            record_sample(&mut low, "p", 1000 + i * 1800, 6 - i as i64, false);
+        }
+        let points = forecast_points(&low, "p", 1000 + 4 * 1800, 12 * 3600).unwrap();
+        assert!(points.len() <= 4);
+        assert_eq!(points.last().unwrap().pct, 0);
+        // Insufficient history: no forecast points.
+        let mut tiny = HistoryStore::default();
+        record_sample(&mut tiny, "p", 1, 80, false);
+        assert!(forecast_points(&tiny, "p", 1, 12 * 3600).is_none());
     }
 
     #[test]

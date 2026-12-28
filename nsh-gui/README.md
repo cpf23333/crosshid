@@ -28,6 +28,9 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 - **充电状态（2026-12-28 首版）**：设备包可选 listen `field.unit = "charge"`（0 未知 / 1 未充电 / 2 充电中）；Rapoo V2 加 `capabilities.charging`（status report 去掉 ID 后 offset 6，来自 Halo/BatteryHub 社区解析；真机充电回读待复核）；任务栏值文本追加 ⚡、hover「充电中」，充电时不触发告警并重新武装。
 - **诊断报告 & 设备设置（2026-12-28 首版）**：设置页「生成诊断报告」→ `%APPDATA%\crosshid\diagnostics.txt`（app/OS/arch、data_dir、taskbar.toml、设备包/能力/当前值、taskbar.log 最近 32 KiB）并打开 Notepad，无自动上传；「任务栏设备设置」弹窗新增名称、任务栏显示/隐藏、每设备告警阈值、禁用提醒（自动保存），保留图标/自定义图片。
 - **历史 / 预计续航（2026-12-28 首版）**：`history_enabled`（默认 true）写 `battery-history.json`，每设备最多每 30 分钟一点（充电切换可 60 秒），保留 30 天、文件上限 2MB（超限丢最旧样本）；hover 在近 24h 有 ≥4 个放电点、跨度 ≥2h、下降 ≥3pp 时仅显示保守「预计还可约 …」，充电/缺口不参与估算；设置页可关闭。未做历史图/12h forecast。
+- **last-known 断开区分（2026-12-28）**：采集快照区分 fresh 值与连接状态；`keep_disconnected=false`（默认）时只有仍在连接但暂无新读数的设备保留 last-known，真正断开的设备立即移除；设为 true 可让断开设备也保留到 `stale_grace_secs` 宽限期结束。设置页「已断开」可切换。
+- **诊断增强（2026-12-28）**：`diagnostics.txt` 新增 `hidapi scan` 的 HID 接口（VID/PID、interface、bus、usage page/usage、产品名）与各设备 24h/7d/30d 历史点数、ETA、12h forecast 摘要；自动把当前用户 profile 路径替换成 `%USERPROFILE%`、`\Users\<user>`；仍保留设备名/产品名/日志，分享前自行复查。
+- **历史数据层（2026-12-28）**：`battery_history::chart_points` 输出指定窗口内按时间排序的样本（充电样本保留并标记）、`forecast_points` 用与 ETA 相同的保守近期趋势按小时外推 12h 并在 0% 停止；hover 图表 UI 尚未实现。
 
 已完成并运行验证：
 

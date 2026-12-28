@@ -1557,6 +1557,22 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().dim_sleeping ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>已断开</Text>
+                    {[
+                      [false, "不保留"],
+                      [true, "保留到宽限结束"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().keep_disconnected ?? false) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().keep_disconnected ?? false) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("keep_disconnected", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().keep_disconnected ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>保留(秒)</Text>
                     <Input
                       class="w-20 h-8 rounded-md px-2"
@@ -1565,7 +1581,7 @@ function App() {
                       onChange={(e: any) => taskbarNumberField("stale_grace_secs", e.value)}
                     />
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      0=立即隐藏，默认 300 秒（最长 3600）；悬浮显示上次读数距今多久。
+                      0=立即隐藏，默认 300 秒（最长 3600）；默认仅对仍连接但暂无新读数的设备保留，已断开需单独开启保留；悬浮显示上次读数距今多久。
                     </Text>
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">

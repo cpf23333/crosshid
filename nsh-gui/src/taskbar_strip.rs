@@ -129,6 +129,8 @@ pub struct TaskbarConfig {
     pub dim_sleeping: bool,
     /// Keep last-known values for this many seconds (0 = hide immediately).
     pub stale_grace_secs: u32,
+    /// Also keep stale values for devices that are no longer detected (until the grace expires).
+    pub keep_disconnected: bool,
     /// Enable low-battery alerts (log + optional sound) once per discharge.
     pub low_battery_alert: bool,
     /// Alert threshold in percent (5-40).
@@ -178,6 +180,7 @@ impl Default for TaskbarConfig {
             item_gap: 6,
             dim_sleeping: true,
             stale_grace_secs: 300,
+            keep_disconnected: false,
             low_battery_alert: true,
             low_battery_threshold: 20,
             low_battery_sound: false,
@@ -1043,8 +1046,13 @@ pub fn icon_preview_data_url(state: &crate::State, pack_id: &str) -> Result<Stri
     }
 }
 
-fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
-    collect_devices_with(state, cfg, |pack| {
+struct DeviceSnapshot {
+    fresh: Vec<Chip>,
+    connected: BTreeSet<String>,
+}
+
+fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> DeviceSnapshot {
+    collect_devices_snapshot_with(state, cfg, |pack| {
         matches!(
             crosshid::hid::probe(pack),
             crosshid::hid::Probe::Connected { .. }
@@ -1052,11 +1060,20 @@ fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
     })
 }
 
+#[cfg(test)]
 fn collect_devices_with(
     state: &crate::State,
     cfg: &TaskbarConfig,
     connected: impl Fn(&crosshid::pack::DevicePack) -> bool,
 ) -> Vec<Chip> {
+    collect_devices_snapshot_with(state, cfg, connected).fresh
+}
+
+fn collect_devices_snapshot_with(
+    state: &crate::State,
+    cfg: &TaskbarConfig,
+    connected: impl Fn(&crosshid::pack::DevicePack) -> bool,
+) -> DeviceSnapshot {
     let entries: Vec<(Arc<crosshid::pack::DevicePack>, String, String, String)> = {
         let packs = state.packs.lock().unwrap();
         packs
@@ -1073,11 +1090,13 @@ fn collect_devices_with(
     };
     let values = state.values.lock().unwrap().clone();
     let mut out = Vec::new();
+    let mut connected_ids = BTreeSet::new();
     for (pack, name, model, dir) in entries {
         if !connected(&pack) {
             continue;
         }
         let id = pack.pack.id.clone();
+        connected_ids.insert(id.clone());
         let ov = cfg.device_overrides.get(&id);
         if ov.is_some_and(|o| o.hidden) {
             continue;
@@ -1137,7 +1156,10 @@ fn collect_devices_with(
         _ => {}
     }
     out.truncate(cfg.max_devices);
-    out
+    DeviceSnapshot {
+        fresh: out,
+        connected: connected_ids,
+    }
 }
 
 /// Composite one straight-alpha pixel over a premultiplied BGRA buffer.
@@ -1705,8 +1727,8 @@ fn left_limit(taskbar: HWND, own: HWND, taskbar_rect: &RECT, tray_left: i32) -> 
 
 fn refresh(ctx: &Arc<Ctx>) {
     let cfg = load_config();
-    let devices = collect_devices(&ctx.state, &cfg);
-    refresh_with_devices(ctx, cfg, devices);
+    let snapshot = collect_devices(&ctx.state, &cfg);
+    refresh_with_snapshot(ctx, cfg, snapshot);
 }
 
 fn sort_and_limit(chips: &mut Vec<Chip>, cfg: &TaskbarConfig) {
@@ -1737,6 +1759,7 @@ fn merge_last_known(
     last: &mut BTreeMap<String, LastKnown>,
     cfg: &TaskbarConfig,
     now: u64,
+    connected: &BTreeSet<String>,
 ) -> Vec<Chip> {
     let grace_ms = cfg.stale_grace_secs as u64 * 1000;
     if cfg.stale_grace_secs == 0 {
@@ -1758,7 +1781,9 @@ fn merge_last_known(
         );
     }
     last.retain(|pack, known| {
-        fresh_ids.contains(pack) || now.saturating_sub(known.seen_ms) <= grace_ms
+        fresh_ids.contains(pack)
+            || ((connected.contains(pack) || cfg.keep_disconnected)
+                && now.saturating_sub(known.seen_ms) <= grace_ms)
     });
     let mut out: Vec<Chip> = std::mem::take(&mut fresh);
     for (pack, known) in last.iter() {
@@ -1916,11 +1941,33 @@ fn emit_or_defer_alerts(
     }
 }
 
-fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chip>) {
+#[cfg(test)]
+fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, devices: Vec<Chip>) {
+    // Test/back-compat helper: every device passed here is treated as still
+    // connected. Production uses collect_devices + refresh_with_snapshot.
+    let connected = devices.iter().map(|c| c.pack.clone()).collect();
+    refresh_with_snapshot(
+        ctx,
+        cfg,
+        DeviceSnapshot {
+            fresh: devices,
+            connected,
+        },
+    );
+}
+
+fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSnapshot) {
     let mut ui = ctx.ui.lock().unwrap();
+    let mut devices = snapshot.fresh;
     ui.config = cfg.clone();
     if cfg.enabled {
-        devices = merge_last_known(devices, &mut ui.last_known, &cfg, now_ms());
+        devices = merge_last_known(
+            devices,
+            &mut ui.last_known,
+            &cfg,
+            now_ms(),
+            &snapshot.connected,
+        );
         devices.retain(|c| !cfg.device_overrides.get(&c.pack).is_some_and(|o| o.hidden));
         ui.last_known
             .retain(|pack, _| !cfg.device_overrides.get(pack).is_some_and(|o| o.hidden));
@@ -2665,6 +2712,7 @@ mod tests {
         assert_eq!(cfg.item_gap, 6);
         assert!(cfg.dim_sleeping);
         assert_eq!(cfg.stale_grace_secs, 300);
+        assert!(!cfg.keep_disconnected);
         assert!(cfg.low_battery_alert);
         assert_eq!(cfg.low_battery_threshold, 20);
         assert!(!cfg.low_battery_sound);
@@ -2767,17 +2815,27 @@ mod tests {
         let chips = sample_chips();
         let mut last = BTreeMap::new();
         let t0 = 1_000u64;
+        let connected: BTreeSet<String> = [chips[0].pack.clone(), chips[1].pack.clone()]
+            .into_iter()
+            .collect();
         let fresh = merge_last_known(
             vec![chips[0].clone(), chips[1].clone()],
             &mut last,
             &cfg,
             t0,
+            &connected,
         );
         assert_eq!(fresh.len(), 2);
         assert!(fresh.iter().all(|c| !c.stale && c.age_secs == 0));
 
         // One device goes quiet: its last value is retained as stale with age.
-        let quiet = merge_last_known(vec![chips[0].clone()], &mut last, &cfg, t0 + 10_000);
+        let quiet = merge_last_known(
+            vec![chips[0].clone()],
+            &mut last,
+            &cfg,
+            t0 + 10_000,
+            &connected,
+        );
         assert_eq!(quiet.len(), 2);
         let retained = quiet.iter().find(|c| c.pack == chips[1].pack).unwrap();
         assert!(retained.stale);
@@ -2793,14 +2851,15 @@ mod tests {
             &mut last,
             &cfg,
             t0 + 20_000,
+            &connected,
         );
         assert!(back.iter().all(|c| !c.stale && c.age_secs == 0));
 
         // Nothing fresh at grace exactly -> still retained; one ms past -> gone.
-        let at_limit = merge_last_known(vec![], &mut last, &cfg, t0 + 20_000 + 300_000);
+        let at_limit = merge_last_known(vec![], &mut last, &cfg, t0 + 20_000 + 300_000, &connected);
         assert_eq!(at_limit.len(), 2);
         assert!(at_limit.iter().all(|c| c.stale));
-        let expired = merge_last_known(vec![], &mut last, &cfg, t0 + 20_000 + 300_001);
+        let expired = merge_last_known(vec![], &mut last, &cfg, t0 + 20_000 + 300_001, &connected);
         assert!(expired.is_empty());
         assert!(last.is_empty());
     }
@@ -2813,15 +2872,73 @@ mod tests {
             ..Default::default()
         };
         let chips = sample_chips();
+        let connected: BTreeSet<String> = [chips[0].pack.clone()].into_iter().collect();
         assert_eq!(
-            merge_last_known(vec![chips[0].clone()], &mut last, &cfg, 1).len(),
+            merge_last_known(vec![chips[0].clone()], &mut last, &cfg, 1, &connected).len(),
             1
         );
-        assert!(merge_last_known(vec![], &mut last, &cfg, 2).is_empty());
+        assert!(merge_last_known(vec![], &mut last, &cfg, 2, &connected).is_empty());
         assert_eq!(age_text(0), "0 秒前");
         assert_eq!(age_text(59), "59 秒前");
         assert_eq!(age_text(300), "5 分钟前");
         assert_eq!(age_text(7_200), "2 小时前");
+    }
+
+    #[test]
+    fn disconnected_devices_drop_unless_keep_disconnected_is_enabled() {
+        let chips = sample_chips();
+        let mut cfg = TaskbarConfig::default();
+        let mut last = BTreeMap::new();
+        let now = 10_000u64;
+        let connected: BTreeSet<String> = [chips[0].pack.clone()].into_iter().collect();
+        let first = merge_last_known(
+            vec![chips[0].clone(), chips[1].clone()],
+            &mut last,
+            &cfg,
+            now,
+            &connected,
+        );
+        assert_eq!(first.len(), 2);
+
+        // Device 1 is still connected but quiet; device 2 is gone entirely.
+        let second = merge_last_known(
+            vec![chips[0].clone()],
+            &mut last,
+            &cfg,
+            now + 10_000,
+            &connected,
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].pack, chips[0].pack);
+        assert!(!last.contains_key(&chips[1].pack));
+
+        cfg.keep_disconnected = true;
+        let first = merge_last_known(
+            vec![chips[0].clone(), chips[1].clone()],
+            &mut last,
+            &cfg,
+            now,
+            &connected,
+        );
+        assert_eq!(first.len(), 2);
+        let kept = merge_last_known(
+            vec![chips[0].clone()],
+            &mut last,
+            &cfg,
+            now + 20_000,
+            &connected,
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|c| c.pack == chips[1].pack && c.stale));
+        let expired = merge_last_known(
+            vec![chips[0].clone()],
+            &mut last,
+            &cfg,
+            now + 20_000 + 300_001,
+            &connected,
+        );
+        assert_eq!(expired.len(), 1);
+        assert!(!last.contains_key(&chips[1].pack));
     }
 
     #[test]

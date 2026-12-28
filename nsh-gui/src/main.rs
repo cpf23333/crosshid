@@ -2,6 +2,7 @@
 
 //! CrossHid × NSH 迁移试验：Rust host（引擎桥）+ TSX 主窗口。
 
+mod battery_history;
 mod device_http;
 mod dw_text;
 mod taskbar_strip;

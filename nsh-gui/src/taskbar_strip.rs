@@ -133,6 +133,8 @@ pub struct TaskbarConfig {
     pub low_battery_sound: bool,
     /// Follow the first alert with reminders at 10% and 5%.
     pub low_battery_followups: bool,
+    /// Record local battery history (30-day JSON) for hover time-left estimates.
+    pub history_enabled: bool,
     #[serde(default)]
     pub device_overrides: BTreeMap<String, DeviceOverride>,
     pub icons: BTreeMap<String, IconOverride>,
@@ -172,6 +174,7 @@ impl Default for TaskbarConfig {
             low_battery_threshold: 20,
             low_battery_sound: false,
             low_battery_followups: true,
+            history_enabled: true,
             device_overrides: BTreeMap::new(),
             icons: BTreeMap::new(),
         }
@@ -463,6 +466,8 @@ struct Ui {
     config: TaskbarConfig,
     last_known: BTreeMap<String, LastKnown>,
     alert_states: BTreeMap<String, BatteryAlertState>,
+    history: crate::battery_history::HistoryStore,
+    history_loaded: bool,
     diag: Diag,
 }
 
@@ -1851,6 +1856,31 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chi
                 MessageBeep(0x30); // MB_ICONWARNING
             }
         }
+        if cfg.history_enabled {
+            if !ui.history_loaded {
+                ui.history = crate::battery_history::load();
+                ui.history_loaded = true;
+            }
+            let unix = now_ms() / 1000;
+            let mut changed = false;
+            for chip in &devices {
+                if !chip.stale
+                    && (0..=100).contains(&chip.pct)
+                    && crate::battery_history::record_sample(
+                        &mut ui.history,
+                        &chip.pack,
+                        unix,
+                        chip.pct,
+                        chip.charging,
+                    )
+                {
+                    changed = true;
+                }
+            }
+            if changed && let Err(e) = crate::battery_history::save(&ui.history) {
+                log_line("WARN", &format!("battery history save failed: {e}"));
+            }
+        }
     } else {
         ui.last_known.clear();
         ui.alert_states.clear();
@@ -2110,6 +2140,20 @@ fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND) {
         } else {
             format!("{} · 已连接 · 电量 {}%", chip.name, chip.pct)
         };
+        if ui.config.history_enabled
+            && !chip.stale
+            && !chip.charging
+            && let Some(minutes) = crate::battery_history::estimate_remaining_minutes(
+                &ui.history,
+                &chip.pack,
+                now_ms() / 1000,
+            )
+        {
+            ui.tip_text.push_str(&format!(
+                " · 预计还可 {}",
+                crate::battery_history::eta_text(minutes)
+            ));
+        }
         let (w, h) = measure_tip(&ui.tip_text);
         ui.tip_w = w;
         ui.tip_h = h;
@@ -2497,6 +2541,7 @@ mod tests {
         assert_eq!(cfg.low_battery_threshold, 20);
         assert!(!cfg.low_battery_sound);
         assert!(cfg.low_battery_followups);
+        assert!(cfg.history_enabled);
         assert!(cfg.icons.is_empty());
     }
 
@@ -2512,6 +2557,7 @@ mod tests {
         assert!(cfg.dim_sleeping);
         assert_eq!(cfg.stale_grace_secs, 300);
         assert_eq!(cfg.low_battery_threshold, 20);
+        assert!(cfg.history_enabled);
     }
 
     #[test]

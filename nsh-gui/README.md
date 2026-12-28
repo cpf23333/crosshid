@@ -27,6 +27,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 - **低电量提醒（2026-12-28）**：`low_battery_alert`（默认 true）、`low_battery_threshold`（5–40，默认 20）、`low_battery_followups`（默认 true，10%/5% 跟催）、`low_battery_sound`（默认 false）；仅 fresh 0–100%、非充电触发一次，比阈值高 >10pp 或充电后重新武装；触发写 `taskbar.log` WARN `battery alert:` 并可 `MessageBeep`；设置页可调；每设备阈值/禁用见设备设置。未做 Windows Toast/全屏静默/满电通知。
 - **充电状态（2026-12-28 首版）**：设备包可选 listen `field.unit = "charge"`（0 未知 / 1 未充电 / 2 充电中）；Rapoo V2 加 `capabilities.charging`（status report 去掉 ID 后 offset 6，来自 Halo/BatteryHub 社区解析；真机充电回读待复核）；任务栏值文本追加 ⚡、hover「充电中」，充电时不触发告警并重新武装。
 - **诊断报告 & 设备设置（2026-12-28 首版）**：设置页「生成诊断报告」→ `%APPDATA%\crosshid\diagnostics.txt`（app/OS/arch、data_dir、taskbar.toml、设备包/能力/当前值、taskbar.log 最近 32 KiB）并打开 Notepad，无自动上传；「任务栏设备设置」弹窗新增名称、任务栏显示/隐藏、每设备告警阈值、禁用提醒（自动保存），保留图标/自定义图片。
+- **历史 / 预计续航（2026-12-28 首版）**：`history_enabled`（默认 true）写 `battery-history.json`，每设备最多每 30 分钟一点（充电切换可 60 秒），保留 30 天、文件上限 2MB（超限丢最旧样本）；hover 在近 24h 有 ≥4 个放电点、跨度 ≥2h、下降 ≥3pp 时仅显示保守「预计还可约 …」，充电/缺口不参与估算；设置页可关闭。未做历史图/12h forecast。
 
 已完成并运行验证：
 

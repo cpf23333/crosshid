@@ -1620,6 +1620,27 @@ function App() {
                       仅新鲜 0–100% 读数触发；一次放电一次，比阈值高 10 以上或充电后重新武装；阈值 5–40%，默认 20；触发写 taskbar.log，声音默认关。
                     </Text>
                   </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>历史/预计续航</Text>
+                    {[
+                      [true, "记录（本地）"],
+                      [false, "关闭"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().history_enabled ?? true) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().history_enabled ?? true) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("history_enabled", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().history_enabled ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      写 battery-history.json：每设备最多 30 分钟一个点（充电切换可 60 秒），保留 30 天/≤2MB；hover 在 ≥4 点、≥2h、下降≥3pp 时给保守预计，无图表/插值。
+                    </Text>
+                  </View>
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>
                     设备图标：在左侧设备卡片的「图标…」中按设备单独配置；优先显示当前读数，无新读数时在保留时间内显示上次电量。
                   </Text>

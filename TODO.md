@@ -86,7 +86,9 @@
       充电时重新武装低电量提醒且不触发；真实充电回读仍待真机复核。
 - [x] **低电量提醒（2026-12-28 首版）**：全局阈值 5–40 默认 20，支持 10%/5% 跟催；仅 fresh 0–100%、非充电时触发一次，
       比阈值高 >10pp 或充电后重新武装；缺失/休眠不重复触发；触发写 WARN `battery alert:`，可选 `MessageBeep` 声音（默认关）；
-      每设备可改阈值/禁用提醒。未做：Windows Toast、全屏静默、满电通知。
+      每设备可改阈值/禁用提醒。**满电通知已加（2026-12-28）**：`full_charge_alert=true` 默认开；同一充电周期需先看到充电中
+      低于 100%，首次到 100% 写 `battery alert: full ...`（可选同一声音）；已在 100% 开始充电不触发、未拔电不重复、换周期重置。
+      未做：Windows Toast、全屏静默。
 - [x] **一键诊断报告（2026-12-28 首版）**：设置页「生成诊断报告」调用 `taskbar.diagnostics`，写 `%APPDATA%\crosshid\diagnostics.txt`
       并打开 Notepad；含 app/OS/arch、data_dir、taskbar.toml、设备包列表/能力/当前值、taskbar.log 最近 32 KiB。
       未做：HID 接口/集合枚举与自动脱敏（报告含本地路径注意复查），无自动上传。

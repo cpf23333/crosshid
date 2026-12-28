@@ -1624,8 +1624,24 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_sound ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>满电通知</Text>
+                    {[
+                      [true, "开"],
+                      [false, "关"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().full_charge_alert ?? true) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().full_charge_alert ?? true) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("full_charge_alert", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().full_charge_alert ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      仅新鲜 0–100% 读数触发；一次放电一次，比阈值高 10 以上或充电后重新武装；阈值 5–40%，默认 20；触发写 taskbar.log，声音默认关。
+                      仅新鲜 0–100% 读数触发；一次放电一次，比阈值高 10 以上或充电后重新武装；满电通知需先看到充电中低于 100%，每次充电只一次；触发写 taskbar.log，声音默认关。
                     </Text>
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">

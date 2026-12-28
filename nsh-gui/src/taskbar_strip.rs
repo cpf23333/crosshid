@@ -133,6 +133,8 @@ pub struct TaskbarConfig {
     pub low_battery_sound: bool,
     /// Follow the first alert with reminders at 10% and 5%.
     pub low_battery_followups: bool,
+    /// Notify once when a charging device is seen reaching 100%.
+    pub full_charge_alert: bool,
     /// Record local battery history (30-day JSON) for hover time-left estimates.
     pub history_enabled: bool,
     #[serde(default)]
@@ -174,6 +176,7 @@ impl Default for TaskbarConfig {
             low_battery_threshold: 20,
             low_battery_sound: false,
             low_battery_followups: true,
+            full_charge_alert: true,
             history_enabled: true,
             device_overrides: BTreeMap::new(),
             icons: BTreeMap::new(),
@@ -476,6 +479,8 @@ struct BatteryAlertState {
     armed: bool,
     fired_10: bool,
     fired_5: bool,
+    saw_charging_below_full: bool,
+    full_notified: bool,
 }
 
 impl Default for BatteryAlertState {
@@ -484,6 +489,8 @@ impl Default for BatteryAlertState {
             armed: true,
             fired_10: false,
             fired_5: false,
+            saw_charging_below_full: false,
+            full_notified: false,
         }
     }
 }
@@ -1791,6 +1798,30 @@ fn evaluate_battery_alerts(
             .unwrap_or(cfg.low_battery_threshold) as i64;
         let state = states.entry(chip.pack.clone()).or_default();
         let is_charging = charging.contains(&chip.pack);
+        if is_charging {
+            if cfg.full_charge_alert && chip.pct < 100 {
+                state.saw_charging_below_full = true;
+            }
+            if cfg.full_charge_alert
+                && chip.pct >= 100
+                && state.saw_charging_below_full
+                && !state.full_notified
+            {
+                state.full_notified = true;
+                state.saw_charging_below_full = false;
+                events.push(BatteryAlertEvent {
+                    pack: chip.pack.clone(),
+                    name: chip.name.clone(),
+                    kind: "full",
+                    pct: chip.pct,
+                });
+            }
+        } else {
+            // Unplugging starts a new charge cycle. A device first seen already
+            // at 100% charging has saw_charging_below_full=false -> no event.
+            state.saw_charging_below_full = false;
+            state.full_notified = false;
+        }
         if is_charging || chip.pct > threshold + 10 {
             state.armed = true;
             state.fired_10 = false;
@@ -2581,6 +2612,7 @@ mod tests {
         assert_eq!(cfg.low_battery_threshold, 20);
         assert!(!cfg.low_battery_sound);
         assert!(cfg.low_battery_followups);
+        assert!(cfg.full_charge_alert);
         assert!(cfg.history_enabled);
         assert!(cfg.icons.is_empty());
     }
@@ -2816,6 +2848,86 @@ mod tests {
         assert!(
             evaluate_battery_alerts(std::slice::from_ref(&invalid), &cfg, &mut states, &charging)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn full_charge_alert_fires_once_after_seen_below_full() {
+        let cfg = TaskbarConfig {
+            full_charge_alert: true,
+            ..Default::default()
+        };
+        let mut chip = sample_chips().remove(0);
+        let mut states = BTreeMap::new();
+        let mut charging = BTreeSet::new();
+        let mut tick =
+            |pct: i64, charge: bool, states: &mut BTreeMap<String, BatteryAlertState>| {
+                chip.pct = pct;
+                if charge {
+                    charging.insert(chip.pack.clone());
+                } else {
+                    charging.remove(&chip.pack);
+                }
+                evaluate_battery_alerts(std::slice::from_ref(&chip), &cfg, states, &charging)
+            };
+        assert!(tick(90, true, &mut states).is_empty());
+        assert_eq!(tick(100, true, &mut states)[0].kind, "full");
+        assert!(tick(100, true, &mut states).is_empty());
+        assert!(tick(99, true, &mut states).is_empty());
+        assert!(
+            tick(100, true, &mut states).is_empty(),
+            "still the same charge"
+        );
+        assert!(tick(80, false, &mut states).is_empty());
+        assert!(tick(90, true, &mut states).is_empty());
+        assert_eq!(
+            tick(100, true, &mut states)[0].kind,
+            "full",
+            "new charge cycle alerts again"
+        );
+
+        // A device first seen already full while charging must not fire.
+        let mut fresh_full = sample_chips().remove(1);
+        fresh_full.pct = 100;
+        let mut charging = BTreeSet::new();
+        charging.insert(fresh_full.pack.clone());
+        assert!(
+            evaluate_battery_alerts(
+                std::slice::from_ref(&fresh_full),
+                &cfg,
+                &mut states,
+                &charging
+            )
+            .is_empty()
+        );
+        // Disabling full-charge notifications suppresses the event.
+        let disabled = TaskbarConfig {
+            full_charge_alert: false,
+            ..cfg.clone()
+        };
+        let mut other = sample_chips().remove(2);
+        other.pct = 90;
+        let mut states = BTreeMap::new();
+        let mut charging = BTreeSet::new();
+        charging.insert(other.pack.clone());
+        assert!(
+            evaluate_battery_alerts(
+                std::slice::from_ref(&other),
+                &disabled,
+                &mut states,
+                &charging
+            )
+            .is_empty()
+        );
+        other.pct = 100;
+        assert!(
+            evaluate_battery_alerts(
+                std::slice::from_ref(&other),
+                &disabled,
+                &mut states,
+                &charging
+            )
+            .is_empty()
         );
     }
 

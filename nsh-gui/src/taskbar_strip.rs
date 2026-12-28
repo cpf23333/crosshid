@@ -145,6 +145,8 @@ pub struct TaskbarConfig {
     pub full_charge_alert: bool,
     /// Defer alert logs/sound while Windows reports a quiet/full-screen state.
     pub quiet_fullscreen: bool,
+    /// Hide the strip itself while a full-screen game/app/presentation is active.
+    pub hide_in_fullscreen: bool,
     /// Show a Windows notification-area balloon for low/full alerts (opt-in).
     pub toast_notifications: bool,
     /// Record local battery history (30-day JSON) for hover time-left estimates.
@@ -191,6 +193,7 @@ impl Default for TaskbarConfig {
             low_battery_followups: true,
             full_charge_alert: true,
             quiet_fullscreen: true,
+            hide_in_fullscreen: true,
             toast_notifications: false,
             history_enabled: true,
             device_overrides: BTreeMap::new(),
@@ -1922,6 +1925,20 @@ fn fullscreen_quiet_now() -> bool {
     }
 }
 
+fn notification_state_hides_strip(state: i32) -> bool {
+    matches!(
+        state,
+        QUNS_NOT_PRESENT | QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+    )
+}
+
+fn fullscreen_hides_strip_now() -> bool {
+    unsafe {
+        let mut state = 0;
+        SHQueryUserNotificationState(&mut state) >= 0 && notification_state_hides_strip(state)
+    }
+}
+
 /// Keep alert events pending while Windows is in a full-screen / quiet state;
 /// once quiet ends, return the pending events plus any new ones exactly once.
 fn emit_or_defer_alerts(
@@ -2144,6 +2161,22 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
     } else {
         ui.last_known.clear();
         ui.alert_states.clear();
+    }
+    if cfg.enabled && cfg.hide_in_fullscreen && fullscreen_hides_strip_now() {
+        ui.chips.clear();
+        ui.hover = None;
+        ui.shown = false;
+        unsafe {
+            ShowWindow(ui.hwnd, SW_HIDE);
+            ShowWindow(ui.tip_hwnd, SW_HIDE);
+        }
+        set_diag_state(
+            &mut ui,
+            "INFO",
+            "hidden:fullscreen",
+            "strip hidden: fullscreen app/game active (SHQueryUserNotificationState)",
+        );
+        return;
     }
     if !strip_visible(cfg.enabled, devices.len()) {
         ui.chips.clear();
@@ -2882,6 +2915,7 @@ mod tests {
         assert!(cfg.low_battery_followups);
         assert!(cfg.full_charge_alert);
         assert!(cfg.quiet_fullscreen);
+        assert!(cfg.hide_in_fullscreen);
         assert!(!cfg.toast_notifications);
         assert!(cfg.history_enabled);
         assert!(cfg.icons.is_empty());
@@ -3303,6 +3337,21 @@ mod tests {
         assert_eq!(flushed.len(), 2);
         assert!(pending.is_empty());
         assert!(emit_or_defer_alerts(&mut pending, Vec::new(), false).is_empty());
+    }
+
+    #[test]
+    fn fullscreen_states_hide_the_strip_but_quiet_time_does_not() {
+        for state in [
+            QUNS_NOT_PRESENT,
+            QUNS_BUSY,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            QUNS_PRESENTATION_MODE,
+        ] {
+            assert!(notification_state_hides_strip(state), "state={state}");
+        }
+        for state in [0, 5, 6, 7, 99] {
+            assert!(!notification_state_hides_strip(state), "state={state}");
+        }
     }
 
     #[test]
@@ -4005,6 +4054,8 @@ unit = "charge"
                 // This old sequence checks immediate hide; last-known grace is
                 // covered separately by merge_last_known tests.
                 stale_grace_secs: 0,
+                // The host desktop may be in a fullscreen game while tests run.
+                hide_in_fullscreen: false,
                 ..Default::default()
             };
             let ctx = Arc::new(Ctx {

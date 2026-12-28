@@ -1672,6 +1672,22 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().quiet_fullscreen ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>全屏游戏隐藏控件</Text>
+                    {[
+                      [true, "开"],
+                      [false, "关"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().hide_in_fullscreen ?? true) === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().hide_in_fullscreen ?? true) === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("hide_in_fullscreen", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().hide_in_fullscreen ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>系统通知</Text>
                     {[
                       [true, "开（托盘气泡）"],

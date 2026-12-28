@@ -5,6 +5,7 @@
 mod battery_history;
 mod device_http;
 mod dw_text;
+mod pack_manager;
 mod taskbar_strip;
 
 use std::fmt::Write as _;
@@ -1617,6 +1618,43 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             call.resolve(serde_json::to_value(pack_list(&s)).unwrap_or_default());
         });
     }
+    channel.handle("packs.manager", move |call| {
+        call.resolve(serde_json::to_value(pack_manager::status()).unwrap_or_default());
+    });
+    channel.handle("packs.importZip", move |call| {
+        let path = match str_arg(&call, "path").filter(|p| !p.trim().is_empty()) {
+            Some(path) => std::path::PathBuf::from(path),
+            None => match pack_manager::pick_zip_dialog() {
+                Ok(Some(path)) => std::path::PathBuf::from(path),
+                Ok(None) => {
+                    return call.resolve(serde_json::json!({ "cancelled": true }));
+                }
+                Err(e) => return call.reject(e),
+            },
+        };
+        match pack_manager::import_zip_file(&path) {
+            Ok(outcome) => call.resolve(
+                serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({"ok": true})),
+            ),
+            Err(e) => call.reject(e),
+        }
+    });
+    channel.handle(
+        "packs.installOfficial",
+        move |call| match pack_manager::install_official() {
+            Ok(outcome) => call.resolve(
+                serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({"ok": true})),
+            ),
+            Err(e) => call.reject(e),
+        },
+    );
+    channel.handle(
+        "packs.openReleases",
+        move |call| match pack_manager::open_official_releases() {
+            Ok(()) => call.resolve(serde_json::json!({ "ok": true })),
+            Err(e) => call.reject(e),
+        },
+    );
     {
         let s = state.clone();
         channel.handle("caps.get", move |call| {

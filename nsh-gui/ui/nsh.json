@@ -9,6 +9,10 @@
     "webview": { "hosts": [], "runtimeOrigin": true },
     "host": [
       "packs.list",
+      "packs.manager",
+      "packs.importZip",
+      "packs.installOfficial",
+      "packs.openReleases",
       "caps.get",
       "cap.set",
       "cap.action",

@@ -20,6 +20,21 @@
 [cpf23333/crosshid-devices](https://github.com/cpf23333/crosshid-devices)。
 本仓库只包含通用容器/引擎和 GUI；**安装包也不携带设备包**。
 
+### 普通用户：不需要 Git / 命令行 / Rust
+
+1. 运行 `CrossHid-NSH-Setup-x.y.z.exe` 安装并启动。
+2. 首次启动若还没有设备包，点击 **安装 / 更新官方设备包**：
+   应用会从 [设备库 GitHub Releases](https://github.com/cpf23333/crosshid-devices/releases)
+   下载官方目录 `packs-index.json` 和运行时 `crosshid-devices-runtime.zip`，
+   校验 SHA256 后只安装到 `<数据目录>\devices\`，然后自动重启加载。
+3. 离线或想安装别人分享的包：在设置页 **设备包 → 导入 ZIP…**，
+   选择运行时 ZIP 即可（同样只写入 `<数据目录>\devices\`，替换前会备份旧包）。
+
+设备包只从数据目录读取；安装目录、resources 和 target 中都不会出现第二份副本。
+官方源当前只托管在 GitHub Releases。
+
+### 开发者：从源码构建设备包
+
 开发时把设备库 clone 到本仓库的同级目录 `..\crosshid-devices`（或设置 `CROSSHID_DEVICES_REPO`）：
 
 ```powershell

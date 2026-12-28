@@ -161,6 +161,9 @@ function App() {
   const settingsScan = signal<string[]>([]);
   const settingsChanged = signal(false);
   const restarting = signal(false);
+  const packManager = signal<any>(null);
+  const packManagerMsg = signal("");
+  const packManagerBusy = signal(false);
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
   const taskbarBgInput = signal("");
@@ -568,11 +571,12 @@ function App() {
       const list: any = await host.call("packs.list");
       packs.set(list);
       await refreshIconPreviews();
+      await loadPackManager();
       const first = list.find((p: any) => p.supportedHere) || list[0];
       if (first) {
         await selectPack(first.id);
       } else {
-        status.set("没有设备包。请把设备包放到数据目录的 devices/ 下。");
+        status.set("尚未安装设备包。请在右侧安装官方设备包或导入 ZIP。");
       }
       if (OVERLAYS_ENABLED) {
         try {
@@ -762,6 +766,8 @@ function App() {
       settingsMsg.set("");
       settingsScan.set([]);
       settingsChanged.set(false);
+      packManagerMsg.set("");
+      await loadPackManager();
       taskbarMsg.set("");
       taskbarDirty.set(false);
       taskbarSaving.set(false);
@@ -1075,6 +1081,74 @@ function App() {
     }
   }
 
+  async function loadPackManager() {
+    try {
+      const st: any = await host.call("packs.manager");
+      packManager.set(st);
+    } catch (e: any) {
+      packManagerMsg.set("读取设备包状态失败: " + (e.message || e));
+    }
+  }
+
+  function restartAfterPackChange() {
+    restarting.set(true);
+    setTimeout(async () => {
+      try {
+        await host.call("app.restart");
+      } catch (e: any) {
+        restarting.set(false);
+        packManagerMsg.set("设备包已安装，但自动重启失败；请手动重启 CrossHid。");
+      }
+    }, 1200);
+  }
+
+  async function importPackZip() {
+    if (packManagerBusy() || restarting()) return;
+    packManagerBusy.set(true);
+    packManagerMsg.set("请选择设备包 ZIP 文件…");
+    try {
+      const r: any = await host.call("packs.importZip", {});
+      if (!r || r.cancelled) {
+        packManagerMsg.set("未选择 ZIP 文件。");
+        return;
+      }
+      packManagerMsg.set((r.message || "设备包已导入") + "，正在重启以加载新设备…");
+      await loadPackManager();
+      restartAfterPackChange();
+    } catch (e: any) {
+      packManagerMsg.set("导入失败: " + (e.message || e));
+    } finally {
+      packManagerBusy.set(false);
+    }
+  }
+
+  async function installOfficialPacks() {
+    if (packManagerBusy() || restarting()) return;
+    packManagerBusy.set(true);
+    packManagerMsg.set("正在连接 GitHub Releases 检查官方设备包…");
+    try {
+      const r: any = await host.call("packs.installOfficial", {});
+      packManagerMsg.set(r.message || (r.upToDate ? "官方设备包已是最新版本。" : "官方设备包已安装/更新。"));
+      await loadPackManager();
+      if (!r.upToDate && r.installed && r.installed.length > 0) {
+        restartAfterPackChange();
+      }
+    } catch (e: any) {
+      packManagerMsg.set("官方设备包更新失败: " + (e.message || e));
+    } finally {
+      packManagerBusy.set(false);
+    }
+  }
+
+  async function openOfficialReleases() {
+    try {
+      await host.call("packs.openReleases", {});
+      packManagerMsg.set("已打开 GitHub Releases 页面；可下载运行时 ZIP 后点击「导入 ZIP…」。");
+    } catch (e: any) {
+      packManagerMsg.set("打开 GitHub Releases 失败: " + (e.message || e));
+    }
+  }
+
   async function restartApp() {
     restarting.set(true);
     settingsMsg.set("正在重启…");
@@ -1138,7 +1212,7 @@ function App() {
         >
         <View class="flex-1 p-3 gap-2">
           {packs().length === 0 ? (
-            <Text class="text-xs" style={{ color: "#8b93a1" }}>没有找到设备包</Text>
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>尚未安装设备包</Text>
           ) : null}
           <Scroll class="flex-1">
             <View class="gap-2">
@@ -1184,6 +1258,54 @@ function App() {
         {view() === "settings" ? (
           <Scroll class="flex-1">
           <View class="gap-3 pb-4 pr-1">
+            <View class="rounded-xl p-4 gap-2 border" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}>
+              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>设备包</Text>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                设备支持由独立的设备包提供。推荐直接安装/更新官方设备包；也可以导入别人分享或自己下载的运行时 ZIP。全程不需要 Git 或命令行。
+              </Text>
+              <View class="flex-row flex-wrap gap-2 items-center">
+                <View
+                  class="rounded-lg px-4 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                  style={{ backgroundColor: packManagerBusy() || restarting() ? "rgba(255,255,255,0.05)" : accentSolid() }}
+                  onPress={() => { if (!packManagerBusy() && !restarting()) installOfficialPacks(); }}
+                >
+                  <Text class="text-sm" style={{ color: "#e6e8ec" }}>{packManagerBusy() ? "处理中…" : "安装 / 更新官方设备包"}</Text>
+                </View>
+                <View
+                  class="rounded-lg border px-4 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20"
+                  style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37", opacity: packManagerBusy() || restarting() ? 0.5 : 1 }}
+                  onPress={() => { if (!packManagerBusy() && !restarting()) importPackZip(); }}
+                >
+                  <Text class="text-sm" style={{ color: "#e6e8ec" }}>导入 ZIP…</Text>
+                </View>
+                <View
+                  class="rounded-lg border px-4 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20"
+                  style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}
+                  onPress={openOfficialReleases}
+                >
+                  <Text class="text-sm" style={{ color: "#e6e8ec" }}>打开发布页</Text>
+                </View>
+              </View>
+              {packManagerMsg() ? (
+                <Text class="text-xs" style={{ color: /失败|错误|无法|拒绝|不匹配|不支持/.test(packManagerMsg()) ? "#d95555" : "#8b93a1" }}>
+                  {packManagerMsg()}
+                </Text>
+              ) : null}
+              {packManager() && packManager().installed && packManager().installed.length > 0 ? (
+                <View class="gap-1">
+                  {packManager().installed.map((p: any) => (
+                    <Text class="text-xs" style={{ color: p.error ? "#d95555" : "#c7cdd6" }}>
+                      {p.error ? "✗ " + p.id + "：" + p.error : "✓ " + p.name + "  v" + p.version + (p.supportedHere ? "" : "（当前系统不支持）")}
+                    </Text>
+                  ))}
+                </View>
+              ) : (
+                <Text class="text-xs" style={{ color: "#8b93a1" }}>当前数据目录里还没有设备包。</Text>
+              )}
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                官方源：GitHub Releases（cpf23333/crosshid-devices）。设备包始终只安装在当前数据目录的 devices\ 下；替换前会备份旧包。
+              </Text>
+            </View>
             <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>设置 · 数据目录</Text>
             <Text class="text-xs" style={{ color: "#8b93a1" }}>
               设备包放在 &lt;数据目录&gt;\devices\（每个设备一个含 device.toml 的子目录）；state.toml 与 backup\ 也在这个目录下。
@@ -1942,6 +2064,44 @@ function App() {
                 <Text class="text-white text-sm">返回</Text>
               </View>
             </View>
+          </View>
+        ) : packs().length === 0 ? (
+          <View class="flex-1 items-center justify-center gap-3">
+            <Text class="text-xl font-semibold" style={{ color: "#e6e8ec" }}>还没有安装设备包</Text>
+            <Text class="text-sm" style={{ color: "#8b93a1", maxWidth: 560, textAlign: "center" }}>
+              CrossHid 本身不内置任何鼠标或键盘型号。设备支持由独立的设备包提供：点击下面按钮从 GitHub Releases 一键安装官方设备包，或者选择下载好的运行时 ZIP 导入。
+            </Text>
+            <View class="flex-row flex-wrap gap-2 items-center justify-center">
+              <View
+                class="rounded-lg px-5 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ backgroundColor: packManagerBusy() || restarting() ? "rgba(255,255,255,0.05)" : accentSolid() }}
+                onPress={() => { if (!packManagerBusy() && !restarting()) installOfficialPacks(); }}
+              >
+                <Text class="text-sm" style={{ color: "#e6e8ec" }}>{packManagerBusy() ? "处理中…" : "安装 / 更新官方设备包"}</Text>
+              </View>
+              <View
+                class="rounded-lg border px-5 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20"
+                style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37", opacity: packManagerBusy() || restarting() ? 0.5 : 1 }}
+                onPress={() => { if (!packManagerBusy() && !restarting()) importPackZip(); }}
+              >
+                <Text class="text-sm" style={{ color: "#e6e8ec" }}>导入 ZIP…</Text>
+              </View>
+              <View
+                class="rounded-lg border px-5 py-2 cursor-pointer hover:bg-white/10 active:bg-white/20"
+                style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}
+                onPress={openOfficialReleases}
+              >
+                <Text class="text-sm" style={{ color: "#e6e8ec" }}>打开发布页</Text>
+              </View>
+            </View>
+            {packManagerMsg() ? (
+              <Text class="text-xs" style={{ color: /失败|错误|无法|拒绝|不匹配|不支持/.test(packManagerMsg()) ? "#d95555" : "#8b93a1", maxWidth: 600, textAlign: "center" }}>
+                {packManagerMsg()}
+              </Text>
+            ) : null}
+            <Text class="text-xs" style={{ color: "#8b93a1" }}>
+              官方设备包来自 GitHub Releases（cpf23333/crosshid-devices）。安装完成后应用会自动重启。
+            </Text>
           </View>
         ) : selectedPack() && selectedPack().hasUi && selectedPack().uiMode !== "generic" ? (
           <View class="flex-1">

@@ -48,8 +48,16 @@
       → ID2D1DCRenderTarget（GDI 兼容、预乘 BGRA）→ 预乘 alpha 合成，失败自动回退 GDI；线程内缓存资源；
       单测与预览 `target/taskbar-dwrite-*.png`，nsh-gui 24 tests 全绿。
 - [ ] **DirectWrite 目测验收 / 默认选择**：需本地桌面看实际任务栏效果，再决定是否把 `font_render` 默认改为 dwrite。
-- [ ] **安装包实际安装冒烟**（改动本机环境，需用户明确授权）：安装 / 启动 / 托盘 / 任务栏窗口 /
-      数据目录；确认发布目录没有 `devices/` 副本。
+- [x] **安装包实际安装冒烟**（2026-12-28，用户授权）：新版 `CrossHid-NSH-Setup-0.1.0.exe`
+      静默安装 exit 0 到 `%LOCALAPPDATA%\Programs\CrossHid NSH`；安装 exe 哈希与 dist 一致，
+      UI bundle/capabilities 与 dist 一致（含 taskbar.fonts/openLog）；安装目录无 `devices/`，
+      真实数据目录设备包保留；从安装目录启动 PID 40032，主窗口 CrossHid，taskbar.log 记录
+      started + hidden:no-battery（休眠）。未卸载，已留在安装版运行。
+- [x] **全离线回归 + CI（2026-12-28）**：root fmt、clippy all-targets、cargo test --lib 60 passed、
+      guard-selftest 9/9、lock --check 通过；nsh-gui 24 tests、clippy all-targets、fmt 通过；
+      `.github/workflows/ci.yml` 新增 `nsh-gui` job（windows-latest：fmt / clippy / cargo test --bin crosshid-nsh）。
+- [ ] **设备库 verify/replay 基线对齐**：本地 `crosshid-devices@17c7f75` 的设备包与旧 fixtures 不匹配，
+      verify/replay 8 组中 7 组失败（未修改设备库；属既有基线问题），需要设备库侧更新夹具/包后再作为回归门。
 
 ### 需本地桌面或真实环境
 

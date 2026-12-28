@@ -9,6 +9,7 @@
 - **主题色（2026-12-28）**：设置页「主题色」支持绿色（默认）、蓝色、橙色、紫色预设和 `#RRGGBB` 自定义色；保存到 `settings.toml` 的 `[ui] accent`，通过 `theme.get`/`theme.save` 即时生效。影响主窗口外壳的选中边框、主按钮、强调文字；同时向设备 HTML 注入 `--xh-accent` / `--xh-accent-soft` / `--xh-on-accent` / `--xh-theme` CSS 变量，T88/Rapoo 的 `style.css` 已改为消费这些变量（opt-in，旧包仍用自身配色）；默认绿色保持与设备列表选中态一致。
 - **任务栏外观（2026-12-28）**：`taskbar.toml` 新增 `background`（`auto` 采样任务栏 / `none` 透明 / `#RRGGBB` 自定义）、`name_align` 与 `value_align`（各 `left`/`right`，支持设备名靠左、电量靠右）和 `item_gap`（默认 6px）。透明模式使用 `WS_EX_LAYERED` + `UpdateLayeredWindow` per-pixel alpha；**默认背景为 `none`**（无背景）。设置页任务栏设置修改的是草稿，点击「保存任务栏设置」才持久化并刷新任务栏；设备卡片的图标弹窗仍自动保存。文字使用常规字重的可配置字体家族和字号（默认 Microsoft YaHei 9pt；可切换 pt/px 单位，px 模式可填 6–32px；设置页支持手填字体名或快捷切换微软雅黑 / 微软雅黑 UI / Segoe UI，tooltip 固定 Microsoft YaHei UI 13px）；渲染对齐 TrafficMonitor：ClearType RGB 覆盖率恢复 alpha、双行窗口 32px@96 DPI（每行 16px）、左右/列间 8px、默认标签-数值间距 6px、随 DPI 缩放。定时刷新同时直接重绘分层窗口，避免停在全透明空白状态。
 - **设备列表侧栏（2026-12-28）**：默认宽 280px；使用 NSH `ResizablePanelGroup`，可拖动列表与详情间的分隔条在 220–480px 间调节，宽度自动保存到 `settings.toml` 的 `[ui] sidebar_width`。任务栏图标的直接入口为设备卡片右侧 `⋮`（弹窗编辑，无单项下拉菜单）。
+- **任务栏诊断（2026-12-28）**：原生任务栏线程写 `%APPDATA%\crosshid\taskbar.log`（512 KiB 轮转 `.1`），按状态变化记录启动、隐藏原因、布局/设备变化、首帧渲染成功、`SetWindowPos` / `UpdateLayeredWindow` 失败与看门狗恢复，不逐秒刷屏。若应为可见但连续 3 秒没有成功分层渲染，1 秒定时器上的看门狗会强制 hide/show + `SetWindowPos` + 重绘（最多每 5 秒一次），并记录结果。日志 I/O 失败不影响任务栏。
 
 已完成并运行验证：
 

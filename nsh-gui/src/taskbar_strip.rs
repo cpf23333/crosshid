@@ -7,8 +7,11 @@
 //! re-discovering the taskbar on every refresh.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -39,8 +42,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
+const LOG_FILE: &str = "taskbar.log";
+const LOG_MAX_BYTES: u64 = 512 * 1024;
 const TIMER_ID: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WATCHDOG_STALE_MS: u64 = 3_000;
+const WATCHDOG_COOLDOWN_MS: u64 = 5_000;
+const ERROR_LOG_INTERVAL_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -165,11 +173,34 @@ fn config_path() -> PathBuf {
 }
 
 pub fn load_config() -> TaskbarConfig {
-    std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| toml::from_str::<TaskbarConfig>(&s).ok())
-        .unwrap_or_default()
-        .normalized()
+    let path = config_path();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            reset_config_diag();
+            return TaskbarConfig::default();
+        }
+        Err(e) => {
+            report_config_issue(format!(
+                "读取任务栏配置失败 ({})：{e}；本次使用默认配置",
+                path.display()
+            ));
+            return TaskbarConfig::default();
+        }
+    };
+    match toml::from_str::<TaskbarConfig>(&raw) {
+        Ok(config) => {
+            reset_config_diag();
+            config.normalized()
+        }
+        Err(e) => {
+            report_config_issue(format!(
+                "解析任务栏配置失败 ({})：{e}；本次使用默认配置",
+                path.display()
+            ));
+            TaskbarConfig::default()
+        }
+    }
 }
 
 pub fn save_config(config: &TaskbarConfig) -> Result<TaskbarConfig, String> {
@@ -291,7 +322,7 @@ struct Chip {
     value_x: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum IconSource {
     Builtin(&'static str),
     File(PathBuf),
@@ -300,6 +331,20 @@ enum IconSource {
 struct Ctx {
     state: Arc<crate::State>,
     ui: Mutex<Ui>,
+}
+
+#[derive(Default)]
+struct Diag {
+    last_state: String,
+    last_render_ok_ms: u64,
+    last_render_error_log_ms: u64,
+    last_watchdog_ms: u64,
+    consecutive_render_failures: u32,
+    render_ok_total: u64,
+    render_fail_total: u64,
+    watchdog_recoveries: u32,
+    awaiting_first_render: bool,
+    invalid_sample_logged: bool,
 }
 
 #[derive(Default)]
@@ -322,6 +367,7 @@ struct Ui {
     tip_w: i32,
     tip_h: i32,
     config: TaskbarConfig,
+    diag: Diag,
 }
 
 // HWNDs are only touched on the strip's own window thread; the Arc is shared
@@ -329,6 +375,86 @@ struct Ui {
 unsafe impl Send for Ui {}
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CONFIG_DIAG: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Append one line to the taskbar diagnostic log, rotating at 512 KiB.
+/// Logging must never affect the strip: all I/O errors are ignored.
+fn append_log(path: &Path, level: &str, message: &str) {
+    let guard = LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = guard.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.len() >= LOG_MAX_BYTES
+    {
+        let rotated = path.with_file_name(format!(
+            "{}.1",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| LOG_FILE.into())
+        ));
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(path, &rotated);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(
+        file,
+        "{} pid={} [{}] {}",
+        now_ms(),
+        std::process::id(),
+        level,
+        message
+    );
+}
+
+fn log_line(level: &str, message: &str) {
+    append_log(
+        &crosshid::settings::data_dir().join(LOG_FILE),
+        level,
+        message,
+    );
+}
+
+fn reset_config_diag() {
+    if let Some(last) = CONFIG_DIAG.get() {
+        last.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Config parse errors repeat every 1-second refresh; log only when the error
+/// text changes so the taskbar log stays useful.
+fn report_config_issue(message: String) {
+    let last = CONFIG_DIAG.get_or_init(|| Mutex::new(String::new()));
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != message {
+        *last = message.clone();
+        drop(last);
+        log_line("WARN", &message);
+    }
+}
+
+fn set_diag_state(ui: &mut Ui, level: &str, key: &str, message: &str) {
+    if ui.diag.last_state == key {
+        return;
+    }
+    ui.diag.last_state.clear();
+    ui.diag.last_state.push_str(key);
+    ui.diag.awaiting_first_render = key.starts_with("shown:");
+    if !message.is_empty() {
+        log_line(level, message);
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -458,6 +584,50 @@ fn screen_dpi() -> i32 {
     }
 }
 
+fn dpi_scale(pixel: i32, dpi: i32) -> i32 {
+    (pixel * dpi + 48) / 96
+}
+
+fn requested_font_px(cfg: &TaskbarConfig, dpi: i32) -> i32 {
+    if cfg.font_unit == "px" {
+        cfg.font_px.clamp(6, 32)
+    } else {
+        ((cfg.font_pt * dpi + 36) / 72).max(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StripMetrics {
+    height: i32,
+    row_h: i32,
+    font_px: i32,
+    item_space: i32,
+}
+
+/// Pure layout math for the taskbar strip. Keeping this independent from HWND
+/// calls makes the TrafficMonitor-style metrics testable without a desktop.
+fn strip_metrics(task_h: i32, rows: usize, cfg: &TaskbarConfig, dpi: i32) -> StripMetrics {
+    let rows = rows.max(1);
+    let available_h = (task_h - 6).max(20);
+    // TrafficMonitor uses DPI(32) for a two-line taskbar window (two 16px
+    // rows at 96 DPI) and scales font points with the taskbar DPI.
+    let target_h = if rows <= 2 {
+        dpi_scale(32, dpi)
+    } else {
+        dpi_scale(16, dpi) * rows as i32
+    };
+    let h = target_h.min(available_h).max(rows as i32 * 12);
+    let row_h = (h / rows as i32).max(1);
+    let height = row_h * rows as i32;
+    let font_px = requested_font_px(cfg, dpi).min((row_h - 2).max(8)).max(6);
+    StripMetrics {
+        height,
+        row_h,
+        font_px,
+        item_space: dpi_scale(8, dpi),
+    }
+}
+
 fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -> (Vec<Chip>, i32) {
     unsafe {
         let dc = GetDC(std::ptr::null_mut());
@@ -493,7 +663,7 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
         let mut out = Vec::with_capacity(count);
         // TrafficMonitor's default item_space is 8 DIPs on both sides and
         // between columns; keep that rhythm instead of extra inner padding.
-        let item_space = (8 * screen_dpi() + 48) / 96;
+        let item_space = dpi_scale(8, screen_dpi());
         let mut x = item_space;
         for (col, col_w) in col_widths.iter().enumerate() {
             for row in 0..rows {
@@ -575,6 +745,48 @@ fn user_icon_file(raw: &str) -> Option<PathBuf> {
     }
 }
 
+fn builtin_icon_source(kind: &str) -> IconSource {
+    IconSource::Builtin(match kind {
+        "mouse" => "mouse",
+        "keyboard" => "keyboard",
+        "gamepad" => "gamepad",
+        "headset" => "headset",
+        _ => "default",
+    })
+}
+
+/// Pure precedence for explicit sources: manual override (custom file or
+/// built-in type) > device-pack icon > declared device type. Returns None when
+/// HID usage detection / the default remains to be applied by the caller.
+fn pick_explicit_icon(
+    over: Option<&IconOverride>,
+    custom_file: Option<PathBuf>,
+    pack_icon: Option<PathBuf>,
+    device_type: Option<&str>,
+) -> Option<IconSource> {
+    if let Some(over) = over {
+        match over.mode.as_str() {
+            "custom" => {
+                if let Some(path) = custom_file {
+                    return Some(IconSource::File(path));
+                }
+                // A missing/broken custom file falls through to automatic sources.
+            }
+            mode if crosshid::pack::valid_device_type(mode) => {
+                return Some(builtin_icon_source(mode));
+            }
+            _ => {}
+        }
+    }
+    if let Some(path) = pack_icon {
+        return Some(IconSource::File(path));
+    }
+    if let Some(kind) = device_type.filter(|t| crosshid::pack::valid_device_type(t)) {
+        return Some(builtin_icon_source(kind));
+    }
+    None
+}
+
 /// Resolve the taskbar icon with precedence:
 /// user override > device-pack icon > declared type > HID usage detection > default.
 fn resolve_icon(
@@ -582,51 +794,23 @@ fn resolve_icon(
     pack_dir: &str,
     cfg: &TaskbarConfig,
 ) -> IconSource {
-    if let Some(over) = cfg.icons.get(&pack.pack.id) {
-        match over.mode.as_str() {
-            "custom" => {
-                if let Some(path) = user_icon_file(&over.path) {
-                    return IconSource::File(path);
-                }
-                // A missing/broken custom file falls through to automatic sources.
-            }
-            mode if crosshid::pack::valid_device_type(mode) => {
-                return IconSource::Builtin(match mode {
-                    "keyboard" => "keyboard",
-                    "gamepad" => "gamepad",
-                    "headset" => "headset",
-                    "default" => "default",
-                    _ => "mouse",
-                });
-            }
-            _ => {}
-        }
-    }
-    if let Some(path) = pack
+    let over = cfg.icons.get(&pack.pack.id);
+    let custom_file = over
+        .filter(|o| o.mode == "custom")
+        .and_then(|o| user_icon_file(&o.path));
+    let pack_icon = pack
         .ui
         .as_ref()
         .and_then(|ui| ui.taskbar.as_ref())
         .and_then(|tb| tb.icon.as_deref())
-        .and_then(|raw| pack_icon_file(pack_dir, raw))
+        .and_then(|raw| pack_icon_file(pack_dir, raw));
+    if let Some(icon) =
+        pick_explicit_icon(over, custom_file, pack_icon, pack.device.r#type.as_deref())
     {
-        return IconSource::File(path);
-    }
-    if let Some(kind) = pack
-        .device
-        .r#type
-        .as_deref()
-        .filter(|t| crosshid::pack::valid_device_type(t))
-    {
-        return IconSource::Builtin(match kind {
-            "keyboard" => "keyboard",
-            "gamepad" => "gamepad",
-            "headset" => "headset",
-            "default" => "default",
-            _ => "mouse",
-        });
+        return icon;
     }
     if let Some(kind) = crosshid::hid::detect_kind(pack) {
-        return IconSource::Builtin(kind);
+        return builtin_icon_source(kind);
     }
     IconSource::Builtin("default")
 }
@@ -854,7 +1038,59 @@ fn draw_text_mask(
     }
 }
 
-/// Render the `background = "none"` mode with per-pixel alpha via UpdateLayeredWindow.
+fn note_render_failure(ctx: &Arc<Ctx>, stage: &str, error: u32) {
+    let now = now_ms();
+    let (should_log, count) = {
+        let mut ui = ctx.ui.lock().unwrap();
+        ui.diag.consecutive_render_failures = ui.diag.consecutive_render_failures.saturating_add(1);
+        ui.diag.render_fail_total = ui.diag.render_fail_total.saturating_add(1);
+        let should_log =
+            now.saturating_sub(ui.diag.last_render_error_log_ms) >= ERROR_LOG_INTERVAL_MS;
+        if should_log {
+            ui.diag.last_render_error_log_ms = now;
+        }
+        (should_log, ui.diag.consecutive_render_failures)
+    };
+    if should_log {
+        log_line(
+            "ERROR",
+            &format!(
+                "taskbar render failed at {stage}: error={error}, consecutive_failures={count}"
+            ),
+        );
+    }
+}
+
+fn note_render_success(ctx: &Arc<Ctx>, width: i32, height: i32) {
+    let now = now_ms();
+    let message = {
+        let mut ui = ctx.ui.lock().unwrap();
+        let previous_failures = ui.diag.consecutive_render_failures;
+        let first = ui.diag.awaiting_first_render;
+        ui.diag.last_render_ok_ms = now;
+        ui.diag.consecutive_render_failures = 0;
+        ui.diag.render_ok_total = ui.diag.render_ok_total.saturating_add(1);
+        ui.diag.awaiting_first_render = false;
+        if previous_failures > 0 {
+            Some(format!(
+                "UpdateLayeredWindow recovered after {previous_failures} failure(s): {width}x{height}; ok_total={}, fail_total={}, watchdog_recoveries={}",
+                ui.diag.render_ok_total, ui.diag.render_fail_total, ui.diag.watchdog_recoveries
+            ))
+        } else if first {
+            Some(format!(
+                "first layered frame rendered: {width}x{height}; ok_total={}, watchdog_recoveries={}",
+                ui.diag.render_ok_total, ui.diag.watchdog_recoveries
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(message) = message {
+        log_line("INFO", &message);
+    }
+}
+
+/// Render both opaque and transparent modes with per-pixel alpha via UpdateLayeredWindow.
 /// Transparent pixels get alpha=1 (imperceptible) so the whole strip remains hit-testable.
 fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     let (w, h, font_px, font_family, fg, bg, chips, hover, hover_bg, style, transparent) = {
@@ -940,12 +1176,14 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             0,
         );
         if mem.is_null() || bmp.is_null() || bits.is_null() {
+            let err = windows_sys::Win32::Foundation::GetLastError();
             if !bmp.is_null() {
                 DeleteObject(bmp as _);
             }
             if !mem.is_null() {
                 DeleteDC(mem);
             }
+            note_render_failure(ctx, "CreateDIBSection", err);
             return;
         }
         std::ptr::copy_nonoverlapping(buf.as_ptr(), bits as *mut u8, buf.len());
@@ -959,7 +1197,7 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        UpdateLayeredWindow(
+        let ok = UpdateLayeredWindow(
             hwnd,
             screen,
             std::ptr::null(),
@@ -970,11 +1208,21 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             &blend,
             ULW_ALPHA,
         );
+        let err = if ok == 0 {
+            windows_sys::Win32::Foundation::GetLastError()
+        } else {
+            0
+        };
         enforce_arrow_if_over(hwnd);
         ReleaseDC(std::ptr::null_mut(), screen);
         SelectObject(mem, old);
         DeleteObject(bmp as _);
         DeleteDC(mem);
+        if ok != 0 {
+            note_render_success(ctx, w, h);
+        } else {
+            note_render_failure(ctx, "UpdateLayeredWindow", err);
+        }
     }
 }
 
@@ -1103,13 +1351,28 @@ fn refresh(ctx: &Arc<Ctx>) {
     let mut devices = collect_devices(&ctx.state, &cfg);
     let mut ui = ctx.ui.lock().unwrap();
     ui.config = cfg.clone();
-    if !cfg.enabled || devices.is_empty() {
+    if !strip_visible(cfg.enabled, devices.len()) {
         ui.chips.clear();
         ui.hover = None;
         ui.shown = false;
         unsafe {
             ShowWindow(ui.hwnd, SW_HIDE);
             ShowWindow(ui.tip_hwnd, SW_HIDE);
+        }
+        if !cfg.enabled {
+            set_diag_state(
+                &mut ui,
+                "INFO",
+                "hidden:disabled",
+                "strip hidden: enabled=false",
+            );
+        } else {
+            set_diag_state(
+                &mut ui,
+                "INFO",
+                "hidden:no-battery",
+                "strip hidden: no device with a readable battery percentage",
+            );
         }
         return;
     }
@@ -1118,31 +1381,24 @@ fn refresh(ctx: &Arc<Ctx>) {
         if taskbar.is_null() {
             ui.shown = false;
             ShowWindow(ui.hwnd, SW_HIDE);
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            set_diag_state(
+                &mut ui,
+                "WARN",
+                "hidden:taskbar-missing",
+                &format!("strip hidden: Shell_TrayWnd not found (GetLastError={err})"),
+            );
             return;
         }
         let mut tr = RECT::default();
         GetWindowRect(taskbar, &mut tr);
         let task_h = (tr.bottom - tr.top).max(1);
         let rows = cfg.rows.min(devices.len()).max(1);
-        let available_h = (task_h - 6).max(20);
         let dpi = screen_dpi();
-        // TrafficMonitor uses DPI(32) for a two-line taskbar window (two
-        // 16px rows at 96 DPI) and scales font points with the taskbar DPI.
-        let scale = |px: i32| (px * dpi + 48) / 96;
-        let target_h = if rows <= 2 {
-            scale(32)
-        } else {
-            scale(16) * rows as i32
-        };
-        let h = target_h.min(available_h).max(rows as i32 * 12);
-        let row_h = (h / rows as i32).max(1);
-        let h = row_h * rows as i32;
-        let requested_px = if cfg.font_unit == "px" {
-            cfg.font_px.clamp(6, 32)
-        } else {
-            ((cfg.font_pt * dpi + 36) / 72).max(1)
-        };
-        let effective_font = requested_px.min((row_h - 2).max(8)).max(6);
+        let metrics = strip_metrics(task_h, rows, &cfg, dpi);
+        let h = metrics.height;
+        let row_h = metrics.row_h;
+        let effective_font = metrics.font_px;
         let y = tr.top + (task_h - h) / 2;
         let transparent = cfg.background == "none";
         let (laid_out, width) = layout_chips(&devices, &cfg, effective_font, row_h);
@@ -1174,6 +1430,15 @@ fn refresh(ctx: &Arc<Ctx>) {
         ReleaseDC(std::ptr::null_mut(), screen);
         if sampled == u32::MAX {
             sampled = rgb(243, 243, 243);
+            if !ui.diag.invalid_sample_logged {
+                ui.diag.invalid_sample_logged = true;
+                log_line(
+                    "WARN",
+                    "GetPixel for taskbar background returned CLR_INVALID; using #f3f3f3 fallback",
+                );
+            }
+        } else {
+            ui.diag.invalid_sample_logged = false;
         }
         let (bg, fg, hover_bg) = if transparent {
             let fg = contrast_color(sampled);
@@ -1200,8 +1465,9 @@ fn refresh(ctx: &Arc<Ctx>) {
         ui.hover_bg = hover_bg;
         ui.fg = fg;
         ui.transparent = transparent;
+        let mut show_error = None;
         if moved {
-            SetWindowPos(
+            let ok = SetWindowPos(
                 ui.hwnd,
                 HWND_TOPMOST,
                 x,
@@ -1210,11 +1476,52 @@ fn refresh(ctx: &Arc<Ctx>) {
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            ui.shown = true;
+            if ok != 0 {
+                ui.shown = true;
+            } else {
+                let err = windows_sys::Win32::Foundation::GetLastError();
+                ui.shown = false;
+                let now = now_ms();
+                if now.saturating_sub(ui.diag.last_render_error_log_ms) >= ERROR_LOG_INTERVAL_MS {
+                    ui.diag.last_render_error_log_ms = now;
+                    show_error = Some(err);
+                }
+            }
+        }
+        let names = ui
+            .chips
+            .iter()
+            .map(|c| c.pack.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let device_desc = ui
+            .chips
+            .iter()
+            .map(|c| format!("{}={}%", c.short, c.pct))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let state_key = format!(
+            "shown:{}x{}@{}:{}:row{}:font{}:bg{}:{names}",
+            width, h, x, y, row_h, effective_font, cfg.background
+        );
+        let state_msg = format!(
+            "strip shown: {width}x{h} at ({x},{y}); rows={rows}, row_h={row_h}, font={effective_font}px, background={}, devices=[{device_desc}]",
+            cfg.background
+        );
+        set_diag_state(&mut ui, "INFO", &state_key, &state_msg);
+        if let Some(err) = show_error {
+            log_line(
+                "ERROR",
+                &format!("SetWindowPos failed (GetLastError={err})"),
+            );
         }
         InvalidateRect(ui.hwnd, std::ptr::null(), 1);
         enforce_arrow_if_over(ui.hwnd);
     }
+}
+
+fn strip_visible(enabled: bool, device_count: usize) -> bool {
+    enabled && device_count > 0
 }
 
 fn chip_at(ui: &Ui, pt: &POINT) -> Option<usize> {
@@ -1296,6 +1603,62 @@ fn enforce_arrow_if_over(hwnd: HWND) {
     }
 }
 
+/// Same-thread repaint watchdog. Normally every WM_TIMER tick already paints
+/// directly; if no successful layered render has happened for 3 seconds while
+/// the strip should be visible, force a hide/show/resize and repaint once,
+/// rate-limited to one recovery per 5 seconds. Every decision is logged.
+fn watchdog_due(now: u64, last_render_ok_ms: u64, last_watchdog_ms: u64, visible: bool) -> bool {
+    let stale =
+        last_render_ok_ms == 0 || now.saturating_sub(last_render_ok_ms) >= WATCHDOG_STALE_MS;
+    let cooled = now.saturating_sub(last_watchdog_ms) >= WATCHDOG_COOLDOWN_MS;
+    visible && stale && cooled
+}
+
+fn watchdog_tick(hwnd: HWND, ctx: &Arc<Ctx>) {
+    let now = now_ms();
+    let (last_ok, recoveries, bounds) = {
+        let mut ui = ctx.ui.lock().unwrap();
+        let visible = ui.shown && !ui.chips.is_empty();
+        let last_ok = ui.diag.last_render_ok_ms;
+        if !watchdog_due(now, last_ok, ui.diag.last_watchdog_ms, visible) {
+            return;
+        }
+        ui.diag.last_watchdog_ms = now;
+        ui.diag.watchdog_recoveries = ui.diag.watchdog_recoveries.saturating_add(1);
+        let bounds = (ui.x, ui.y, ui.width, ui.height);
+        // Let the next refresh go through SetWindowPos(SWP_SHOWWINDOW) again.
+        ui.shown = false;
+        (last_ok, ui.diag.watchdog_recoveries, bounds)
+    };
+    let (x, y, width, height) = bounds;
+    let stale_for = if last_ok == 0 {
+        "never".to_string()
+    } else {
+        format!("{}ms", now.saturating_sub(last_ok))
+    };
+    log_line(
+        "WARN",
+        &format!(
+            "watchdog: no successful layered render for {stale_for}; forcing reset at ({x},{y}) {width}x{height}; recoveries={recoveries}"
+        ),
+    );
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+    paint_strip(hwnd, ctx);
+}
+
 extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(ctx) = CTX.get() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1306,7 +1669,14 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Also paint directly on the tick: a freshly shown layered window
             // could otherwise stay visually blank until the next invalidation
             // is dispatched in some compositor states.
-            paint_strip(hwnd, ctx);
+            let visible = {
+                let ui = ctx.ui.lock().unwrap();
+                ui.shown && !ui.chips.is_empty()
+            };
+            if visible {
+                paint_strip(hwnd, ctx);
+                watchdog_tick(hwnd, ctx);
+            }
             0
         }
         WM_PAINT => {
@@ -1391,6 +1761,13 @@ pub fn start(state: Arc<crate::State>) {
     let _ = std::thread::Builder::new()
         .name("crosshid-taskbar-strip".into())
         .spawn(move || unsafe {
+            log_line(
+                "INFO",
+                &format!(
+                    "taskbar thread started; log={}",
+                    crosshid::settings::data_dir().join(LOG_FILE).display()
+                ),
+            );
             let module = GetModuleHandleW(std::ptr::null());
             let cls = wide("CrossHidTaskbarStrip");
             let tip_cls = wide("CrossHidTaskbarTip");
@@ -1456,5 +1833,425 @@ pub fn start(state: Arc<crate::State>) {
             }
             DestroyWindow(hwnd);
             DestroyWindow(tip);
+            log_line("INFO", "taskbar thread exited");
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn config_defaults_to_transparent_and_trafficmonitor_font() {
+        let cfg = TaskbarConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.style, "text");
+        assert_eq!(cfg.rows, 2);
+        assert_eq!(cfg.background, "none");
+        assert_eq!(cfg.font_family, "Microsoft YaHei");
+        assert_eq!(cfg.font_unit, "pt");
+        assert_eq!(cfg.font_pt, 9);
+        assert_eq!(cfg.font_px, 12);
+        assert_eq!(cfg.item_gap, 6);
+        assert!(cfg.icons.is_empty());
+    }
+
+    #[test]
+    fn config_parses_defaults_for_missing_fields() {
+        let cfg: TaskbarConfig = toml::from_str("enabled = true\nfont_pt = 9\n").unwrap();
+        assert_eq!(cfg.background, "none");
+        assert_eq!(cfg.font_family, "Microsoft YaHei");
+        assert_eq!(cfg.font_unit, "pt");
+        assert_eq!(cfg.font_px, 12);
+        assert_eq!(cfg.item_gap, 6);
+        assert_eq!(cfg.rows, 2);
+    }
+
+    #[test]
+    fn config_normalization_clamps_every_knob() {
+        let mut icons = BTreeMap::new();
+        icons.insert(
+            "pack".to_string(),
+            IconOverride {
+                mode: "not-a-type".into(),
+                path: "  icon.png  ".into(),
+            },
+        );
+        let cfg = TaskbarConfig {
+            style: "bogus".into(),
+            max_devices: 99,
+            sort: "bogus".into(),
+            anchor: "bogus".into(),
+            offset_x: -5000,
+            rows: 99,
+            font_pt: 1,
+            font_px: 99,
+            font_unit: "em".into(),
+            font_family: "   ".into(),
+            background: "#abcdef".into(),
+            name_align: "center".into(),
+            value_align: "top".into(),
+            item_gap: 999,
+            icons,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.style, "text");
+        assert_eq!(cfg.max_devices, 8);
+        assert_eq!(cfg.sort, "pack");
+        assert_eq!(cfg.anchor, "tray-left");
+        assert_eq!(cfg.offset_x, -1000);
+        assert_eq!(cfg.rows, 3);
+        assert_eq!(cfg.font_pt, 5);
+        assert_eq!(cfg.font_px, 32);
+        assert_eq!(cfg.font_unit, "pt");
+        assert_eq!(cfg.font_family, "Microsoft YaHei");
+        assert_eq!(cfg.background, "#ABCDEF");
+        assert_eq!(cfg.name_align, "left");
+        assert_eq!(cfg.value_align, "left");
+        assert_eq!(cfg.item_gap, 80);
+        assert_eq!(cfg.icons["pack"].mode, "auto");
+        assert_eq!(cfg.icons["pack"].path, "icon.png");
+
+        let low = TaskbarConfig {
+            max_devices: 0,
+            offset_x: 5000,
+            rows: 0,
+            font_pt: -3,
+            font_px: 1,
+            item_gap: -1,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(low.max_devices, 1);
+        assert_eq!(low.rows, 1);
+        assert_eq!(low.offset_x, 1000);
+        assert_eq!(low.font_pt, 5);
+        assert_eq!(low.font_px, 6);
+        assert_eq!(low.item_gap, 0);
+    }
+
+    #[test]
+    fn background_aliases_and_invalid_values() {
+        let norm = |background: &str| {
+            TaskbarConfig {
+                background: background.into(),
+                ..Default::default()
+            }
+            .normalized()
+            .background
+        };
+        assert_eq!(norm("auto"), "auto");
+        assert_eq!(norm(" AUTO "), "auto");
+        assert_eq!(norm("none"), "none");
+        assert_eq!(norm("transparent"), "none");
+        assert_eq!(norm("#a1b2c3"), "#A1B2C3");
+        assert_eq!(norm("#12345"), "none");
+        assert_eq!(norm("#gggggg"), "none");
+        assert_eq!(norm("red"), "none");
+    }
+
+    #[test]
+    fn font_family_is_trimmed_and_bounded() {
+        let cfg = TaskbarConfig {
+            font_family: "  Segoe UI  ".into(),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.font_family, "Segoe UI");
+        let long = "x".repeat(81);
+        let cfg = TaskbarConfig {
+            font_family: long,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.font_family, "Microsoft YaHei");
+    }
+
+    #[test]
+    fn requested_font_pixels_scales_points_with_dpi() {
+        let cfg = TaskbarConfig::default();
+        for dpi in [96, 120, 144, 192] {
+            let expected = match dpi {
+                96 => 12,
+                120 => 15,
+                144 => 18,
+                192 => 24,
+                _ => unreachable!(),
+            };
+            assert_eq!(requested_font_px(&cfg, dpi), expected, "dpi={dpi}");
+        }
+        let px_cfg = TaskbarConfig {
+            font_unit: "px".into(),
+            font_px: 10,
+            ..Default::default()
+        };
+        for dpi in [96, 120, 144, 192] {
+            assert_eq!(requested_font_px(&px_cfg, dpi), 10);
+        }
+    }
+
+    #[test]
+    fn strip_metrics_follow_trafficmonitor_layout_at_dpi() {
+        let cfg = TaskbarConfig::default();
+        let cases = [
+            (96, 48, 32, 16, 12, 8),
+            (120, 60, 40, 20, 15, 10),
+            (144, 72, 48, 24, 18, 12),
+            (192, 96, 64, 32, 24, 16),
+        ];
+        for (dpi, task_h, height, row_h, font_px, item_space) in cases {
+            assert_eq!(
+                strip_metrics(task_h, 2, &cfg, dpi),
+                StripMetrics {
+                    height,
+                    row_h,
+                    font_px,
+                    item_space
+                },
+                "dpi={dpi}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_metrics_three_rows_clamp_large_font() {
+        let cfg = TaskbarConfig::default();
+        assert_eq!(
+            strip_metrics(48, 3, &cfg, 96),
+            StripMetrics {
+                height: 42,
+                row_h: 14,
+                font_px: 12,
+                item_space: 8
+            }
+        );
+        let big = TaskbarConfig {
+            font_pt: 24,
+            ..Default::default()
+        };
+        assert_eq!(strip_metrics(48, 2, &big, 96).font_px, 14);
+        let px10 = TaskbarConfig {
+            font_unit: "px".into(),
+            font_px: 10,
+            ..Default::default()
+        };
+        let metrics = strip_metrics(72, 2, &px10, 144);
+        assert_eq!(metrics.height, 48);
+        assert_eq!(metrics.row_h, 24);
+        assert_eq!(metrics.font_px, 10);
+    }
+
+    #[test]
+    fn icon_priority_is_explicit_and_falls_through() {
+        let custom = PathBuf::from("C:/icons/custom.png");
+        let pack = PathBuf::from("C:/packs/device/ui/icon.png");
+        let custom_override = IconOverride {
+            mode: "custom".into(),
+            path: "custom.png".into(),
+        };
+        assert_eq!(
+            pick_explicit_icon(
+                Some(&custom_override),
+                Some(custom.clone()),
+                Some(pack.clone()),
+                Some("keyboard")
+            ),
+            Some(IconSource::File(custom))
+        );
+        // Missing custom file falls through to the pack icon.
+        assert_eq!(
+            pick_explicit_icon(
+                Some(&custom_override),
+                None,
+                Some(pack.clone()),
+                Some("keyboard")
+            ),
+            Some(IconSource::File(pack.clone()))
+        );
+        let keyboard_override = IconOverride {
+            mode: "keyboard".into(),
+            path: String::new(),
+        };
+        assert_eq!(
+            pick_explicit_icon(
+                Some(&keyboard_override),
+                None,
+                Some(pack.clone()),
+                Some("mouse")
+            ),
+            Some(IconSource::Builtin("keyboard"))
+        );
+        let auto_override = IconOverride {
+            mode: "auto".into(),
+            path: String::new(),
+        };
+        assert_eq!(
+            pick_explicit_icon(
+                Some(&auto_override),
+                None,
+                Some(pack.clone()),
+                Some("mouse")
+            ),
+            Some(IconSource::File(pack))
+        );
+        assert_eq!(
+            pick_explicit_icon(None, None, None, Some("gamepad")),
+            Some(IconSource::Builtin("gamepad"))
+        );
+        assert_eq!(pick_explicit_icon(None, None, None, Some("bogus")), None);
+        assert_eq!(pick_explicit_icon(None, None, None, None), None);
+        assert_eq!(
+            builtin_icon_source("headset"),
+            IconSource::Builtin("headset")
+        );
+        assert_eq!(
+            builtin_icon_source("unknown"),
+            IconSource::Builtin("default")
+        );
+    }
+
+    fn sample_chips() -> Vec<Chip> {
+        ["T88", "VT9 PRO", "Device C"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, short)| Chip {
+                pack: format!("pack{i}"),
+                name: format!("Device {i}"),
+                short: short.into(),
+                pct: 54 + i as i64,
+                icon: IconSource::Builtin("mouse"),
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                icon_x: 0,
+                name_x: 0,
+                value_x: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn layout_respects_alignment_bounds_and_columns() {
+        let chips = sample_chips();
+        for (name_align, value_align) in [
+            ("left", "left"),
+            ("left", "right"),
+            ("right", "left"),
+            ("right", "right"),
+        ] {
+            let cfg = TaskbarConfig {
+                name_align: name_align.into(),
+                value_align: value_align.into(),
+                ..Default::default()
+            };
+            let (out, width) = layout_chips(&chips[..2], &cfg, 12, 16);
+            assert_eq!(out.len(), 2);
+            assert!(width > 0);
+            unsafe {
+                let dc = GetDC(std::ptr::null_mut());
+                let font = make_strip_font(&cfg.font_family, 12, true);
+                let old = SelectObject(dc, font as _);
+                for chip in &out {
+                    let name_w = measure_text(dc, &chip.short);
+                    let value_w = measure_text(dc, &value_text(chip));
+                    assert!(chip.x >= 0 && chip.x + chip.w <= width);
+                    assert!(chip.y >= 0 && chip.y + chip.h <= 32);
+                    assert!(chip.name_x >= chip.x && chip.name_x + name_w <= chip.x + chip.w);
+                    assert!(chip.value_x >= chip.x && chip.value_x + value_w <= chip.x + chip.w);
+                    match (name_align, value_align) {
+                        ("left", "left") => {
+                            assert_eq!(chip.name_x, chip.x);
+                            assert!(chip.value_x >= chip.name_x + name_w + cfg.item_gap);
+                        }
+                        ("left", "right") => {
+                            assert_eq!(chip.name_x, chip.x);
+                            assert_eq!(chip.value_x + value_w, chip.x + chip.w);
+                        }
+                        ("right", "left") => {
+                            assert_eq!(chip.value_x, chip.x);
+                            assert_eq!(chip.name_x + name_w, chip.x + chip.w);
+                        }
+                        ("right", "right") => {
+                            assert_eq!(chip.value_x + value_w, chip.x + chip.w);
+                            assert_eq!(chip.name_x + name_w + cfg.item_gap, chip.value_x);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(out[0].y, 0);
+                assert_eq!(out[1].y, 16);
+                SelectObject(dc, old);
+                DeleteObject(font as _);
+                ReleaseDC(std::ptr::null_mut(), dc);
+            }
+        }
+
+        let cfg = TaskbarConfig::default();
+        let (out, width) = layout_chips(&chips, &cfg, 12, 16);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].y, 0);
+        assert_eq!(out[1].y, 16);
+        assert_eq!(out[2].y, 0);
+        assert!(out[2].x > out[0].x);
+        assert_eq!(out[0].x, dpi_scale(8, screen_dpi()));
+        assert!(out.iter().all(|c| c.x + c.w <= width));
+    }
+
+    #[test]
+    fn watchdog_due_only_when_visible_stale_and_cooled_down() {
+        assert!(!watchdog_due(10_000, 0, 0, false));
+        assert!(!watchdog_due(1_000, 0, 0, true));
+        assert!(!watchdog_due(5_000, 5_000, 0, true));
+        assert!(watchdog_due(10_000, 0, 0, true));
+        assert!(watchdog_due(10_000, 6_000, 0, true));
+        assert!(!watchdog_due(10_000, 6_000, 6_000, true));
+        assert!(watchdog_due(11_000, 6_000, 6_000, true));
+        assert!(watchdog_due(10_000, 7_000, 0, true));
+        assert!(!watchdog_due(10_000, 7_001, 0, true));
+    }
+
+    #[test]
+    fn zero_single_and_multi_device_states() {
+        assert!(!strip_visible(false, 0));
+        assert!(!strip_visible(false, 3));
+        assert!(!strip_visible(true, 0)); // enabled but no readable battery -> hidden
+        assert!(strip_visible(true, 1));
+        assert!(strip_visible(true, 3));
+
+        let mut ui = Ui::default();
+        let point = |x, y| POINT { x, y };
+        assert_eq!(chip_at(&ui, &point(0, 0)), None);
+        let chips = sample_chips();
+        let cfg = TaskbarConfig::default();
+        let (out, _) = layout_chips(&chips, &cfg, 12, 16);
+        ui.chips = out;
+        for (i, chip) in ui.chips.iter().enumerate() {
+            assert_eq!(chip_at(&ui, &point(chip.x + 1, chip.y + 1)), Some(i));
+        }
+        assert_eq!(chip_at(&ui, &point(0, 0)), None);
+        assert_eq!(chip_at(&ui, &point(10_000, 10_000)), None);
+    }
+
+    #[test]
+    fn taskbar_log_rotates_at_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "crosshid-taskbar-log-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("taskbar.log");
+        fs::write(&path, vec![b'x'; LOG_MAX_BYTES as usize]).unwrap();
+        append_log(&path, "INFO", "rotation marker");
+        assert!(dir.join("taskbar.log.1").exists());
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.contains("rotation marker"), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

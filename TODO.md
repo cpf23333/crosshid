@@ -75,23 +75,32 @@
 
 > 参考仓库仅 clone 到未跟踪的 `target/research/` 用于阅读：
 > HaloBattery（MIT，`f5363aa`）、BatteryHub / Wireless-Device-Battery-Monitor（GPL-3.0-or-later，`8b2e98c`）。
+> 另有原版 BatteryHub：krisgfx9 / Wireless-Device-Battery-Monitor（C++/Win32，GPL-3.0-or-later，`c46ba83`）。
 > GPL 项目只借思路/交互/协议事实，不复制代码；MIT 项目如复用代码需保留版权与许可声明。
 
 - [ ] **休眠设备保留上次电量宽限期**（P1，直接改善 T88 休眠即消失）：学 Halo 的“休眠保留 5 分钟半透明”、
-      BatteryHub 的“disconnected 时保留并 dim 的上次电量”（可选开关）；显示上次值/可用状态而不是立即隐藏。
+      krisgfx9 BatteryHub 的“没有新读数时 dim 显示上次值 + hover 原因/age；Dim sleeping devices 可关；
+      Show disconnected devices 是独立可选”；BatteryHub fork 的“disconnected 灰显保留”。
 - [ ] **充电状态与充电视觉**（P1）：Halo/BatteryHub 的 Rapoo 报表 byte 6 = 1 放电 / 2 充电；设备包可追加
       `charging` listen 能力，任务栏/悬停显示绿色闪电或充电色；容器只消费设备包声明，不硬编码设备知识。
-- [ ] **低电量提醒**（P2）：按设备告警阈值（5–30%），每次放电只提醒一次，充电后重置；可静音/全屏游戏时延后，
-      可选系统通知或声音；避免每次 poll 重复告警。
+- [ ] **低电量提醒**（P2）：按设备告警阈值（5–40%，默认 20%）；只在真实 fresh 0–100% 读数、已连接/awake/非充电时触发一次；
+      电量比阈值高出 >10 个百分点或进入充电才重新武装；可追加 10%/5% 跟催、满电通知；
+      缺失读数/休眠不重复触发；可选静音/全屏延迟/声音/单设备禁用。
 - [ ] **一键诊断报告**（P1）：系统/OS、安装版与数据目录、设备包 ID/版本、HID 接口/集合、任务栏配置（脱敏路径/序列号）、
       最近 taskbar.log；从设置页生成并打开/选择路径；便于其他型号用户反馈。
 - [ ] **任务栏布局健壮性**（P2）：学 BatteryHub 的“避开其它任务栏控件、空间不足先缩窄/最后隐藏/托盘回退”、
       拖动定位/多显示器记忆；当前已有 left_limit 与 anchor/offset，但无自由拖动/多显示器。
 - [ ] **设备卡菜单增强**（P2）：重命名、任务栏隐藏/显示、告警阈值；保留现有“设置图标”，不做无确认删除设备。
-- [ ] **历史/预计续航/hover 卡片**（P3）：BatteryHub 的 12h 历史、forecast、预计剩余时间（从放电速率估算）；
-      需要新增 history 存储和清理策略，价值高但工程量较大。
+- [ ] **历史/预计续航/hover 卡片**（P3）：krisgfx9 BatteryHub 历史每设备最多每 30 分钟采样（充电状态切换 60s），保留 30 天、
+      2MB 上限，24h/7d/30d 图；预计只从近期放电估算（≥4 点/2h/下降 3pp/分段稳定），不足则隐藏；缺口不插值。
+      BatteryHub fork 加 12h 历史/forecast；需要 history 存储/清理，价值高但工程量大。
+- [ ] **任务栏样式与相同类型区分**（P2/P3）：原版 BatteryHub 有 Classic/Pixel 风格、Icon/Compact/Bar/Ring/Tray、
+      两个同类设备自动取 3 字母 caption 区分；可作为样式探索，不急于实现。
 - [ ] **VT9 PRO 一代/4K 支持**（设备库侧，待硬件）：BatteryHub `DEVICES.md` 记录 1K `24AE:185A`、4K `24AE:1601`、`24AE:1211` 未明；
       V2 的 `24AE:14A9` 仅是本机实测组合，其他变体需抓包/真机后独立适配，不能把 PID 盲加到 V2 包。
+
+> 明确不借鉴：Now Playing / App volumes / Mic mute / 快捷键 / HeadsetControl / 闲置蓝牙手柄断开 /
+> 未知设备协议猜测。它们超出 CrossHid「设备配置 + 电量」范围，且“猜未知设备协议”会违背容器零设备知识边界。
 
 ---
 

@@ -28,6 +28,11 @@
       `UpdateLayeredWindow` 一次失败；在真实离屏 layered HWND 上调用渲染，确认连续失败计数=1 后
       `watchdog_tick` 触发一次恢复（hide/show + SetWindowPos + 立即重绘），第二次渲染成功、
       failures 归零、`last_render_ok_ms` 刷新、`watchdog_recoveries=1`；`ui.shown` 留给下一 refresh tick。
+- [x] **假设备完整显示链路集成测试**（2026-12-28）：最小假 `DevicePack` + 假 values 的
+      `collect_devices_with`（无值、单设备、多设备、排序、上限、单位非 `%`、断开过滤）；
+      测试用离屏 layered HWND 走 `refresh_with_devices` → 无电量隐藏 → 单设备 shown/首帧日志 →
+      三设备宽度增长/状态变化 → 仅百分比变化不重复状态日志 → 全隐藏 → 重新出现；
+      nsh-gui 共 19 个测试全绿。
 - [ ] **验证任务栏重建状态切换（需本地交互桌面）**：Explorer 重启、任务栏重建、显示/隐藏切换。
 - [ ] **真实设备唤醒后复核显示日志**：确认 `taskbar.log` 出现 `strip shown ...` 与
       `first layered frame rendered ...`。

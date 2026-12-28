@@ -864,6 +864,19 @@ pub fn icon_preview_data_url(state: &crate::State, pack_id: &str) -> Result<Stri
 }
 
 fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
+    collect_devices_with(state, cfg, |pack| {
+        matches!(
+            crosshid::hid::probe(pack),
+            crosshid::hid::Probe::Connected { .. }
+        )
+    })
+}
+
+fn collect_devices_with(
+    state: &crate::State,
+    cfg: &TaskbarConfig,
+    connected: impl Fn(&crosshid::pack::DevicePack) -> bool,
+) -> Vec<Chip> {
     let entries: Vec<(Arc<crosshid::pack::DevicePack>, String, String, String)> = {
         let packs = state.packs.lock().unwrap();
         packs
@@ -881,10 +894,7 @@ fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> Vec<Chip> {
     let values = state.values.lock().unwrap().clone();
     let mut out = Vec::new();
     for (pack, name, model, dir) in entries {
-        if !matches!(
-            crosshid::hid::probe(&pack),
-            crosshid::hid::Probe::Connected { .. }
-        ) {
+        if !connected(&pack) {
             continue;
         }
         let id = pack.pack.id.clone();
@@ -1378,7 +1388,11 @@ fn left_limit(taskbar: HWND, own: HWND, taskbar_rect: &RECT, tray_left: i32) -> 
 
 fn refresh(ctx: &Arc<Ctx>) {
     let cfg = load_config();
-    let mut devices = collect_devices(&ctx.state, &cfg);
+    let devices = collect_devices(&ctx.state, &cfg);
+    refresh_with_devices(ctx, cfg, devices);
+}
+
+fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, mut devices: Vec<Chip>) {
     let mut ui = ctx.ui.lock().unwrap();
     ui.config = cfg.clone();
     if !strip_visible(cfg.enabled, devices.len()) {
@@ -2163,6 +2177,99 @@ mod tests {
             .collect()
     }
 
+    fn fake_pack(id: &str, name: &str, model: &str, unit: &str) -> Arc<crosshid::pack::DevicePack> {
+        let src = format!(
+            r#"
+[pack]
+id = "{id}"
+name = "{name}"
+
+[device]
+model = "{model}"
+type = "mouse"
+
+[match]
+vid = 1
+pid = 2
+
+[capabilities.battery]
+kind = "listen"
+
+[capabilities.battery.field]
+offset = 0
+type = "u8"
+unit = "{unit}"
+"#
+        );
+        Arc::new(toml::from_str(&src).unwrap())
+    }
+
+    #[test]
+    fn fake_device_values_feed_taskbar_chips_offline() {
+        let state = crate::taskbar_test_state_with(vec![
+            (String::new(), fake_pack("fake.a", "Fake A", "FAKE A", "%")),
+            (String::new(), fake_pack("fake.b", "Fake B", "FAKE B", "%")),
+            (
+                String::new(),
+                fake_pack("fake.temp", "Fake Temp", "TEMP", "C"),
+            ),
+        ]);
+        let cfg = TaskbarConfig::default();
+        let connected = |_: &crosshid::pack::DevicePack| true;
+        assert!(collect_devices_with(&state, &cfg, connected).is_empty());
+
+        state
+            .values
+            .lock()
+            .unwrap()
+            .insert("fake.a:battery".into(), 42);
+        let one = collect_devices_with(&state, &cfg, connected);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].pack, "fake.a");
+        assert_eq!(one[0].name, "Fake A");
+        assert_eq!(one[0].short, "FAKE A");
+        assert_eq!(one[0].pct, 42);
+        assert_eq!(one[0].icon, IconSource::Builtin("mouse"));
+
+        state
+            .values
+            .lock()
+            .unwrap()
+            .insert("fake.b:battery".into(), 17);
+        state
+            .values
+            .lock()
+            .unwrap()
+            .insert("fake.temp:battery".into(), 99);
+        // listen capability with unit "C" is not a battery percentage.
+        let all = collect_devices_with(&state, &cfg, connected);
+        assert_eq!(
+            all.iter().map(|c| c.pack.as_str()).collect::<Vec<_>>(),
+            ["fake.a", "fake.b"]
+        );
+        let lowest = TaskbarConfig {
+            sort: "lowest".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            collect_devices_with(&state, &lowest, connected)
+                .iter()
+                .map(|c| c.pack.as_str())
+                .collect::<Vec<_>>(),
+            ["fake.b", "fake.a"]
+        );
+        let one_only = TaskbarConfig {
+            max_devices: 1,
+            ..Default::default()
+        };
+        let limited = collect_devices_with(&state, &one_only, connected);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].pack, "fake.a");
+        // A disconnected fake device contributes no chip even with a stale value.
+        let none_connected = |_: &crosshid::pack::DevicePack| false;
+        assert!(collect_devices_with(&state, &cfg, none_connected).is_empty());
+    }
+
     #[test]
     fn layout_respects_alignment_bounds_and_columns() {
         let chips = sample_chips();
@@ -2263,6 +2370,134 @@ mod tests {
         }
         assert_eq!(chip_at(&ui, &point(0, 0)), None);
         assert_eq!(chip_at(&ui, &point(10_000, 10_000)), None);
+    }
+
+    #[test]
+    fn fake_devices_refresh_full_display_path() {
+        unsafe {
+            if FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()).is_null() {
+                eprintln!(
+                    "skip fake_devices_refresh_full_display_path: no Shell_TrayWnd in this desktop"
+                );
+                return;
+            }
+            let module = GetModuleHandleW(std::ptr::null());
+            let class_name = wide(&format!("CrossHidTaskbarRefreshTest{}", std::process::id()));
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: module,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                wide("CrossHid refresh test strip").as_ptr(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                80,
+                32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                module,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let cfg = TaskbarConfig {
+                background: "none".into(),
+                font_unit: "px".into(),
+                font_px: 12,
+                ..Default::default()
+            };
+            let ctx = Arc::new(Ctx {
+                state: crate::taskbar_test_state(),
+                ui: Mutex::new(Ui {
+                    hwnd,
+                    config: cfg.clone(),
+                    ..Default::default()
+                }),
+            });
+            let chips = sample_chips();
+
+            // No readable battery values -> hidden, with the diagnostic state.
+            refresh_with_devices(&ctx, cfg.clone(), Vec::new());
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert!(!ui.shown);
+                assert!(ui.chips.is_empty());
+                assert_eq!(ui.diag.last_state, "hidden:no-battery");
+            }
+
+            // One fake device -> shown, first-frame log is armed.
+            refresh_with_devices(&ctx, cfg.clone(), vec![chips[0].clone()]);
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert!(ui.shown);
+                assert_eq!(ui.chips.len(), 1);
+                assert!(ui.diag.last_state.starts_with("shown:"));
+                assert!(ui.diag.awaiting_first_render);
+                assert_eq!(ui.diag.render_ok_total, 0);
+            }
+            paint_strip(hwnd, &ctx);
+            let (first_width, first_state) = {
+                let ui = ctx.ui.lock().unwrap();
+                assert_eq!(ui.diag.render_ok_total, 1);
+                assert!(ui.diag.last_render_ok_ms > 0);
+                assert!(!ui.diag.awaiting_first_render);
+                (ui.width, ui.diag.last_state.clone())
+            };
+
+            // Three fake devices -> layout width grows; state transition logs again.
+            refresh_with_devices(&ctx, cfg.clone(), chips.clone());
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert!(ui.shown);
+                assert_eq!(ui.chips.len(), 3);
+                assert!(ui.width > first_width);
+                assert!(ui.diag.last_state.starts_with("shown:"));
+                assert_ne!(ui.diag.last_state, first_state);
+                assert!(ui.diag.awaiting_first_render);
+            }
+            paint_strip(hwnd, &ctx);
+            assert_eq!(ctx.ui.lock().unwrap().diag.render_ok_total, 2);
+
+            // Percentage-only changes keep the same state key (no log spam) and repaint.
+            let mut changed = chips.clone();
+            changed[0].pct = 5;
+            let state_before = ctx.ui.lock().unwrap().diag.last_state.clone();
+            refresh_with_devices(&ctx, cfg.clone(), changed);
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert_eq!(ui.diag.last_state, state_before);
+                assert!(!ui.diag.awaiting_first_render);
+                assert_eq!(ui.chips[0].pct, 5);
+            }
+            paint_strip(hwnd, &ctx);
+            assert_eq!(ctx.ui.lock().unwrap().diag.render_ok_total, 3);
+
+            // All values gone -> hidden; a device returning arms the first-frame log again.
+            refresh_with_devices(&ctx, cfg.clone(), Vec::new());
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert!(!ui.shown);
+                assert!(ui.chips.is_empty());
+                assert_eq!(ui.diag.last_state, "hidden:no-battery");
+            }
+            refresh_with_devices(&ctx, cfg.clone(), vec![chips[0].clone()]);
+            {
+                let ui = ctx.ui.lock().unwrap();
+                assert!(ui.shown);
+                assert!(ui.diag.awaiting_first_render);
+                assert!(ui.diag.last_state.starts_with("shown:"));
+            }
+            paint_strip(hwnd, &ctx);
+            assert_eq!(ctx.ui.lock().unwrap().diag.render_ok_total, 4);
+
+            ShowWindow(hwnd, SW_HIDE);
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]

@@ -77,8 +77,18 @@ impl State {
 
 #[cfg(test)]
 fn taskbar_test_state() -> Arc<State> {
+    taskbar_test_state_with(Vec::new())
+}
+
+#[cfg(test)]
+fn taskbar_test_state_with(packs: Vec<(String, Arc<DevicePack>)>) -> Arc<State> {
     Arc::new(State {
-        packs: Arc::new(Mutex::new(Vec::new())),
+        packs: Arc::new(Mutex::new(
+            packs
+                .into_iter()
+                .map(|(dir, pack)| LoadedPack { dir, pack })
+                .collect(),
+        )),
         values: Arc::new(Mutex::new(std::collections::HashMap::new())),
         appviews_started: Arc::new(AtomicBool::new(false)),
         appview_hwnds: Arc::new(Mutex::new(Vec::new())),

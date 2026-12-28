@@ -11,6 +11,7 @@
 - **设备列表侧栏（2026-12-28）**：默认宽 280px；使用 NSH `ResizablePanelGroup`，可拖动列表与详情间的分隔条在 220–480px 间调节，宽度自动保存到 `settings.toml` 的 `[ui] sidebar_width`。任务栏图标的直接入口为设备卡片右侧 `⋮`（弹窗编辑，无单项下拉菜单）。
 - **任务栏诊断（2026-12-28）**：原生任务栏线程写 `%APPDATA%\crosshid\taskbar.log`（512 KiB 轮转 `.1`），按状态变化记录启动、隐藏原因、布局/设备变化、首帧渲染成功、`SetWindowPos` / `UpdateLayeredWindow` 失败与看门狗恢复，不逐秒刷屏。若应为可见但连续 3 秒没有成功分层渲染，1 秒定时器上的看门狗会强制 hide/show + `SetWindowPos` + 重绘（最多每 5 秒一次），并记录结果。日志 I/O 失败不影响任务栏。另有独立线程 `crosshid-taskbar-watchdog` 每秒检查 `WM_TIMER` 心跳：>5 秒无心跳记 WARN（30 秒冷却）并 `PostMessageW(WM_TIMER)` 尝试唤醒；心跳恢复记 INFO。它只读原子量、不阻塞 UI 锁；若任务栏线程彻底卡死，只能留下诊断记录。
 - **设置页体验（2026-12-28）**：字体输入旁「选择字体…」打开已安装字体的搜索选择弹窗（GDI 枚举 169 个系统字体；选择只改草稿并实时预览）；任务栏设置未修改时保存按钮置灰、保存中显示「保存中…」；有未保存修改点返回/设置会弹出「放弃未保存的修改？」确认（继续编辑 / 放弃修改并返回，放弃会重新读取磁盘草稿）；新增「打开任务栏日志」按钮（Notepad 打开 `taskbar.log`）。
+- **DirectWrite 实验渲染（2026-12-28）**：`taskbar.toml` 新增 `font_render = "gdi" | "dwrite"`（默认 `gdi`），设置页「文字渲染」可切换；`dwrite` 走 `src/dw_text.rs` 的独立 Win32 Direct2D/DirectWrite 实现：IDWriteTextLayout（NO_SNAP|CLIP、垂直居中、单行不换行）→ ID2D1DCRenderTarget（GDI 兼容、预乘 BGRA、96 DPI 目标）→ 逐像素预乘 alpha 合成进任务栏层；失败自动回退 GDI mask。线程内缓存 DWrite/D2D factory、DC render target 与文本格式。已生成 `target/taskbar-dwrite-default.png` / `taskbar-dwrite-grayscale.png` 预览，仍需人眼验收是否设为默认。
 
 已完成并运行验证：
 

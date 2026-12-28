@@ -1479,6 +1479,27 @@ function App() {
                       可填系统已安装的字体名；pt 按 DPI 换算（9pt≈96 DPI 下 12px），px 为固定像素（6–32px）。
                     </Text>
                   </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>文字渲染</Text>
+                    {[
+                      ["gdi", "GDI（默认）"],
+                      ["dwrite", "DirectWrite 实验"],
+                    ].map(([value, label]) => (
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().font_render || "gdi") === value ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().font_render || "gdi") === value ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("font_render", value)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().font_render || "gdi") === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      DirectWrite 实验路径失败会自动回退 GDI；需点保存任务栏设置生效。
+                    </Text>
+                  </View>
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>
                     设备图标：在左侧设备卡片的「图标…」中按设备单独配置。
                   </Text>

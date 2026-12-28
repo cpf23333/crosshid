@@ -43,7 +43,11 @@
 - [ ] **验证任务栏重建状态切换（需本地交互桌面）**：Explorer 重启、任务栏重建、显示/隐藏切换。
 - [ ] **真实设备唤醒后复核显示日志**：确认 `taskbar.log` 出现 `strip shown ...` 与
       `first layered frame rendered ...`。
-- [ ] **评估可选字体渲染升级**：DirectWrite / Direct2D 实验版，与现有 GDI ClearType alpha 方案对比后决定。
+- [x] **DirectWrite / Direct2D 实验版（2026-12-28）**：`font_render = "gdi" | "dwrite"`（默认 gdi）+
+      设置页「文字渲染」切换；独立 `src/dw_text.rs` 用 IDWriteTextLayout（NO_SNAP|CLIP、垂直居中、单行）
+      → ID2D1DCRenderTarget（GDI 兼容、预乘 BGRA）→ 预乘 alpha 合成，失败自动回退 GDI；线程内缓存资源；
+      单测与预览 `target/taskbar-dwrite-*.png`，nsh-gui 24 tests 全绿。
+- [ ] **DirectWrite 目测验收 / 默认选择**：需本地桌面看实际任务栏效果，再决定是否把 `font_render` 默认改为 dwrite。
 - [ ] **安装包实际安装冒烟**（改动本机环境，需用户明确授权）：安装 / 启动 / 托盘 / 任务栏窗口 /
       数据目录；确认发布目录没有 `devices/` 副本。
 

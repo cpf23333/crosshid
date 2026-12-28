@@ -96,6 +96,8 @@ pub struct TaskbarConfig {
     pub font_unit: String,
     /// Any installed GDI font family, e.g. "Microsoft YaHei" / "Segoe UI".
     pub font_family: String,
+    /// gdi (default) | dwrite (experimental DirectWrite/Direct2D text rasterizer).
+    pub font_render: String,
     /// auto = sample the taskbar color; none = transparent; `#RRGGBB` = custom solid.
     pub background: String,
     /// left | right
@@ -130,6 +132,7 @@ impl Default for TaskbarConfig {
             font_px: 12,
             font_unit: "pt".into(),
             font_family: "Microsoft YaHei".into(),
+            font_render: "gdi".into(),
             background: "none".into(),
             name_align: "left".into(),
             value_align: "left".into(),
@@ -164,6 +167,9 @@ impl TaskbarConfig {
         } else {
             family.to_string()
         };
+        if self.font_render != "dwrite" {
+            self.font_render = "gdi".into();
+        }
         let bg = self.background.trim().to_ascii_lowercase();
         self.background = if bg == "auto" || bg == "none" || bg == "transparent" {
             if bg == "transparent" {
@@ -1172,16 +1178,88 @@ fn note_render_success(ctx: &Arc<Ctx>, width: i32, height: i32) {
     }
 }
 
+fn blend_premul_over(dst: &mut [u8], idx: usize, b: u8, g: u8, r: u8, a: u8) {
+    let inv = 255 - a as u32;
+    dst[idx] = (b as u32 + dst[idx] as u32 * inv / 255).min(255) as u8;
+    dst[idx + 1] = (g as u32 + dst[idx + 1] as u32 * inv / 255).min(255) as u8;
+    dst[idx + 2] = (r as u32 + dst[idx + 2] as u32 * inv / 255).min(255) as u8;
+    dst[idx + 3] = (a as u32 + dst[idx + 3] as u32 * inv / 255).min(255) as u8;
+}
+
+/// Experimental DirectWrite/Direct2D text path. Returns false on any
+/// initialization/draw failure so the caller can fall back to GDI.
+fn draw_text_directwrite(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    chips: &[Chip],
+    font_px: i32,
+    font_family: &str,
+    fg: COLORREF,
+) -> bool {
+    let runs: Vec<crate::dw_text::TextRun> = chips
+        .iter()
+        .flat_map(|chip| {
+            let right = chip.x + chip.w;
+            [
+                crate::dw_text::TextRun {
+                    text: chip.short.clone(),
+                    x: chip.name_x,
+                    y: chip.y,
+                    right,
+                    height: chip.h,
+                },
+                crate::dw_text::TextRun {
+                    text: value_text(chip),
+                    x: chip.value_x,
+                    y: chip.y,
+                    right,
+                    height: chip.h,
+                },
+            ]
+        })
+        .collect();
+    let r = (fg & 0xff) as u8;
+    let g = ((fg >> 8) & 0xff) as u8;
+    let b = ((fg >> 16) & 0xff) as u8;
+    let Some(pixels) =
+        crate::dw_text::render_runs(w, h, font_family, font_px, (r, g, b), false, &runs)
+    else {
+        return false;
+    };
+    for i in 0..(w * h) as usize {
+        let p = &pixels[i * 4..i * 4 + 4];
+        if p[3] != 0 {
+            blend_premul_over(buf, i * 4, p[0], p[1], p[2], p[3]);
+        }
+    }
+    true
+}
+
 /// Render both opaque and transparent modes with per-pixel alpha via UpdateLayeredWindow.
 /// Transparent pixels get alpha=1 (imperceptible) so the whole strip remains hit-testable.
 fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
-    let (w, h, font_px, font_family, fg, bg, chips, hover, hover_bg, style, transparent) = {
+    let (
+        w,
+        h,
+        font_px,
+        font_family,
+        font_render,
+        fg,
+        bg,
+        chips,
+        hover,
+        hover_bg,
+        style,
+        transparent,
+    ) = {
         let ui = ctx.ui.lock().unwrap();
         (
             ui.width,
             ui.height,
             ui.font_px,
             ui.config.font_family.clone(),
+            ui.config.font_render.clone(),
             ui.fg,
             ui.bg,
             ui.chips.clone(),
@@ -1233,7 +1311,11 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             }
         }
     }
-    draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg);
+    let dwrite_ok = font_render == "dwrite"
+        && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg);
+    if !dwrite_ok {
+        draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg);
+    }
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -2022,6 +2104,7 @@ mod tests {
         assert_eq!(cfg.rows, 2);
         assert_eq!(cfg.background, "none");
         assert_eq!(cfg.font_family, "Microsoft YaHei");
+        assert_eq!(cfg.font_render, "gdi");
         assert_eq!(cfg.font_unit, "pt");
         assert_eq!(cfg.font_pt, 9);
         assert_eq!(cfg.font_px, 12);
@@ -2139,6 +2222,61 @@ mod tests {
         }
         .normalized();
         assert_eq!(cfg.font_family, "Microsoft YaHei");
+    }
+
+    #[test]
+    fn font_render_only_accepts_gdi_or_dwrite() {
+        let norm = |value: &str| {
+            TaskbarConfig {
+                font_render: value.into(),
+                ..Default::default()
+            }
+            .normalized()
+            .font_render
+        };
+        assert_eq!(norm("gdi"), "gdi");
+        assert_eq!(norm("dwrite"), "dwrite");
+        assert_eq!(norm("directwrite"), "gdi");
+        assert_eq!(norm(""), "gdi");
+    }
+
+    #[test]
+    fn directwrite_experimental_compositor_blends_into_strip_buffer() {
+        let cfg = TaskbarConfig {
+            background: "none".into(),
+            font_render: "dwrite".into(),
+            ..Default::default()
+        };
+        let chips = sample_chips();
+        let (chips, width) = layout_chips(&chips[..1], &cfg, 12, 32);
+        let w = width;
+        let h = 32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            buf[i * 4] = 242;
+            buf[i * 4 + 1] = 234;
+            buf[i * 4 + 2] = 232;
+            buf[i * 4 + 3] = 1;
+        }
+        let before = buf.clone();
+        let ok = draw_text_directwrite(
+            &mut buf,
+            w,
+            h,
+            &chips,
+            12,
+            &cfg.font_family,
+            rgb(31, 31, 31),
+        );
+        assert!(ok, "DirectWrite experimental path should initialize");
+        assert_ne!(
+            buf, before,
+            "text pixels must be blended into the strip buffer"
+        );
+        assert!(
+            buf.as_chunks::<4>().0.iter().any(|p| p[3] > 1),
+            "blended text should raise alpha above the transparent baseline"
+        );
     }
 
     #[test]

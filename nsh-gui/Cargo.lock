@@ -642,6 +642,8 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "windows",
+ "windows-numerics",
  "windows-sys 0.61.2",
 ]
 

@@ -22,10 +22,11 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, FillRect,
-    GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel, GetTextExtentPoint32W, HDC, HFONT,
-    InvalidateRect, LOGFONTW, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
+    DEFAULT_QUALITY, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    EnumFontFamiliesExW, FillRect, GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel,
+    GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGFONTW, LOGPIXELSY,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -700,9 +701,9 @@ fn contrast_color(bg: COLORREF) -> COLORREF {
     let g = ((bg >> 8) & 0xff) as i64;
     let b = ((bg >> 16) & 0xff) as i64;
     if r + g + b > 384 {
-        rgb(31, 31, 31)
+        rgb(0, 0, 0)
     } else {
-        rgb(240, 240, 240)
+        rgb(255, 255, 255)
     }
 }
 
@@ -743,9 +744,16 @@ fn make_font(px: i32, antialias: bool) -> HFONT {
 }
 
 fn make_strip_font(face_name: &str, px: i32, antialias: bool) -> HFONT {
-    // Strip text uses ClearType (5) and regular weight, like TrafficMonitor's
-    // GDI path. draw_text_mask converts the subpixel RGB coverage to alpha.
-    make_font_quality(face_name, px, if antialias { 5 } else { 3 }, 400)
+    // TrafficMonitor's live GDI path creates the font with DEFAULT_QUALITY;
+    // with system ClearType enabled this gives the softer RGB subpixel edges
+    // it shows on the taskbar. An explicit CLEARTYPE_QUALITY looked sharper
+    // than TrafficMonitor in the pixel comparison.
+    make_font_quality(
+        face_name,
+        px,
+        if antialias { DEFAULT_QUALITY as u32 } else { 3 },
+        400,
+    )
 }
 
 fn load_icon_rgba(icon: &IconSource, px: u32, fg: COLORREF) -> Option<image::RgbaImage> {
@@ -1325,6 +1333,162 @@ fn draw_text_mask(
     }
 }
 
+/// TrafficMonitor's current transparent GDI path paints ClearType text onto
+/// the taskbar color and uses that color as the layered-window key. Keep the
+/// same RGB subpixel result inside our per-pixel-alpha buffer: draw text with
+/// GDI ClearType onto a matte DIB filled with the sampled taskbar color, then
+/// expose non-matte pixels as opaque (alpha=255) and matte pixels as the
+/// imperceptible alpha=1 hit-test background. This preserves the colored
+/// ClearType fringes and stroke weight instead of collapsing them to a gray
+/// mask. Returns false if the DIB could not be created so callers can fall
+/// back to draw_text_mask.
+#[allow(clippy::too_many_arguments)]
+fn draw_text_colorkey(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    chips: &[Chip],
+    font_px: i32,
+    font_family: &str,
+    fg: COLORREF,
+    dim_fg: COLORREF,
+    bg: COLORREF,
+    hover: Option<usize>,
+    hover_bg: COLORREF,
+) -> bool {
+    if w <= 0 || h <= 0 || chips.is_empty() {
+        return false;
+    }
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mem = CreateCompatibleDC(std::ptr::null_mut());
+        let bmp = CreateDIBSection(
+            mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if mem.is_null() || bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            if !mem.is_null() {
+                DeleteDC(mem);
+            }
+            return false;
+        }
+        let mask = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        // Use a neutral luminance matte rather than preserving the wallpaper's
+        // blue/warm tint in every ClearType edge. TrafficMonitor's color-key
+        // background is likewise near-neutral, which keeps subpixel fringes
+        // from looking over-sharp/haloed against a tinted taskbar.
+        let avg = ((bg & 0xff) + ((bg >> 8) & 0xff) + ((bg >> 16) & 0xff)) / 3;
+        // Slightly below the local taskbar average: TrafficMonitor's sampled
+        // color-key background here is ~RGB(210,210,211), while the local
+        // translucent wallpaper pixels average ~226. Matching a near-neutral
+        // matte just below the average avoids making our antialias fringe
+        // lighter/brighter (which reads as extra sharpening) than TM's.
+        let matte = (avg * 23 / 25).clamp(0, 255) as u8;
+        let matte_r = matte;
+        let matte_g = matte;
+        let matte_b = matte;
+        for px in mask.as_chunks_mut::<4>().0 {
+            px[0] = matte_b;
+            px[1] = matte_g;
+            px[2] = matte_r;
+            px[3] = 0;
+        }
+        if let Some(i) = hover
+            && let Some(chip) = chips.get(i)
+        {
+            let hb = ((hover_bg >> 16) & 0xff) as u8;
+            let hg = ((hover_bg >> 8) & 0xff) as u8;
+            let hr = (hover_bg & 0xff) as u8;
+            for yy in chip.y.max(0)..(chip.y + chip.h).min(h) {
+                for xx in chip.x.max(0)..(chip.x + chip.w).min(w) {
+                    let off = ((yy * w + xx) * 4) as usize;
+                    mask[off] = hb;
+                    mask[off + 1] = hg;
+                    mask[off + 2] = hr;
+                    mask[off + 3] = 0;
+                }
+            }
+        }
+        let old = SelectObject(mem, bmp as _);
+        let font = make_strip_font(font_family, font_px, true);
+        let old_font = SelectObject(mem, font as _);
+        SetBkMode(mem, 1);
+        for chip in chips {
+            let color = if chip.stale { dim_fg } else { fg };
+            SetTextColor(mem, color);
+            let name = wide(&chip.short);
+            let mut rc = RECT {
+                left: chip.name_x,
+                top: chip.y - 1,
+                right: chip.x + chip.w,
+                bottom: chip.y + chip.h - 1,
+            };
+            DrawTextW(
+                mem,
+                name.as_ptr(),
+                (name.len() - 1) as i32,
+                &mut rc,
+                0x20 | 0x4 | 0x800,
+            );
+            let value = wide(&value_text(chip));
+            let mut rv = RECT {
+                left: chip.value_x,
+                top: chip.y - 1,
+                right: chip.x + chip.w,
+                bottom: chip.y + chip.h - 1,
+            };
+            DrawTextW(
+                mem,
+                value.as_ptr(),
+                (value.len() - 1) as i32,
+                &mut rv,
+                0x20 | 0x4 | 0x800,
+            );
+        }
+        let _ = GdiFlush();
+        for (i, px) in mask.as_chunks::<4>().0.iter().enumerate() {
+            let off = i * 4;
+            let (b, g, r) = (px[0], px[1], px[2]);
+            if r == matte_r && g == matte_g && b == matte_b {
+                buf[off] = 0;
+                buf[off + 1] = 0;
+                buf[off + 2] = 0;
+                buf[off + 3] = 1;
+            } else {
+                buf[off] = b;
+                buf[off + 1] = g;
+                buf[off + 2] = r;
+                buf[off + 3] = 255;
+            }
+        }
+        SelectObject(mem, old_font);
+        DeleteObject(font as _);
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+        true
+    }
+}
+
 fn note_render_failure(ctx: &Arc<Ctx>, stage: &str, error: u32) {
     let now = now_ms();
     let (should_log, count) = {
@@ -1507,33 +1671,39 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     } else {
         fill_buffer_rect(&mut buf, w, h, (0, 0, w, h), bg);
     }
-    if let Some(i) = hover
-        && let Some(chip) = chips.get(i)
-    {
-        fill_buffer_rect(&mut buf, w, h, (chip.x, chip.y, chip.w, chip.h), hover_bg);
-    }
-    if style == "icon" || style == "compact" {
-        let icon_px = (font_px + 4).clamp(14, 20);
-        for chip in &chips {
-            let icon_fg = if chip.stale { dim_fg } else { fg };
-            let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
-                continue;
-            };
-            let iy = chip.y + (chip.h - icon_px) / 2;
-            for yy in 0..icon_px {
-                for xx in 0..icon_px {
-                    let px = img.get_pixel(xx as u32, yy as u32);
-                    let x = chip.icon_x + xx;
-                    let y = iy + yy;
-                    if x >= 0 && x < w && y >= 0 && y < h {
-                        blend_pixel_over(
-                            &mut buf,
-                            ((y * w + x) * 4) as usize,
-                            px[0],
-                            px[1],
-                            px[2],
-                            px[3] as u32,
-                        );
+    // Transparent plain-text GDI uses the TrafficMonitor color-key-style
+    // ClearType path below; hover/icon matte layers must be prepared inside
+    // its DIB rather than as alpha overlays here.
+    let colorkey_text = transparent && style == "text" && font_render != "dwrite";
+    if !colorkey_text {
+        if let Some(i) = hover
+            && let Some(chip) = chips.get(i)
+        {
+            fill_buffer_rect(&mut buf, w, h, (chip.x, chip.y, chip.w, chip.h), hover_bg);
+        }
+        if style == "icon" || style == "compact" {
+            let icon_px = (font_px + 4).clamp(14, 20);
+            for chip in &chips {
+                let icon_fg = if chip.stale { dim_fg } else { fg };
+                let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
+                    continue;
+                };
+                let iy = chip.y + (chip.h - icon_px) / 2;
+                for yy in 0..icon_px {
+                    for xx in 0..icon_px {
+                        let px = img.get_pixel(xx as u32, yy as u32);
+                        let x = chip.icon_x + xx;
+                        let y = iy + yy;
+                        if x >= 0 && x < w && y >= 0 && y < h {
+                            blend_pixel_over(
+                                &mut buf,
+                                ((y * w + x) * 4) as usize,
+                                px[0],
+                                px[1],
+                                px[2],
+                                px[3] as u32,
+                            );
+                        }
                     }
                 }
             }
@@ -1543,7 +1713,23 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
         let dwrite_ok = font_render == "dwrite"
             && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
         if !dwrite_ok {
-            draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+            let colorkey_ok = colorkey_text
+                && draw_text_colorkey(
+                    &mut buf,
+                    w,
+                    h,
+                    &chips,
+                    font_px,
+                    &font_family,
+                    fg,
+                    dim_fg,
+                    bg,
+                    hover,
+                    hover_bg,
+                );
+            if !colorkey_ok {
+                draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+            }
         }
     }
     unsafe {
@@ -2390,7 +2576,38 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             return;
         }
         let screen = GetDC(std::ptr::null_mut());
-        let mut sampled = GetPixel(screen, tr.left + 12, tr.top + task_h / 2);
+        // Sample the taskbar color at the strip's own location (top margin,
+        // above the glyphs) instead of the far-left edge of the taskbar. The
+        // wallpaper/taskbar tint varies horizontally; a far-left sample gave
+        // the ClearType matte a distinctly bluer/lighter value than the
+        // pixels actually behind the strip, which made our edges look
+        // over-sharp with a light halo.
+        let sample_points = [
+            (x + 2, y + 2),
+            (x + width / 2, y + 2),
+            (x + width - 3, y + 2),
+        ];
+        let mut sum_r = 0u32;
+        let mut sum_g = 0u32;
+        let mut sum_b = 0u32;
+        let mut valid_samples = 0u32;
+        for (sx, sy) in sample_points {
+            let c = GetPixel(screen, sx, sy);
+            if c != u32::MAX {
+                sum_r += c & 0xff;
+                sum_g += (c >> 8) & 0xff;
+                sum_b += (c >> 16) & 0xff;
+                valid_samples += 1;
+            }
+        }
+        let mut sampled = match (
+            sum_r.checked_div(valid_samples),
+            sum_g.checked_div(valid_samples),
+            sum_b.checked_div(valid_samples),
+        ) {
+            (Some(r), Some(g), Some(b)) => rgb(r as u8, g as u8, b as u8),
+            _ => u32::MAX,
+        };
         ReleaseDC(std::ptr::null_mut(), screen);
         if sampled == u32::MAX {
             sampled = rgb(243, 243, 243);

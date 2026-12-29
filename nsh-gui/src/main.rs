@@ -82,7 +82,12 @@ impl State {
     /// installing/updating device packs so the UI, tray plan, diagnostics and
     /// taskbar strip observe the new pack set immediately.
     fn reload_packs(&self) -> usize {
-        let new_packs = load_loaded_packs();
+        let (dirs, _hint) = pack::discover_dirs_verbose();
+        self.reload_packs_from_dirs(dirs)
+    }
+
+    fn reload_packs_from_dirs(&self, dirs: impl IntoIterator<Item = String>) -> usize {
+        let new_packs = load_loaded_packs_from_dirs(dirs);
         let count = new_packs.len();
         let new_values = listener::spawn_all(new_packs.iter().map(|p| p.pack.clone()).collect());
         {
@@ -103,6 +108,10 @@ impl State {
 
 fn load_loaded_packs() -> Vec<LoadedPack> {
     let (dirs, _hint) = pack::discover_dirs_verbose();
+    load_loaded_packs_from_dirs(dirs)
+}
+
+fn load_loaded_packs_from_dirs(dirs: impl IntoIterator<Item = String>) -> Vec<LoadedPack> {
     let mut packs = Vec::new();
     for dir in dirs {
         let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
@@ -2501,6 +2510,73 @@ mod tests {
         assert!(text.contains("## HID interfaces (hidapi scan)"));
         assert!(text.contains("## Device packs and current values"));
         assert!(text.contains("## taskbar.log tail"));
+    }
+
+    fn write_fake_pack(root: &std::path::Path, id: &str) -> String {
+        let dir = root.join(format!("{id}.dir"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!(
+            "[pack]\nid = \"{id}\"\nname = \"Fake {id}\"\nversion = \"1.0.0\"\ntrust = \"community\"\n\n[device]\nvendor = \"T\"\nmodel = \"M\"\nreadable = false\n\n[match]\nvid = 0x1234\npid = [0x5678]\nproduct_regex = \"^Fake\"\nusage_pages = [0xFF00]\n\n[transport.windows]\nframe_len = 33\nrecv_mode = \"control\"\nstatus = \"unverified\"\n"
+        );
+        std::fs::write(dir.join("device.toml"), toml).unwrap();
+        dir.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn reload_packs_replaces_packs_values_and_device_session() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crosshid-reload-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = write_fake_pack(&root, "test.a");
+        let b = write_fake_pack(&root, "test.b");
+        let state = taskbar_test_state();
+        let old_values = state.current_values();
+        old_values.lock().unwrap().insert("stale:key".into(), 1);
+        *state.device_session.lock().unwrap() = Some(("old-token".into(), "test.old".into()));
+
+        assert_eq!(state.reload_packs_from_dirs(vec![a.clone()]), 1);
+        let ids: Vec<String> = state
+            .packs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.pack.pack.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["test.a"]);
+        assert!(state.device_session.lock().unwrap().is_none());
+        let new_values = state.current_values();
+        assert!(
+            !Arc::ptr_eq(&old_values, &new_values),
+            "reload must swap in a fresh listener values map"
+        );
+        assert!(new_values.lock().unwrap().is_empty());
+        assert!(
+            old_values.lock().unwrap().contains_key("stale:key"),
+            "superseded map stays private to old threads"
+        );
+
+        assert_eq!(state.reload_packs_from_dirs(vec![b.clone(), a.clone()]), 2);
+        let mut ids: Vec<String> = state
+            .packs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.pack.pack.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["test.a", "test.b"]);
+
+        // A reload with no valid packs must also clear stale pack state.
+        assert_eq!(state.reload_packs_from_dirs(Vec::<String>::new()), 0);
+        assert!(state.packs.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

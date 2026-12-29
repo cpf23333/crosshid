@@ -134,9 +134,13 @@ pub struct ManagerStatus {
 }
 
 pub fn status() -> ManagerStatus {
-    let data_dir = settings::data_dir();
-    let devices_dir = settings::devices_dir();
-    let origins = load_origins();
+    status_at(&settings::data_dir())
+}
+
+fn status_at(data_dir: &Path) -> ManagerStatus {
+    let devices_dir = data_dir.join("devices");
+    let origins = load_origins_from(&origins_path_at(data_dir));
+    let trust_file = trust_path_at(data_dir);
     let mut installed = Vec::new();
     if let Ok(rd) = fs::read_dir(&devices_dir) {
         let mut dirs: Vec<PathBuf> = rd
@@ -158,7 +162,7 @@ pub fn status() -> ManagerStatus {
                         .get(&pack.pack.id)
                         .cloned()
                         .unwrap_or_else(|| "unknown".to_owned());
-                    let trust = trust_state(&pack.pack.id, &dir, &source);
+                    let trust = trust_state_at(&pack.pack.id, &dir, &source, &trust_file);
                     installed.push(PackStatus {
                         id: pack.pack.id.clone(),
                         name: pack.pack.name.clone(),
@@ -180,7 +184,7 @@ pub fn status() -> ManagerStatus {
                         .get(&id)
                         .cloned()
                         .unwrap_or_else(|| "unknown".to_owned());
-                    let trust = trust_state(&id, &dir, &source);
+                    let trust = trust_state_at(&id, &dir, &source, &trust_file);
                     installed.push(PackStatus {
                         id,
                         name: String::new(),
@@ -206,12 +210,8 @@ pub fn status() -> ManagerStatus {
     }
 }
 
-fn origins_path() -> PathBuf {
-    settings::data_dir().join("packs-origin.json")
-}
-
-fn load_origins() -> BTreeMap<String, String> {
-    load_origins_from(&origins_path())
+fn origins_path_at(data_dir: &Path) -> PathBuf {
+    data_dir.join("packs-origin.json")
 }
 
 fn load_origins_from(path: &Path) -> BTreeMap<String, String> {
@@ -227,10 +227,6 @@ fn load_origins_from(path: &Path) -> BTreeMap<String, String> {
     store.packs
 }
 
-fn save_origins(origins: &BTreeMap<String, String>) -> Result<(), String> {
-    save_origins_to(&origins_path(), origins)
-}
-
 fn save_origins_to(path: &Path, origins: &BTreeMap<String, String>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
@@ -244,16 +240,21 @@ fn save_origins_to(path: &Path, origins: &BTreeMap<String, String>) -> Result<()
     fs::write(path, raw).map_err(|e| format!("写入设备包来源记录失败：{e}"))
 }
 
-fn record_origins<'a>(ids: impl IntoIterator<Item = &'a str>, source: &str) -> Result<(), String> {
-    let mut origins = load_origins();
+fn record_origins_at<'a>(
+    data_dir: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
+    source: &str,
+) -> Result<(), String> {
+    let path = origins_path_at(data_dir);
+    let mut origins = load_origins_from(&path);
     for id in ids {
         origins.insert(id.to_owned(), source.to_owned());
     }
-    save_origins(&origins)
+    save_origins_to(&path, &origins)
 }
 
-fn trust_path() -> PathBuf {
-    settings::data_dir().join("packs-trust.json")
+fn trust_path_at(data_dir: &Path) -> PathBuf {
+    data_dir.join("packs-trust.json")
 }
 
 fn load_trusts_from(path: &Path) -> BTreeMap<String, TrustRecord> {
@@ -345,7 +346,11 @@ pub fn pack_fingerprint(dir: &Path) -> String {
 }
 
 pub fn source_for(pack_id: &str) -> String {
-    load_origins()
+    source_for_at(&settings::data_dir(), pack_id)
+}
+
+fn source_for_at(data_dir: &Path, pack_id: &str) -> String {
+    load_origins_from(&origins_path_at(data_dir))
         .get(pack_id)
         .cloned()
         .unwrap_or_else(|| "unknown".to_owned())
@@ -355,7 +360,7 @@ pub fn source_for(pack_id: &str) -> String {
 /// trust prompt. Official-source packs are trusted; local ZIP / unknown packs
 /// need an explicit host-window confirmation.
 pub fn trust_state(pack_id: &str, dir: &Path, source: &str) -> TrustInfo {
-    trust_state_at(pack_id, dir, source, &trust_path())
+    trust_state_at(pack_id, dir, source, &trust_path_at(&settings::data_dir()))
 }
 
 fn trust_state_at(pack_id: &str, dir: &Path, source: &str, trust_file: &Path) -> TrustInfo {
@@ -391,24 +396,28 @@ fn trust_state_at(pack_id: &str, dir: &Path, source: &str, trust_file: &Path) ->
 /// `mode = "version"` expires when device.toml/UI changes; `"always"` is the
 /// explicit development mode that trusts the pack id across content changes.
 pub fn trust_pack(pack_id: &str, mode: &str) -> Result<(), String> {
+    trust_pack_at(&settings::data_dir(), pack_id, mode)
+}
+
+fn trust_pack_at(data_dir: &Path, pack_id: &str, mode: &str) -> Result<(), String> {
     if !valid_pack_id(pack_id) {
         return Err(format!("设备包 id 非法：{pack_id}"));
     }
     if mode != "version" && mode != "always" {
         return Err("信任模式必须是 version 或 always".into());
     }
-    let dir = settings::devices_dir().join(pack_id);
+    let dir = data_dir.join("devices").join(pack_id);
     if !dir.join("device.toml").is_file() {
         return Err(format!("没有设备包 {pack_id}"));
     }
-    if source_for(pack_id) == "github" {
+    if source_for_at(data_dir, pack_id) == "github" {
         return Ok(());
     }
     let fingerprint = pack_fingerprint(&dir);
     if fingerprint.is_empty() {
         return Err(format!("无法读取设备包 {pack_id} 的内容指纹"));
     }
-    let path = trust_path();
+    let path = trust_path_at(data_dir);
     let mut trusts = load_trusts_from(&path);
     trusts.insert(
         pack_id.to_owned(),
@@ -421,10 +430,14 @@ pub fn trust_pack(pack_id: &str, mode: &str) -> Result<(), String> {
 }
 
 pub fn untrust_pack(pack_id: &str) -> Result<(), String> {
+    untrust_pack_at(&settings::data_dir(), pack_id)
+}
+
+fn untrust_pack_at(data_dir: &Path, pack_id: &str) -> Result<(), String> {
     if !valid_pack_id(pack_id) {
         return Err(format!("设备包 id 非法：{pack_id}"));
     }
-    let path = trust_path();
+    let path = trust_path_at(data_dir);
     let mut trusts = load_trusts_from(&path);
     if trusts.remove(pack_id).is_some() {
         save_trusts_to(&path, &trusts)?;
@@ -449,6 +462,7 @@ pub struct PreparedImport {
 }
 
 struct PreparedZip {
+    data_dir: PathBuf,
     staging: PathBuf,
     layout_root: PathBuf,
 }
@@ -473,8 +487,8 @@ fn new_stage_token() -> String {
     format!("{a:016x}{b:016x}")
 }
 
-fn installed_pack_version(pack_id: &str) -> Option<String> {
-    let path = settings::devices_dir().join(pack_id).join("device.toml");
+fn installed_pack_version(data_dir: &Path, pack_id: &str) -> Option<String> {
+    let path = data_dir.join("devices").join(pack_id).join("device.toml");
     let raw = fs::read_to_string(path).ok()?;
     toml::from_str::<toml::Value>(&raw)
         .ok()?
@@ -488,7 +502,11 @@ fn installed_pack_version(pack_id: &str) -> Option<String> {
 /// touching the active devices directory or restarting. The UI uses the parsed
 /// pack metadata to ask for a trust decision first.
 pub fn prepare_zip_file(zip_path: &Path) -> Result<PreparedImport, String> {
-    let staging = temp_work_dir("packs-import-")?;
+    prepare_zip_file_at(&settings::data_dir(), zip_path)
+}
+
+fn prepare_zip_file_at(data_dir: &Path, zip_path: &Path) -> Result<PreparedImport, String> {
+    let staging = temp_work_dir_at(data_dir, "packs-import-")?;
     let result = (|| -> Result<PreparedImport, String> {
         let layout = extract_runtime_zip(zip_path, &staging.join("extracted"))?;
         let selected = validate_staged(&layout, None)?;
@@ -498,13 +516,14 @@ pub fn prepare_zip_file(zip_path: &Path) -> Result<PreparedImport, String> {
                 id: pack.pack.id.clone(),
                 name: pack.pack.name.clone(),
                 version: pack.pack.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                old_version: installed_pack_version(dir_name),
+                old_version: installed_pack_version(data_dir, dir_name),
             })
             .collect();
         let token = new_stage_token();
         prepared().lock().unwrap_or_else(|e| e.into_inner()).insert(
             token.clone(),
             PreparedZip {
+                data_dir: data_dir.to_owned(),
                 staging: staging.clone(),
                 layout_root: layout.root.clone(),
             },
@@ -548,10 +567,10 @@ pub fn commit_zip_import(token: &str, trust_mode: Option<&str>) -> Result<Instal
         let layout = ExtractedLayout {
             root: entry.layout_root.clone(),
         };
-        let outcome = install_staged(&layout, None, "zip", None)?;
+        let outcome = install_staged_at(&layout, None, "zip", None, &entry.data_dir)?;
         if let Some(mode) = trust_mode {
             for installed in &outcome.installed {
-                trust_pack(&installed.id, mode).map_err(|e| {
+                trust_pack_at(&entry.data_dir, &installed.id, mode).map_err(|e| {
                     format!(
                         "设备包已安装，但记录对 {} 的信任失败：{e}；可重启后在信任确认框中重试",
                         installed.id
@@ -932,16 +951,24 @@ fn install_staged(
     source: &str,
     release: Option<&str>,
 ) -> Result<InstallOutcome, String> {
+    install_staged_at(layout, only_ids, source, release, &settings::data_dir())
+}
+
+fn install_staged_at(
+    layout: &ExtractedLayout,
+    only_ids: Option<&HashSet<String>>,
+    source: &str,
+    release: Option<&str>,
+    data_dir: &Path,
+) -> Result<InstallOutcome, String> {
     let selected = validate_staged(layout, only_ids)?;
-    let devices = settings::devices_dir();
+    let devices = data_dir.join("devices");
     fs::create_dir_all(&devices).map_err(|e| format!("创建 devices 目录失败：{e}"))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let backup_root = settings::data_dir()
-        .join("packs-backup")
-        .join(format!("{stamp}"));
+    let backup_root = data_dir.join("packs-backup").join(format!("{stamp}"));
     let mut installed = Vec::new();
     let mut new_dirs: Vec<(String, PathBuf)> = Vec::new();
     let mut backups: Vec<(String, PathBuf)> = Vec::new();
@@ -986,7 +1013,7 @@ fn install_staged(
     // Provenance is informational (official source vs local ZIP). A failure to
     // persist it must not turn an already-committed install into "failed" and
     // suppress the required restart, so only warn here.
-    if let Err(e) = record_origins(installed.iter().map(|p| p.id.as_str()), source) {
+    if let Err(e) = record_origins_at(data_dir, installed.iter().map(|p| p.id.as_str()), source) {
         eprintln!("warning: {e}");
     }
     let names: Vec<String> = installed
@@ -1008,8 +1035,11 @@ fn install_staged(
 }
 
 fn temp_work_dir(prefix: &str) -> Result<PathBuf, String> {
-    let base = settings::data_dir();
-    fs::create_dir_all(&base).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    temp_work_dir_at(&settings::data_dir(), prefix)
+}
+
+fn temp_work_dir_at(base: &Path, prefix: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(base).map_err(|e| format!("创建数据目录失败：{e}"))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -1315,6 +1345,133 @@ mod tests {
         assert_eq!(dev.mode, "always");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_data_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "crosshid-pack-test-{}-{name}-{stamp}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_min_pack(devices: &Path, id: &str, ui: &str) {
+        let dir = devices.join(id);
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        let toml = format!(
+            "[pack]\nid = \"{id}\"\nname = \"Test Pack\"\nversion = \"1.0.0\"\ntrust = \"community\"\n\n[device]\nvendor = \"Test\"\nmodel = \"Demo\"\nreadable = false\n\n[match]\nvid = 0x1234\npid = [0x5678]\nproduct_regex = \"^Test\"\nusage_pages = [0xFF00]\n\n[transport.windows]\nframe_len = 33\nrecv_mode = \"control\"\nstatus = \"unverified\"\n"
+        );
+        fs::write(dir.join("device.toml"), toml).unwrap();
+        fs::write(dir.join("ui").join("index.html"), ui).unwrap();
+    }
+
+    #[test]
+    fn status_and_trust_flow_round_trip() {
+        let data = temp_data_dir("status-trust");
+        let devices = data.join("devices");
+        write_min_pack(&devices, "demo.pack", "<html>one</html>");
+        let mut origins = BTreeMap::new();
+        origins.insert("demo.pack".to_owned(), "zip".to_owned());
+        save_origins_to(&origins_path_at(&data), &origins).unwrap();
+
+        let st = status_at(&data);
+        assert_eq!(st.installed.len(), 1);
+        assert_eq!(st.installed[0].source, "zip");
+        assert!(!st.installed[0].trusted);
+        assert_eq!(st.installed[0].trust_mode, "untrusted");
+
+        trust_pack_at(&data, "demo.pack", "version").unwrap();
+        let st = status_at(&data);
+        assert!(st.installed[0].trusted);
+        assert_eq!(st.installed[0].trust_mode, "version");
+
+        // Version trust expires when UI content changes.
+        fs::write(
+            devices.join("demo.pack").join("ui").join("index.html"),
+            "<html>two</html>",
+        )
+        .unwrap();
+        let st = status_at(&data);
+        assert!(!st.installed[0].trusted);
+        assert_eq!(st.installed[0].trust_mode, "untrusted");
+
+        trust_pack_at(&data, "demo.pack", "always").unwrap();
+        let st = status_at(&data);
+        assert!(st.installed[0].trusted);
+        assert_eq!(st.installed[0].trust_mode, "always");
+
+        untrust_pack_at(&data, "demo.pack").unwrap();
+        let st = status_at(&data);
+        assert!(!st.installed[0].trusted);
+
+        // Official provenance is always trusted, without a trust-file entry.
+        origins.insert("demo.pack".to_owned(), "github".to_owned());
+        save_origins_to(&origins_path_at(&data), &origins).unwrap();
+        let st = status_at(&data);
+        assert!(st.installed[0].trusted);
+        assert_eq!(st.installed[0].trust_mode, "official");
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn prepare_cancel_and_commit_zip_import_at_temp_data_dir() {
+        let data = temp_data_dir("zip-flow");
+        let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-pack.zip");
+
+        // Phase 1 must only stage: no devices dir entry, no origins/trust writes.
+        let first = prepare_zip_file_at(&data, &zip).expect("prepare");
+        assert_eq!(first.packs.len(), 1);
+        assert_eq!(first.packs[0].id, "test.flow");
+        assert_eq!(first.packs[0].version, "1.0.0");
+        assert!(!data.join("devices").join("test.flow").exists());
+        let staging = prepared()
+            .lock()
+            .unwrap()
+            .get(&first.token)
+            .unwrap()
+            .staging
+            .clone();
+        assert!(staging.exists());
+        cancel_zip_import(&first.token).unwrap();
+        assert!(!staging.exists());
+        assert!(!data.join("devices").join("test.flow").exists());
+
+        // Phase 2 installs + records provenance/trust only after confirmation.
+        let second = prepare_zip_file_at(&data, &zip).expect("prepare again");
+        let outcome = commit_zip_import(&second.token, Some("version")).expect("commit");
+        assert_eq!(outcome.source, "zip");
+        assert_eq!(outcome.installed.len(), 1);
+        assert!(
+            data.join("devices")
+                .join("test.flow")
+                .join("device.toml")
+                .is_file()
+        );
+        assert!(!outcome.installed.is_empty());
+        let st = status_at(&data);
+        assert_eq!(st.installed.len(), 1);
+        assert_eq!(st.installed[0].id, "test.flow");
+        assert_eq!(st.installed[0].source, "zip");
+        assert!(st.installed[0].trusted);
+        assert_eq!(st.installed[0].trust_mode, "version");
+        assert!(
+            fs::read_dir(&data)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with("packs-import-"))
+        );
+        // A consumed token cannot be replayed.
+        assert!(commit_zip_import(&second.token, Some("version")).is_err());
+        untrust_pack_at(&data, "test.flow").unwrap();
+        let st = status_at(&data);
+        assert!(!st.installed[0].trusted);
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]

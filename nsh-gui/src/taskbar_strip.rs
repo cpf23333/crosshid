@@ -21,12 +21,11 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DEFAULT_QUALITY, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    EnumFontFamiliesExW, FillRect, GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel,
-    GetTextExtentPoint32W, HDC, HFONT, InvalidateRect, LOGFONTW, LOGPIXELSY,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, TEXTMETRICW,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_QUALITY,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, GdiFlush,
+    GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel, GetTextExtentPoint32W, HDC, HFONT,
+    InvalidateRect, LOGFONTW, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,9 +34,12 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+use windows_sys::Win32::UI::Controls::{
+    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTM_POP, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
@@ -47,15 +49,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT,
     GWLP_HWNDPARENT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
+    GetMessageW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
     IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, MSLLHOOKSTRUCT, PostMessageW,
     PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx,
-    UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UnhookWindowsHookEx, UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -63,11 +65,8 @@ const LOG_FILE: &str = "taskbar.log";
 const LOG_MAX_BYTES: u64 = 512 * 1024;
 const TIMER_ID: usize = 1;
 const TIMER_ID_BOOST: usize = 2;
-const TIMER_ID_HOVER: usize = 3;
-const HOVER_DELAY_MS: u32 = 300;
 const TOPMOST_BOOST_MS: u64 = 700;
 const TOPMOST_BOOST_INTERVAL_MS: u32 = 15;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WATCHDOG_STALE_MS: u64 = 3_000;
 const WATCHDOG_COOLDOWN_MS: u64 = 5_000;
 const ERROR_LOG_INTERVAL_MS: u64 = 5_000;
@@ -164,7 +163,7 @@ pub struct TaskbarConfig {
     pub hide_in_fullscreen: bool,
     /// Show a Windows notification-area balloon for low/full alerts (opt-in).
     pub toast_notifications: bool,
-    /// Record local battery history (30-day JSON) for hover time-left estimates.
+    /// Record local battery history (30-day JSON) for native tooltip time-left estimates.
     pub history_enabled: bool,
     #[serde(default)]
     pub device_overrides: BTreeMap<String, DeviceOverride>,
@@ -480,27 +479,30 @@ struct Diag {
     taskbar_occluded_repair_open: bool,
 }
 
+struct NativeTipTool {
+    uid: usize,
+    rect: RECT,
+    /// UTF-16 text for the comctl32 v6 Unicode tooltip enabled by our manifest.
+    text: Vec<u16>,
+}
+
 #[derive(Default)]
 struct Ui {
     hwnd: HWND,
     tip_hwnd: HWND,
+    tip_tools: BTreeMap<String, NativeTipTool>,
+    tip_next_uid: usize,
     chips: Vec<Chip>,
-    hover: Option<usize>,
-    hover_candidate: Option<usize>,
     width: i32,
     height: i32,
     font_px: i32,
     x: i32,
     y: i32,
     bg: COLORREF,
-    hover_bg: COLORREF,
     fg: COLORREF,
     dim_fg: COLORREF,
     transparent: bool,
     shown: bool,
-    tip_text: String,
-    tip_w: i32,
-    tip_h: i32,
     config: TaskbarConfig,
     last_known: BTreeMap<String, LastKnown>,
     alert_states: BTreeMap<String, BatteryAlertState>,
@@ -736,11 +738,6 @@ fn make_font_quality(face_name: &str, px: i32, quality: u32, weight: i32) -> HFO
             face.as_ptr(),
         )
     }
-}
-
-fn make_font(px: i32, antialias: bool) -> HFONT {
-    // Tooltip keeps grayscale antialias (4); non-AA is 3.
-    make_font_quality("Microsoft YaHei UI", px, if antialias { 4 } else { 3 }, 400)
 }
 
 fn make_strip_font(face_name: &str, px: i32, antialias: bool) -> HFONT {
@@ -1353,8 +1350,6 @@ fn draw_text_colorkey(
     fg: COLORREF,
     dim_fg: COLORREF,
     bg: COLORREF,
-    hover: Option<usize>,
-    hover_bg: COLORREF,
 ) -> bool {
     if w <= 0 || h <= 0 || chips.is_empty() {
         return false;
@@ -1411,22 +1406,6 @@ fn draw_text_colorkey(
             px[1] = matte_g;
             px[2] = matte_r;
             px[3] = 0;
-        }
-        if let Some(i) = hover
-            && let Some(chip) = chips.get(i)
-        {
-            let hb = ((hover_bg >> 16) & 0xff) as u8;
-            let hg = ((hover_bg >> 8) & 0xff) as u8;
-            let hr = (hover_bg & 0xff) as u8;
-            for yy in chip.y.max(0)..(chip.y + chip.h).min(h) {
-                for xx in chip.x.max(0)..(chip.x + chip.w).min(w) {
-                    let off = ((yy * w + xx) * 4) as usize;
-                    mask[off] = hb;
-                    mask[off + 1] = hg;
-                    mask[off + 2] = hr;
-                    mask[off + 3] = 0;
-                }
-            }
         }
         let old = SelectObject(mem, bmp as _);
         let font = make_strip_font(font_family, font_px, true);
@@ -1628,21 +1607,7 @@ fn draw_text_directwrite(
 /// Render both opaque and transparent modes with per-pixel alpha via UpdateLayeredWindow.
 /// Transparent pixels get alpha=1 (imperceptible) so the whole strip remains hit-testable.
 fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
-    let (
-        w,
-        h,
-        font_px,
-        font_family,
-        font_render,
-        fg,
-        dim_fg,
-        bg,
-        chips,
-        hover,
-        hover_bg,
-        style,
-        transparent,
-    ) = {
+    let (w, h, font_px, font_family, font_render, fg, dim_fg, bg, chips, style, transparent) = {
         let ui = ctx.ui.lock().unwrap();
         (
             ui.width,
@@ -1654,8 +1619,6 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             ui.dim_fg,
             ui.bg,
             ui.chips.clone(),
-            ui.hover,
-            ui.hover_bg,
             ui.config.style.clone(),
             ui.transparent,
         )
@@ -1672,38 +1635,31 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
         fill_buffer_rect(&mut buf, w, h, (0, 0, w, h), bg);
     }
     // Transparent plain-text GDI uses the TrafficMonitor color-key-style
-    // ClearType path below; hover/icon matte layers must be prepared inside
+    // ClearType path below; icon matte layers must be prepared inside
     // its DIB rather than as alpha overlays here.
     let colorkey_text = transparent && style == "text" && font_render != "dwrite";
-    if !colorkey_text {
-        if let Some(i) = hover
-            && let Some(chip) = chips.get(i)
-        {
-            fill_buffer_rect(&mut buf, w, h, (chip.x, chip.y, chip.w, chip.h), hover_bg);
-        }
-        if style == "icon" || style == "compact" {
-            let icon_px = (font_px + 4).clamp(14, 20);
-            for chip in &chips {
-                let icon_fg = if chip.stale { dim_fg } else { fg };
-                let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
-                    continue;
-                };
-                let iy = chip.y + (chip.h - icon_px) / 2;
-                for yy in 0..icon_px {
-                    for xx in 0..icon_px {
-                        let px = img.get_pixel(xx as u32, yy as u32);
-                        let x = chip.icon_x + xx;
-                        let y = iy + yy;
-                        if x >= 0 && x < w && y >= 0 && y < h {
-                            blend_pixel_over(
-                                &mut buf,
-                                ((y * w + x) * 4) as usize,
-                                px[0],
-                                px[1],
-                                px[2],
-                                px[3] as u32,
-                            );
-                        }
+    if !colorkey_text && (style == "icon" || style == "compact") {
+        let icon_px = (font_px + 4).clamp(14, 20);
+        for chip in &chips {
+            let icon_fg = if chip.stale { dim_fg } else { fg };
+            let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
+                continue;
+            };
+            let iy = chip.y + (chip.h - icon_px) / 2;
+            for yy in 0..icon_px {
+                for xx in 0..icon_px {
+                    let px = img.get_pixel(xx as u32, yy as u32);
+                    let x = chip.icon_x + xx;
+                    let y = iy + yy;
+                    if x >= 0 && x < w && y >= 0 && y < h {
+                        blend_pixel_over(
+                            &mut buf,
+                            ((y * w + x) * 4) as usize,
+                            px[0],
+                            px[1],
+                            px[2],
+                            px[3] as u32,
+                        );
                     }
                 }
             }
@@ -1724,8 +1680,6 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
                     fg,
                     dim_fg,
                     bg,
-                    hover,
-                    hover_bg,
                 );
             if !colorkey_ok {
                 draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
@@ -1823,68 +1777,11 @@ fn paint_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     }
     render_layered_strip(hwnd, ctx);
 }
-fn paint_tip(hwnd: HWND, ctx: &Arc<Ctx>) {
-    unsafe {
-        let mut ps: PAINTSTRUCT = std::mem::zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let (w, h, text) = {
-            let ui = ctx.ui.lock().unwrap();
-            (ui.tip_w, ui.tip_h, ui.tip_text.clone())
-        };
-        let bg = CreateSolidBrush(rgb(30, 30, 30));
-        FillRect(
-            hdc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            },
-            bg,
-        );
-        DeleteObject(bg as _);
-        SetBkMode(hdc, 1);
-        SetTextColor(hdc, rgb(245, 245, 245));
-        let font = make_font(13, true);
-        let old = SelectObject(hdc, font as _);
-        let wt = wide(&text);
-        let mut rc = RECT {
-            left: 8,
-            top: 0,
-            right: w - 8,
-            bottom: h,
-        };
-        DrawTextW(
-            hdc,
-            wt.as_ptr(),
-            (wt.len() - 1) as i32,
-            &mut rc,
-            0x20 | 0x4 | 0x800,
-        );
-        SelectObject(hdc, old);
-        DeleteObject(font as _);
-        EndPaint(hwnd, &ps);
-    }
-}
-
-fn measure_tip(text: &str) -> (i32, i32) {
-    unsafe {
-        let dc = GetDC(std::ptr::null_mut());
-        let font = make_font(13, true);
-        let old = SelectObject(dc, font as _);
-        let wt = wide(text);
-        let mut sz = SIZE::default();
-        GetTextExtentPoint32W(dc, wt.as_ptr(), (wt.len() - 1) as i32, &mut sz);
-        SelectObject(dc, old);
-        DeleteObject(font as _);
-        ReleaseDC(std::ptr::null_mut(), dc);
-        (sz.cx + 16, sz.cy + 10)
-    }
-}
-
 struct LeftLimitCtx {
     taskbar: HWND,
     own: HWND,
+    tip: HWND,
+    pid: u32,
     top: i32,
     bottom: i32,
     left: i32,
@@ -1892,7 +1789,21 @@ struct LeftLimitCtx {
 
 unsafe extern "system" fn enum_left_limit(hwnd: HWND, lparam: LPARAM) -> i32 {
     let ctx = unsafe { &mut *(lparam as *mut LeftLimitCtx) };
-    if hwnd == ctx.taskbar || hwnd == ctx.own || unsafe { IsWindowVisible(hwnd) } == 0 {
+    if hwnd == ctx.taskbar
+        || hwnd == ctx.own
+        || hwnd == ctx.tip
+        || unsafe { IsWindowVisible(hwnd) } == 0
+    {
+        return 1;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    // Never let any window of CrossHid itself (including the native tooltip
+    // popup, which can be recreated/replaced by comctl32) become a left-limit
+    // anchor and push our strip left.
+    if pid == ctx.pid {
         return 1;
     }
     let mut r = RECT::default();
@@ -1917,10 +1828,12 @@ unsafe extern "system" fn enum_left_limit(hwnd: HWND, lparam: LPARAM) -> i32 {
 
 /// Left edge of the leftmost visible taskbar-band widget (e.g. TrafficMonitor),
 /// so the CrossHid strip sits beside it instead of covering it.
-fn left_limit(taskbar: HWND, own: HWND, taskbar_rect: &RECT, tray_left: i32) -> i32 {
+fn left_limit(taskbar: HWND, own: HWND, tip: HWND, taskbar_rect: &RECT, tray_left: i32) -> i32 {
     let mut ctx = LeftLimitCtx {
         taskbar,
         own,
+        tip,
+        pid: std::process::id(),
         top: taskbar_rect.top,
         bottom: taskbar_rect.bottom,
         left: tray_left,
@@ -1948,16 +1861,6 @@ fn sort_and_limit(chips: &mut Vec<Chip>, cfg: &TaskbarConfig) {
         _ => {}
     }
     chips.truncate(cfg.max_devices);
-}
-
-fn age_text(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs} 秒前")
-    } else if secs < 3600 {
-        format!("{} 分钟前", secs / 60)
-    } else {
-        format!("{} 小时前", secs / 3600)
-    }
 }
 
 /// Merge fresh readings with last-known values for devices that went quiet.
@@ -2445,11 +2348,10 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
     }
     if cfg.enabled && cfg.hide_in_fullscreen && fullscreen_hides_strip_now(ui.hwnd) {
         ui.chips.clear();
-        ui.hover = None;
+        clear_native_tooltips(&mut ui);
         ui.shown = false;
         unsafe {
             ShowWindow(ui.hwnd, SW_HIDE);
-            ShowWindow(ui.tip_hwnd, SW_HIDE);
         }
         set_diag_state(
             &mut ui,
@@ -2461,11 +2363,10 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
     }
     if !strip_visible(cfg.enabled, devices.len()) {
         ui.chips.clear();
-        ui.hover = None;
+        clear_native_tooltips(&mut ui);
         ui.shown = false;
         unsafe {
             ShowWindow(ui.hwnd, SW_HIDE);
-            ShowWindow(ui.tip_hwnd, SW_HIDE);
         }
         if !cfg.enabled {
             set_diag_state(
@@ -2487,6 +2388,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
     unsafe {
         let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
         if taskbar.is_null() {
+            clear_native_tooltips(&mut ui);
             ui.shown = false;
             ShowWindow(ui.hwnd, SW_HIDE);
             let err = windows_sys::Win32::Foundation::GetLastError();
@@ -2524,12 +2426,13 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             }
         }
         let own_hwnd = ui.hwnd;
+        let tip_hwnd = ui.tip_hwnd;
         let anchor_x = |width: i32, anchor: &str, offset_x: i32| -> i32 {
             match anchor {
                 "taskbar-left" => tr.left + 8 + offset_x,
                 "taskbar-right" => tr.right - width - 8 - offset_x,
                 _ => {
-                    let limit = left_limit(taskbar, own_hwnd, &tr, tray_left);
+                    let limit = left_limit(taskbar, own_hwnd, tip_hwnd, &tr, tray_left);
                     limit - width - 8 - offset_x
                 }
             }
@@ -2560,9 +2463,8 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         }
         if !taskbar_room_ok(x, width, tr.left, tr.right) {
             ui.shown = false;
-            ui.hover = None;
+            clear_native_tooltips(&mut ui);
             ShowWindow(ui.hwnd, SW_HIDE);
-            ShowWindow(ui.tip_hwnd, SW_HIDE);
             let msg = format!(
                 "strip hidden: insufficient taskbar room (needed width={width}, x={x}, taskbar=[{},{})",
                 tr.left, tr.right
@@ -2621,29 +2523,24 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         } else {
             ui.diag.invalid_sample_logged = false;
         }
-        let (bg, fg, hover_bg) = if transparent {
+        let (bg, fg) = if transparent {
             let fg = contrast_color(sampled);
-            (sampled, fg, blend(sampled, fg, 0.12))
+            (sampled, fg)
         } else if let Some(custom) = parse_hex_color(&cfg.background) {
             let fg = contrast_color(custom);
-            (custom, fg, blend(custom, fg, 0.12))
+            (custom, fg)
         } else {
             let fg = contrast_color(sampled);
-            (sampled, fg, blend(sampled, fg, 0.12))
+            (sampled, fg)
         };
         let moved = !ui.shown || ui.x != x || ui.y != y || ui.width != width || ui.height != h;
         ui.chips = devices;
-        if ui.hover.is_some_and(|i| i >= ui.chips.len()) {
-            ui.hover = None;
-            ShowWindow(ui.tip_hwnd, SW_HIDE);
-        }
         ui.width = width;
         ui.height = h;
         ui.font_px = effective_font;
         ui.x = x;
         ui.y = y;
         ui.bg = bg;
-        ui.hover_bg = hover_bg;
         ui.fg = fg;
         ui.dim_fg = if cfg.dim_sleeping {
             blend(fg, bg, 0.45)
@@ -2651,6 +2548,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             fg
         };
         ui.transparent = transparent;
+        sync_native_tooltips(&mut ui);
         let mut show_error = None;
         if moved {
             let ok = SetWindowPos(
@@ -2814,104 +2712,205 @@ fn chip_at(ui: &Ui, pt: &POINT) -> Option<usize> {
         .position(|c| pt.x >= c.x && pt.x < c.x + c.w && pt.y >= c.y && pt.y < c.y + c.h)
 }
 
-fn update_hover(ctx: &Arc<Ctx>, hwnd: HWND, force: bool) {
-    let mut pt = POINT::default();
-    unsafe {
-        GetCursorPos(&mut pt);
-        windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-        // Keep the arrow over the layered strip even when the system would
-        // otherwise show the previous background app's AppStarting cursor.
-        SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
-    }
-    let mut ui = ctx.ui.lock().unwrap();
-    let next = chip_at(&ui, &pt);
-    if next == ui.hover {
-        ui.hover_candidate = next;
-        return;
-    }
-    if !force && next.is_some() {
-        // Don't flash the hover highlight/tooltip when the cursor merely
-        // crosses the strip on its way to the taskbar. Wait until the cursor
-        // rests on a chip for HOVER_DELAY_MS; every WM_MOUSEMOVE re-arms it.
-        ui.hover_candidate = next;
-        unsafe {
-            SetTimer(hwnd, TIMER_ID_HOVER, HOVER_DELAY_MS, None);
-        }
-        return;
-    }
-    ui.hover_candidate = next;
-    if next.is_none() {
-        unsafe {
-            KillTimer(hwnd, TIMER_ID_HOVER);
-        }
-    }
-    ui.hover = next;
-    unsafe {
-        InvalidateRect(hwnd, std::ptr::null(), 1);
-    }
-    if let Some(i) = next {
-        let chip = ui.chips[i].clone();
-        ui.tip_text = if chip.stale {
-            format!(
-                "{} · 上次读数 {} · 电量 {}%（可能休眠或暂无新读数）",
-                chip.name,
-                age_text(chip.age_secs),
-                chip.pct,
-            )
-        } else if chip.charging {
-            format!("{} · 已连接 · 电量 {}% · 充电中", chip.name, chip.pct)
-        } else if chip.low {
-            format!(
-                "{} · 已连接 · 电量 {}% · 电量低，建议充电",
-                chip.name, chip.pct
-            )
-        } else {
-            format!("{} · 已连接 · 电量 {}%", chip.name, chip.pct)
-        };
-        if ui.config.history_enabled
-            && !chip.stale
-            && !chip.charging
-            && let Some(minutes) = crate::battery_history::estimate_remaining_minutes(
-                &ui.history,
-                &chip.pack,
-                now_ms() / 1000,
-            )
-        {
-            ui.tip_text.push_str(&format!(
-                " · 预计还可 {}",
-                crate::battery_history::eta_text(minutes)
-            ));
-        }
-        let (w, h) = measure_tip(&ui.tip_text);
-        ui.tip_w = w;
-        ui.tip_h = h;
-        let sw = unsafe { GetSystemMetrics(0) };
-        let tx = (ui.x + chip.x).clamp(0, (sw - w).max(0));
-        let ty = (ui.y - h - 6).max(0);
-        let tip = ui.tip_hwnd;
-        unsafe {
-            SetWindowPos(
-                tip,
-                HWND_TOPMOST,
-                tx,
-                ty,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            InvalidateRect(tip, std::ptr::null(), 1);
-        }
+fn age_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒前")
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
     } else {
+        format!("{} 小时前", secs / 3600)
+    }
+}
+
+/// Only supplemental information is exposed through the Windows-native
+/// tooltip: normal connected values already appear on the taskbar strip.
+fn native_tip_text(ui: &Ui, chip: &Chip) -> Option<String> {
+    if chip.stale {
+        return Some(format!(
+            "{} · 上次读数 {} · 电量 {}%（可能休眠或暂无新读数）",
+            chip.name,
+            age_text(chip.age_secs),
+            chip.pct
+        ));
+    }
+    if chip.charging {
+        return Some(format!("{} · 充电中 · 电量 {}%", chip.name, chip.pct));
+    }
+    if (1..100).contains(&chip.pct)
+        && ui.config.history_enabled
+        && let Some(minutes) = crate::battery_history::estimate_remaining_minutes(
+            &ui.history,
+            &chip.pack,
+            now_ms() / 1000,
+        )
+    {
+        return Some(format!(
+            "{} · 预计还可 {}",
+            chip.name,
+            crate::battery_history::eta_text(minutes)
+        ));
+    }
+    None
+}
+
+fn make_tool_info(strip: HWND, tool: &mut NativeTipTool) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_SUBCLASS,
+        hwnd: strip,
+        uId: tool.uid,
+        rect: tool.rect,
+        hinst: unsafe { GetModuleHandleW(std::ptr::null()) },
+        lpszText: tool.text.as_mut_ptr(),
+        lParam: 0,
+        lpReserved: std::ptr::null_mut(),
+    }
+}
+
+/// Like TrafficMonitor, register one native tooltip tool for the whole strip
+/// (not one tiny tool rect per row). A whole-strip rect lets the system place
+/// the tooltip above the taskbar strip instead of inside the row band where it
+/// would cover the strip itself or neighboring taskbar widgets. Only
+/// supplemental lines are included; with none, the tool is removed entirely.
+fn sync_native_tooltips(ui: &mut Ui) {
+    let tip = ui.tip_hwnd;
+    if tip.is_null() {
+        return;
+    }
+    let strip = ui.hwnd;
+    let lines: Vec<String> = ui
+        .chips
+        .iter()
+        .filter_map(|chip| native_tip_text(ui, chip))
+        .collect();
+    let mut desired: BTreeMap<String, (RECT, String)> = BTreeMap::new();
+    if !lines.is_empty() {
+        desired.insert(
+            "strip".to_string(),
+            (
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: ui.width.max(1),
+                    bottom: ui.height.max(1),
+                },
+                lines.join("\r\n"),
+            ),
+        );
+    }
+    let obsolete: Vec<String> = ui
+        .tip_tools
+        .keys()
+        .filter(|k| !desired.contains_key(*k))
+        .cloned()
+        .collect();
+    for pack in obsolete {
+        if let Some(mut tool) = ui.tip_tools.remove(&pack) {
+            let mut info = make_tool_info(strip, &mut tool);
+            unsafe {
+                SendMessageW(
+                    tip,
+                    TTM_DELTOOLW,
+                    0,
+                    &mut info as *mut TTTOOLINFOW as LPARAM,
+                );
+            }
+        }
+    }
+    for (pack, (rect, text)) in desired {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        if let Some(tool) = ui.tip_tools.get_mut(&pack) {
+            let rect_changed = tool.rect.left != rect.left
+                || tool.rect.top != rect.top
+                || tool.rect.right != rect.right
+                || tool.rect.bottom != rect.bottom;
+            let text_changed = tool.text != wide;
+            if rect_changed {
+                tool.rect = rect;
+            }
+            if text_changed {
+                tool.text = wide;
+            }
+            if rect_changed || text_changed {
+                let mut info = make_tool_info(strip, tool);
+                unsafe {
+                    if rect_changed {
+                        SendMessageW(
+                            tip,
+                            TTM_NEWTOOLRECTW,
+                            0,
+                            &mut info as *mut TTTOOLINFOW as LPARAM,
+                        );
+                    }
+                    if text_changed {
+                        SendMessageW(
+                            tip,
+                            TTM_UPDATETIPTEXTW,
+                            0,
+                            &mut info as *mut TTTOOLINFOW as LPARAM,
+                        );
+                    }
+                }
+            }
+        } else {
+            let uid = ui.tip_next_uid;
+            ui.tip_next_uid += 1;
+            let mut tool = NativeTipTool {
+                uid,
+                rect,
+                text: wide,
+            };
+            let mut info = make_tool_info(strip, &mut tool);
+            unsafe {
+                let ok = SendMessageW(
+                    tip,
+                    TTM_ADDTOOLW,
+                    0,
+                    &mut info as *mut TTTOOLINFOW as LPARAM,
+                );
+                if ok == 0 {
+                    log_line(
+                        "WARN",
+                        &format!(
+                            "native tooltip TTM_ADDTOOLW failed for {pack} (uid={uid}, tip={tip:?}, strip={strip:?})"
+                        ),
+                    );
+                } else {
+                    log_line(
+                        "INFO",
+                        &format!(
+                            "native tooltip registered for {pack} (uid={uid}, rect={},{},{})",
+                            rect.left, rect.top, rect.right
+                        ),
+                    );
+                }
+            }
+            ui.tip_tools.insert(pack, tool);
+        }
+    }
+}
+
+fn clear_native_tooltips(ui: &mut Ui) {
+    let tip = ui.tip_hwnd;
+    let strip = ui.hwnd;
+    let tools: Vec<NativeTipTool> = std::mem::take(&mut ui.tip_tools).into_values().collect();
+    if tip.is_null() {
+        return;
+    }
+    for mut tool in tools {
+        let mut info = make_tool_info(strip, &mut tool);
         unsafe {
-            ShowWindow(ui.tip_hwnd, SW_HIDE);
+            SendMessageW(
+                tip,
+                TTM_DELTOOLW,
+                0,
+                &mut info as *mut TTTOOLINFOW as LPARAM,
+            );
         }
     }
     unsafe {
-        let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
-        tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
-        tme.dwFlags = TME_LEAVE;
-        tme.hwndTrack = hwnd;
-        TrackMouseEvent(&mut tme);
+        SendMessageW(tip, TTM_POP, 0, 0);
     }
 }
 
@@ -3231,13 +3230,6 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     };
     match msg {
         WM_TIMER => {
-            if wparam == TIMER_ID_HOVER {
-                unsafe {
-                    KillTimer(hwnd, TIMER_ID_HOVER);
-                }
-                update_hover(ctx, hwnd, true);
-                return 0;
-            }
             if wparam == TIMER_ID_BOOST {
                 if now_ms() <= TOPMOST_BOOST_UNTIL_MS.load(Ordering::Relaxed) {
                     // Owner protection (set before this timer is armed, and
@@ -3277,19 +3269,6 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { SetCursor(cursor) };
             1
         }
-        WM_MOUSEMOVE => {
-            update_hover(ctx, hwnd, false);
-            0
-        }
-        WM_MOUSELEAVE => {
-            let mut ui = ctx.ui.lock().unwrap();
-            ui.hover = None;
-            unsafe {
-                ShowWindow(ui.tip_hwnd, SW_HIDE);
-                InvalidateRect(hwnd, std::ptr::null(), 1);
-            }
-            0
-        }
         WM_LBUTTONDBLCLK => {
             let mut pt = POINT::default();
             let pack = {
@@ -3324,20 +3303,6 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-extern "system" fn tip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let Some(ctx) = CTX.get() else {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    };
-    match msg {
-        WM_PAINT => {
-            paint_tip(hwnd, ctx);
-            0
-        }
-        WM_ERASEBKGND => 1,
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
 /// Start the taskbar strip thread. Safe to call once after `State::load`.
 pub fn start(state: Arc<crate::State>) {
     let ctx = Arc::new(Ctx {
@@ -3357,7 +3322,6 @@ pub fn start(state: Arc<crate::State>) {
             TASKBAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
             let module = GetModuleHandleW(std::ptr::null());
             let cls = wide("CrossHidTaskbarStrip");
-            let tip_cls = wide("CrossHidTaskbarTip");
             let wc = WNDCLASSW {
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(strip_wnd_proc),
@@ -3367,14 +3331,6 @@ pub fn start(state: Arc<crate::State>) {
                 ..Default::default()
             };
             RegisterClassW(&wc);
-            let tw = WNDCLASSW {
-                lpfnWndProc: Some(tip_wnd_proc),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hInstance: module,
-                lpszClassName: tip_cls.as_ptr(),
-                ..Default::default()
-            };
-            RegisterClassW(&tw);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 cls.as_ptr(),
@@ -3389,28 +3345,37 @@ pub fn start(state: Arc<crate::State>) {
                 module,
                 std::ptr::null(),
             );
+            if hwnd.is_null() {
+                return;
+            }
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_WIN95_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
             let tip = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                tip_cls.as_ptr(),
-                wide("CrossHid battery tip").as_ptr(),
-                WS_POPUP,
+                WS_EX_TOPMOST,
+                TOOLTIPS_CLASSW,
+                std::ptr::null(),
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                 0,
                 0,
-                10,
-                10,
-                std::ptr::null_mut(),
+                0,
+                0,
+                hwnd,
                 std::ptr::null_mut(),
                 module,
                 std::ptr::null(),
             );
-            if hwnd.is_null() || tip.is_null() {
-                return;
+            if !tip.is_null() {
+                SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 420);
             }
             TASKBAR_HWND.store(hwnd as isize, Ordering::Relaxed);
             {
                 let mut ui = ctx.ui.lock().unwrap();
                 ui.hwnd = hwnd;
                 ui.tip_hwnd = tip;
+                ui.tip_next_uid = 1;
             }
             let foreground_hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -3436,7 +3401,9 @@ pub fn start(state: Arc<crate::State>) {
                 UnhookWindowsHookEx(mouse_hook);
             }
             DestroyWindow(hwnd);
-            DestroyWindow(tip);
+            if !tip.is_null() {
+                DestroyWindow(tip);
+            }
             TASKBAR_HWND.store(0, Ordering::Relaxed);
             TASKBAR_HEARTBEAT_MS.store(0, Ordering::Relaxed);
             log_line("INFO", "taskbar thread exited");
@@ -3620,7 +3587,7 @@ mod tests {
     }
 
     #[test]
-    fn last_known_grace_zero_disables_retention_and_ages_are_human_readable() {
+    fn last_known_grace_zero_disables_retention() {
         let mut last = BTreeMap::new();
         let cfg = TaskbarConfig {
             stale_grace_secs: 0,
@@ -3633,10 +3600,76 @@ mod tests {
             1
         );
         assert!(merge_last_known(vec![], &mut last, &cfg, 2, &connected).is_empty());
+    }
+
+    #[test]
+    fn age_text_formats_seconds_minutes_and_hours() {
         assert_eq!(age_text(0), "0 秒前");
         assert_eq!(age_text(59), "59 秒前");
         assert_eq!(age_text(300), "5 分钟前");
         assert_eq!(age_text(7_200), "2 小时前");
+    }
+
+    #[test]
+    fn native_tip_text_only_exposes_supplemental_info() {
+        let ui = Ui::default();
+        let mut chip = sample_chips()[0].clone();
+        // Normal connected and low states are already visible on the strip.
+        assert!(native_tip_text(&ui, &chip).is_none());
+        chip.charging = true;
+        let charging = native_tip_text(&ui, &chip).expect("charging tooltip text");
+        assert!(charging.contains("充电中"), "{charging}");
+        chip.charging = false;
+        chip.low = true;
+        assert!(native_tip_text(&ui, &chip).is_none());
+        // Stale age is supplemental and uses the native tooltip text helper.
+        chip.stale = true;
+        chip.age_secs = 300;
+        let text = native_tip_text(&ui, &chip).expect("stale tooltip text");
+        assert!(text.contains("上次读数 5 分钟前"), "{text}");
+        assert!(text.contains("54%"), "{text}");
+    }
+
+    #[test]
+    fn native_tip_text_shows_eta_when_history_qualifies() {
+        let now = now_ms() / 1000;
+        let mut ui = Ui {
+            config: TaskbarConfig::default(),
+            ..Ui::default()
+        };
+        ui.history.devices.insert(
+            "pack0".into(),
+            crate::battery_history::DeviceHistory {
+                samples: vec![
+                    crate::battery_history::HistorySample {
+                        t: now - 3 * 3600,
+                        pct: 80,
+                        charging: false,
+                    },
+                    crate::battery_history::HistorySample {
+                        t: now - 2 * 3600,
+                        pct: 79,
+                        charging: false,
+                    },
+                    crate::battery_history::HistorySample {
+                        t: now - 3600,
+                        pct: 78,
+                        charging: false,
+                    },
+                    crate::battery_history::HistorySample {
+                        t: now - 60,
+                        pct: 77,
+                        charging: false,
+                    },
+                ],
+            },
+        );
+        let chip = sample_chips()[0].clone();
+        let text = native_tip_text(&ui, &chip).expect("ETA tooltip text");
+        assert!(text.contains("预计还可 约"), "{text}");
+        let mut full = chip;
+        full.pct = 100;
+        assert!(native_tip_text(&ui, &full).is_none());
     }
 
     #[test]

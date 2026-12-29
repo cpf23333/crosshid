@@ -44,11 +44,14 @@
 
 - [ ] **悬浮窗重新上架前需要产品设计**：per-pack AppView / CHDL overlay 的形态、内容和交互尚未规划设计；
       当前已用 `OVERLAYS_ENABLED = false` 隐藏主窗口、托盘、设置页入口，并停止自动创建 AppView（host/UI 代码保留）。
-- [ ] **未知来源设备包的强隔离（尚未完成）**：
+- [ ] **未知来源设备包的强隔离（当前不需要；仅在将来开放不可信第三方商店时再做）**：
       已补每包独立 loopback origin（不同端口）+ WebView `allowOrigin` + host 侧 session token→pack 绑定；
-      但仍复用主窗口同一个 WebView，不是每包独立子 WebView/label 绑定；loopback 服务无 token、对任意本机进程不是强安全边界；
-      `WEB_SHIM` 仍是应用层适配。若正式支持不可信第三方设备包，下一步做 Rust 原生 `url_scheme`（`crosshid-device://<pack>/`）
-      / 独立子 WebView、更窄的权限面和 loopback 鉴权；在此之前只适合自己信任的设备包。
+      2026-12-29 完成信任模型（不削减设备能力）：loopback 每服务随机 token 路径（无/错 token 404）、
+      来源记录 `<数据目录>\packs-origin.json`、首次选择非官方/未信任包时阻断式信任确认（仅此版本或开发模式始终信任）、
+      `<数据目录>\packs-trust.json`、设备页常驻第三方来源条、设置页撤销信任。
+      仍复用主窗口同一个 WebView，不是每包独立子 WebView/label 绑定；`WEB_SHIM` 仍是应用层适配。
+      当前只接受可信来源的警告/确认模型；只有将来开放不可信第三方包商店时才考虑 Rust 原生 `url_scheme`
+      （`crosshid-device://<pack>/`）/ 独立子 WebView、更窄权限面或包签名审核。
 - [ ] **CHDL overlay 真实设备覆盖（按需）**：目前只在 `overlay.demo` 验证过；
       真实设备包若要使用 CHDL，需要在设备库声明 `[ui.overlay.regions]` 后再做真机验证。
 - [ ] **发布工程（个人项目暂缓）**：代码签名、自动更新、GitHub Actions/自动发布。
@@ -69,8 +72,6 @@
 ## P3 · 发布 / 工程化
 
 - [ ] 安装包代码签名（现在双击会弹 SmartScreen）
-- [ ] GitHub Actions：补齐两个包的 `verify`+`replay` 全离线门禁
-- [ ] `devices.lock`：容器版本 ↔ 设备库 commit 固定
 - [ ] `crosshid restore`：从 `<数据目录>/backup/` 一键回滚
 - [ ] macOS / Linux 实测（`[transport.linux]` 全是 `unverified`）
 - [ ] 安装包体积优化

@@ -58,41 +58,16 @@ jobs:
       - name: 单元/离线集成测试（无需真机；WIC/D2D/GDI 离屏 HWND）
         run: cargo test --bin crosshid-nsh
 
-  # 设备包相关的离线校验：需要 crosshid-devices 仓库的抓包夹具。
-  # 该仓库目前是本地独立仓库，没有远程；配好 repository variable CROSSHID_DEVICES_REPO
-  # 与 secret CROSSHID_DEVICES_TOKEN 后这一步才会真正跑。
+  # 设备包离线门禁：固定 devices.lock 里的设备库 commit，构建后对每个包的全部
+  # pcap fixtures 跑 verify + replay。设备库是公开仓库，无需额外 secret。
   packs:
     runs-on: windows-latest
-    if: ${{ vars.CROSSHID_DEVICES_REPO != '' }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: 取设备库（含 fixtures）
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ vars.CROSSHID_DEVICES_REPO }}
-          token: ${{ secrets.CROSSHID_DEVICES_TOKEN }}
-          path: devices-src
-
-      - name: 构建设备包到临时数据目录
+      - name: 设备包门禁（pin 设备库 → build → verify + replay）
         shell: pwsh
-        run: |
-          $data = Join-Path $env:RUNNER_TEMP 'crosshid-data'
-          cargo run --quiet -- build --src devices-src --out (Join-Path $data 'devices') --with-fixtures
-
-      - name: verify + replay（离线）
-        shell: pwsh
-        run: |
-          $data = Join-Path $env:RUNNER_TEMP 'crosshid-data'
-          $env:CROSSHID_DATA_DIR = $data
-          $cli = 'target/debug/crosshid.exe'
-          foreach ($p in Get-ChildItem (Join-Path $data 'devices') -Directory) {
-            $fix = @(Get-ChildItem (Join-Path $p.FullName 'fixtures') -Filter *.pcap | ForEach-Object { '--fixture'; $_.FullName })
-            & $cli verify --pack $p.FullName @fix
-            if ($LASTEXITCODE -ne 0) { throw "verify 失败: $($p.Name)" }
-            & $cli replay --pack $p.FullName @fix --var effect=6 --var level=3
-            if ($LASTEXITCODE -ne 0) { throw "replay 失败: $($p.Name)" }
-          }
+        run: pwsh -File tools/ci-packs.ps1

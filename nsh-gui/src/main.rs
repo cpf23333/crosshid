@@ -35,7 +35,9 @@ struct LoadedPack {
 
 struct State {
     packs: Arc<Mutex<Vec<LoadedPack>>>,
-    values: listener::Values,
+    /// Current generation's listener values. Hot reload swaps in a fresh Values
+    /// map so superseded listener threads cannot overwrite new readings.
+    values: Arc<Mutex<listener::Values>>,
     appviews_started: Arc<AtomicBool>,
     appview_hwnds: Arc<Mutex<Vec<(String, usize, usize)>>>,
     appview_visible: Arc<AtomicBool>,
@@ -52,21 +54,11 @@ struct State {
 impl State {
     fn load() -> Self {
         let _ = settings::ensure_dirs();
-        let (dirs, _hint) = pack::discover_dirs_verbose();
-        let mut packs = Vec::new();
-        for dir in dirs {
-            let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
-            if let Ok(p) = pack::load(&path)
-                && pack::validate(&p).is_empty()
-            {
-                packs.push(LoadedPack {
-                    dir,
-                    pack: Arc::new(p),
-                });
-            }
-        }
+        let packs = load_loaded_packs();
         Self {
-            values: listener::spawn_all(packs.iter().map(|p| p.pack.clone()).collect()),
+            values: Arc::new(Mutex::new(listener::spawn_all(
+                packs.iter().map(|p| p.pack.clone()).collect(),
+            ))),
             packs: Arc::new(Mutex::new(packs)),
             appviews_started: Arc::new(AtomicBool::new(false)),
             appview_hwnds: Arc::new(Mutex::new(Vec::new())),
@@ -78,6 +70,52 @@ impl State {
             device_session: Arc::new(Mutex::new(None)),
         }
     }
+
+    fn current_values(&self) -> listener::Values {
+        self.values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Re-read `<data_dir>/devices` without restarting the process. Used after
+    /// installing/updating device packs so the UI, tray plan, diagnostics and
+    /// taskbar strip observe the new pack set immediately.
+    fn reload_packs(&self) -> usize {
+        let new_packs = load_loaded_packs();
+        let count = new_packs.len();
+        let new_values = listener::spawn_all(new_packs.iter().map(|p| p.pack.clone()).collect());
+        {
+            let mut packs = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+            *packs = new_packs;
+        }
+        {
+            let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+            *values = new_values;
+        }
+        *self
+            .device_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        count
+    }
+}
+
+fn load_loaded_packs() -> Vec<LoadedPack> {
+    let (dirs, _hint) = pack::discover_dirs_verbose();
+    let mut packs = Vec::new();
+    for dir in dirs {
+        let path = format!("{}/device.toml", dir.trim_end_matches(['/', '\\']));
+        if let Ok(p) = pack::load(&path)
+            && pack::validate(&p).is_empty()
+        {
+            packs.push(LoadedPack {
+                dir,
+                pack: Arc::new(p),
+            });
+        }
+    }
+    packs
 }
 
 #[cfg(test)]
@@ -94,7 +132,9 @@ fn taskbar_test_state_with(packs: Vec<(String, Arc<DevicePack>)>) -> Arc<State> 
                 .map(|(dir, pack)| LoadedPack { dir, pack })
                 .collect(),
         )),
-        values: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        values: Arc::new(Mutex::new(Arc::new(Mutex::new(
+            std::collections::HashMap::new(),
+        )))),
         appviews_started: Arc::new(AtomicBool::new(false)),
         appview_hwnds: Arc::new(Mutex::new(Vec::new())),
         appview_visible: Arc::new(AtomicBool::new(false)),
@@ -113,6 +153,9 @@ struct PackInfo {
     name: String,
     vendor: String,
     model: String,
+    source: String,
+    trusted: bool,
+    trust_mode: String,
     readable: bool,
     notes: String,
     has_ui: bool,
@@ -213,25 +256,33 @@ fn pack_list(state: &State) -> Vec<PackInfo> {
         .lock()
         .unwrap()
         .iter()
-        .map(|p| PackInfo {
-            id: p.pack.pack.id.clone(),
-            name: p.pack.pack.name.clone(),
-            vendor: p.pack.device.vendor.clone(),
-            model: p.pack.device.model.clone(),
-            readable: p.pack.device.readable,
-            notes: p.pack.device.notes.clone().unwrap_or_default(),
-            has_ui: std::path::Path::new(&p.dir)
-                .join("ui")
-                .join("index.html")
-                .is_file(),
-            ui_mode: p
-                .pack
-                .ui
-                .as_ref()
-                .map(|u| u.mode.clone())
-                .unwrap_or_else(|| "replace".to_string()),
-            supported_here: crosshid::platform::supported_here(&p.pack),
-            unsupported_reason: crosshid::platform::unsupported_reason(&p.pack),
+        .map(|p| {
+            let id = p.pack.pack.id.clone();
+            let source = pack_manager::source_for(&id);
+            let trust = pack_manager::trust_state(&id, std::path::Path::new(&p.dir), &source);
+            PackInfo {
+                id,
+                name: p.pack.pack.name.clone(),
+                vendor: p.pack.device.vendor.clone(),
+                model: p.pack.device.model.clone(),
+                source,
+                trusted: trust.trusted,
+                trust_mode: trust.mode,
+                readable: p.pack.device.readable,
+                notes: p.pack.device.notes.clone().unwrap_or_default(),
+                has_ui: std::path::Path::new(&p.dir)
+                    .join("ui")
+                    .join("index.html")
+                    .is_file(),
+                ui_mode: p
+                    .pack
+                    .ui
+                    .as_ref()
+                    .map(|u| u.mode.clone())
+                    .unwrap_or_else(|| "replace".to_string()),
+                supported_here: crosshid::platform::supported_here(&p.pack),
+                unsupported_reason: crosshid::platform::unsupported_reason(&p.pack),
+            }
         })
         .collect()
 }
@@ -457,7 +508,8 @@ fn collect_caps(state: &State, pack_id: &str) -> Vec<CapInfo> {
     let Some(loaded) = packs.iter().find(|p| p.pack.pack.id == pack_id) else {
         return Vec::new();
     };
-    crosshid::caps::collect_caps(&loaded.pack, &loaded.dir, &state.values)
+    let values = state.current_values();
+    crosshid::caps::collect_caps(&loaded.pack, &loaded.dir, &values)
 }
 
 fn str_arg(call: &HostCall, key: &str) -> Option<String> {
@@ -538,7 +590,8 @@ fn install_overlay_handlers(channel: &HostChannel, state: Arc<State>, pack: Stri
             let mut out = serde_json::Map::new();
             let packs = s.packs.lock().unwrap();
             if let Some(l) = packs.iter().find(|x| x.pack.pack.id == p) {
-                let values = s.values.lock().unwrap();
+                let values_arc = s.current_values();
+                let values = values_arc.lock().unwrap();
                 for (key, cap) in &l.pack.capabilities {
                     if cap.kind == "listen"
                         && let Some(v) = values.get(&format!("{}:{}", p, key))
@@ -1239,7 +1292,8 @@ fn diagnostics_report_text(state: &State) -> String {
     }
 
     let _ = writeln!(text, "\n## Device packs and current values");
-    let values = state.values.lock().unwrap().clone();
+    let values_arc = state.current_values();
+    let values = values_arc.lock().unwrap().clone();
     let packs = state.packs.lock().unwrap();
     let history = crate::battery_history::load();
     if packs.is_empty() {
@@ -1564,7 +1618,8 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             }
             // 与 Tauri 主窗口的 spawn_tray_refresh 相同：把所有包的 listen 值拼进 tooltip。
             let mut tooltip = String::from("CrossHid");
-            let values = s.values.lock().unwrap();
+            let values_arc = s.current_values();
+            let values = values_arc.lock().unwrap();
             // The tray battery icon shows the LOWEST known battery percentage
             // across all packs (not the first pack's): this is the one that needs
             // attention. Packs without a received value are ignored; none -> -1.
@@ -1621,6 +1676,13 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
     channel.handle("packs.manager", move |call| {
         call.resolve(serde_json::to_value(pack_manager::status()).unwrap_or_default());
     });
+    {
+        let s = state.clone();
+        channel.handle("packs.reload", move |call| {
+            let count = s.reload_packs();
+            call.resolve(serde_json::json!({ "ok": true, "packCount": count }));
+        });
+    }
     channel.handle("packs.importZip", move |call| {
         let path = match str_arg(&call, "path").filter(|p| !p.trim().is_empty()) {
             Some(path) => std::path::PathBuf::from(path),
@@ -1636,6 +1698,45 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             Ok(outcome) => call.resolve(
                 serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({"ok": true})),
             ),
+            Err(e) => call.reject(e),
+        }
+    });
+    channel.handle("packs.prepareZip", move |call| {
+        let path = match str_arg(&call, "path").filter(|p| !p.trim().is_empty()) {
+            Some(path) => std::path::PathBuf::from(path),
+            None => match pack_manager::pick_zip_dialog() {
+                Ok(Some(path)) => std::path::PathBuf::from(path),
+                Ok(None) => {
+                    return call.resolve(serde_json::json!({ "cancelled": true }));
+                }
+                Err(e) => return call.reject(e),
+            },
+        };
+        match pack_manager::prepare_zip_file(&path) {
+            Ok(prepared) => call.resolve(
+                serde_json::to_value(prepared).unwrap_or_else(|_| serde_json::json!({"ok": true})),
+            ),
+            Err(e) => call.reject(e),
+        }
+    });
+    channel.handle("packs.commitZip", move |call| {
+        let Some(token) = str_arg(&call, "token") else {
+            return call.reject("缺少 token");
+        };
+        let mode = str_arg(&call, "mode");
+        match pack_manager::commit_zip_import(&token, mode.as_deref()) {
+            Ok(outcome) => call.resolve(
+                serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({"ok": true})),
+            ),
+            Err(e) => call.reject(e),
+        }
+    });
+    channel.handle("packs.cancelZip", move |call| {
+        let Some(token) = str_arg(&call, "token") else {
+            return call.reject("缺少 token");
+        };
+        match pack_manager::cancel_zip_import(&token) {
+            Ok(()) => call.resolve(serde_json::json!({ "ok": true })),
             Err(e) => call.reject(e),
         }
     });
@@ -1655,6 +1756,25 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             Err(e) => call.reject(e),
         },
     );
+    channel.handle("packs.trust", move |call| {
+        let Some(pack) = str_arg(&call, "pack") else {
+            return call.reject("缺少 pack");
+        };
+        let mode = str_arg(&call, "mode").unwrap_or_else(|| "version".to_string());
+        match pack_manager::trust_pack(&pack, &mode) {
+            Ok(()) => call.resolve(serde_json::json!({ "ok": true })),
+            Err(e) => call.reject(e),
+        }
+    });
+    channel.handle("packs.untrust", move |call| {
+        let Some(pack) = str_arg(&call, "pack") else {
+            return call.reject("缺少 pack");
+        };
+        match pack_manager::untrust_pack(&pack) {
+            Ok(()) => call.resolve(serde_json::json!({ "ok": true })),
+            Err(e) => call.reject(e),
+        }
+    });
     {
         let s = state.clone();
         channel.handle("caps.get", move |call| {
@@ -1738,7 +1858,7 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             };
             match inline_pack_html(&dir) {
                 Ok(html) => match device_http::ensure(&pack, &dir) {
-                    Ok(port) => {
+                    Ok((port, access_token)) => {
                         let origin = format!("http://127.0.0.1:{port}");
                         let session = new_device_session();
                         *s.device_session.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1746,7 +1866,11 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
                         call.resolve(serde_json::json!({
                             "html": html,
                             "origin": origin,
-                            "baseUrl": format!("{origin}/index.html"),
+                            // The token path is part of the page base URL so
+                            // relative modules/workers keep the capability to
+                            // load while other local processes cannot guess
+                            // the loopback URL.
+                            "baseUrl": format!("{origin}/{access_token}/index.html"),
                             "session": session,
                         }))
                     }
@@ -2166,7 +2290,8 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             let mut out = serde_json::Map::new();
             let packs = s.packs.lock().unwrap();
             if let Some(loaded) = packs.iter().find(|p| p.pack.pack.id == pack) {
-                let values = s.values.lock().unwrap();
+                let values_arc = s.current_values();
+                let values = values_arc.lock().unwrap();
                 for (key, cap) in &loaded.pack.capabilities {
                     if cap.kind != "listen" {
                         continue;

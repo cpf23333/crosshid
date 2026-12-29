@@ -58,6 +58,19 @@ function rgbaOfHex(hex: string, alpha: number): string {
   const b = parseInt(m[1].slice(4, 6), 16);
   return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
 }
+function packSourceLabel(source: string): string {
+  const s = String(source || "unknown");
+  if (s === "github") return "官方源";
+  if (s === "zip") return "本地 ZIP（第三方来源）";
+  return "来源未记录（旧版或手动放置）";
+}
+function packTrustLabel(p: any): string {
+  if (!p) return "";
+  if (p.source === "github" || p.trustMode === "official") return "官方源，已信任";
+  if (p.trustMode === "always") return "已信任（开发模式：始终信任该设备包 ID）";
+  if (p.trustMode === "version" || p.trusted) return "已信任（内容变化后需重新确认）";
+  return "未信任（选择前会弹出确认）";
+}
 function injectDeviceTheme(html: string, accent: string): string {
   if (!html) return html;
   const palette = accentPalette(accent);
@@ -164,6 +177,11 @@ function App() {
   const packManager = signal<any>(null);
   const packManagerMsg = signal("");
   const packManagerBusy = signal(false);
+  const trustPrompt = signal<any>(null);
+  const trustAlways = signal(false);
+  const preparedZip = signal<any>(null);
+  const zipTrustAlways = signal(false);
+  const zipTrustBusy = signal(false);
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
   const taskbarBgInput = signal("");
@@ -445,6 +463,12 @@ function App() {
 
   async function selectPack(id: string) {
     if (busy()) return;
+    const target = packs().find((x: any) => x.id === id);
+    if (target && target.source !== "github" && !target.trusted) {
+      trustAlways.set(false);
+      trustPrompt.set(target);
+      return;
+    }
     view.set("devices");
     selected.set(id);
     caps.set([]);
@@ -1090,16 +1114,76 @@ function App() {
     }
   }
 
-  function restartAfterPackChange() {
-    restarting.set(true);
-    setTimeout(async () => {
-      try {
-        await host.call("app.restart");
-      } catch (e: any) {
-        restarting.set(false);
-        packManagerMsg.set("设备包已安装，但自动重启失败；请手动重启 CrossHid。");
+  async function reloadPackListAndManager() {
+    const list: any = await host.call("packs.list");
+    packs.set(list);
+    await refreshIconPreviews();
+    await loadPackManager();
+  }
+
+  async function confirmTrustPack() {
+    const target = trustPrompt();
+    if (!target) return;
+    try {
+      await host.call("packs.trust", { pack: target.id, mode: trustAlways() ? "always" : "version" });
+      trustPrompt.set(null);
+      await reloadPackListAndManager();
+      const next = packs().find((x: any) => x.id === target.id);
+      if (next) await selectPack(next.id);
+    } catch (e: any) {
+      trustPrompt.set(null);
+      status.set("记录设备包信任失败: " + (e.message || e));
+    }
+  }
+
+  async function untrustPack(id: string) {
+    try {
+      await host.call("packs.untrust", { pack: id });
+      if (selected() === id) {
+        selected.set("");
+        deviceHtml.set("");
+        deviceOrigin.set("");
+        deviceBaseUrl.set("");
+        devicePackage.set("");
+        deviceSession.set("");
+        deviceShim.set(deviceShimFor(""));
+        status.set("已撤销信任；请重新选择设备包并确认后再加载。");
       }
-    }, 1200);
+      await reloadPackListAndManager();
+    } catch (e: any) {
+      packManagerMsg.set("撤销信任失败: " + (e.message || e));
+    }
+  }
+
+  async function reloadAfterPackChange(message: string) {
+    restarting.set(true);
+    try {
+      await host.call("packs.reload");
+      selected.set("");
+      deviceHtml.set("");
+      deviceOrigin.set("");
+      deviceBaseUrl.set("");
+      devicePackage.set("");
+      deviceSession.set("");
+      deviceShim.set(deviceShimFor(""));
+      await reloadPackListAndManager();
+      try {
+        const st: any = await host.call("settings.get");
+        settings.set(st);
+      } catch (_) {
+        // 设置页摘要刷新失败不阻塞设备包重载
+      }
+      if (view() === "devices") {
+        const list = packs();
+        const first = list.find((p: any) => p.supportedHere) || list[0];
+        if (first) await selectPack(first.id);
+      }
+      packManagerMsg.set(message);
+    } catch (e: any) {
+      packManagerMsg.set("设备包已安装，但重新加载失败: " + (e.message || e) + "；请手动重启 CrossHid。");
+    } finally {
+      restarting.set(false);
+    }
   }
 
   async function importPackZip() {
@@ -1107,22 +1191,50 @@ function App() {
     packManagerBusy.set(true);
     packManagerMsg.set("请选择设备包 ZIP 文件…");
     try {
-      // The native file picker and the subsequent ZIP extraction/host work can
+      // Phase 1: the native file picker, ZIP extraction and validation can
       // easily exceed the default 30s RPC timeout (a user may take their time
-      // choosing a file). HostCall timeout 0 means "wait as long as it takes";
-      // the promise still resolves/rejects with the actual result.
-      const r: any = await host.call("packs.importZip", {}, { timeout: 0 });
+      // choosing a file). HostCall timeout 0 means "wait as long as it takes".
+      const r: any = await host.call("packs.prepareZip", {}, { timeout: 0 });
       if (!r || r.cancelled) {
         packManagerMsg.set("未选择 ZIP 文件。");
         return;
       }
-      packManagerMsg.set((r.message || "设备包已导入") + "，正在重启以加载新设备…");
-      await loadPackManager();
-      restartAfterPackChange();
+      zipTrustAlways.set(false);
+      preparedZip.set(r);
+      packManagerMsg.set("ZIP 已解析并通过校验：请确认是否信任，再安装并重新加载设备包。");
     } catch (e: any) {
-      packManagerMsg.set("导入失败: " + (e.message || e));
+      packManagerMsg.set("解析失败: " + (e.message || e));
     } finally {
       packManagerBusy.set(false);
+    }
+  }
+
+  async function cancelPreparedZip() {
+    const pending = preparedZip();
+    if (!pending) return;
+    preparedZip.set(null);
+    try {
+      await host.call("packs.cancelZip", { token: pending.token });
+      packManagerMsg.set("已取消导入，未安装任何设备包。");
+    } catch (e: any) {
+      packManagerMsg.set("取消导入失败: " + (e.message || e));
+    }
+  }
+
+  async function confirmPreparedZip() {
+    const pending = preparedZip();
+    if (!pending || zipTrustBusy()) return;
+    zipTrustBusy.set(true);
+    try {
+      const mode = zipTrustAlways() ? "always" : "version";
+      const r: any = await host.call("packs.commitZip", { token: pending.token, mode });
+      preparedZip.set(null);
+      await reloadAfterPackChange((r.message || "设备包已导入并信任") + "，已信任并重新加载设备包。");
+    } catch (e: any) {
+      preparedZip.set(null);
+      packManagerMsg.set("导入失败: " + (e.message || e));
+    } finally {
+      zipTrustBusy.set(false);
     }
   }
 
@@ -1134,10 +1246,12 @@ function App() {
       // GitHub download + extraction can exceed 30s on slow networks; do not
       // turn a successful install into a UI timeout error.
       const r: any = await host.call("packs.installOfficial", {}, { timeout: 0 });
-      packManagerMsg.set(r.message || (r.upToDate ? "官方设备包已是最新版本。" : "官方设备包已安装/更新。"));
-      await loadPackManager();
+      const done = r.message || (r.upToDate ? "官方设备包已是最新版本。" : "官方设备包已安装/更新。");
       if (!r.upToDate && r.installed && r.installed.length > 0) {
-        restartAfterPackChange();
+        await reloadAfterPackChange(done + "（已重新加载设备包）");
+      } else {
+        packManagerMsg.set(done);
+        await loadPackManager();
       }
     } catch (e: any) {
       packManagerMsg.set("官方设备包更新失败: " + (e.message || e));
@@ -1261,13 +1375,24 @@ function App() {
 
         <ResizablePanel>
         <View class="flex-1 px-5 py-4 gap-2">
+        {view() === "devices" && selectedPack() && selectedPack().source !== "github" ? (
+          <View
+            class="rounded-lg border px-4 py-2"
+            style={{ backgroundColor: "#3a2a10", borderColor: "#b7791f" }}
+          >
+            <Text class="text-xs font-semibold" style={{ color: "#f6c177" }}>
+              第三方设备包 · 未经官方审核 · {packSourceLabel(selectedPack().source)} · 请确认来源可信
+              {selectedPack().trustMode === "always" ? " · 开发模式信任" : ""}
+            </Text>
+          </View>
+        ) : null}
         {view() === "settings" ? (
           <Scroll class="flex-1">
           <View class="gap-3 pb-4 pr-1">
             <View class="rounded-xl p-4 gap-2 border" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}>
               <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>设备包</Text>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                设备支持由独立的设备包提供。推荐直接安装/更新官方设备包；也可以导入别人分享或自己下载的运行时 ZIP。全程不需要 Git 或命令行。
+                设备支持由独立的设备包提供。推荐直接安装/更新官方设备包；也可以导入自己信任的运行时 ZIP。导入的第三方包会单独标记来源，设备界面只通过受限设备能力桥访问设备；请只导入可信来源。全程不需要 Git 或命令行。
               </Text>
               <View class="flex-row flex-wrap gap-2 items-center">
                 <View
@@ -1300,9 +1425,27 @@ function App() {
               {packManager() && packManager().installed && packManager().installed.length > 0 ? (
                 <View class="gap-1">
                   {packManager().installed.map((p: any) => (
-                    <Text class="text-xs" style={{ color: p.error ? "#d95555" : "#c7cdd6" }}>
-                      {p.error ? "✗ " + p.id + "：" + p.error : "✓ " + p.name + "  v" + p.version + (p.supportedHere ? "" : "（当前系统不支持）")}
-                    </Text>
+                    <View class="flex-row items-center gap-2">
+                      <View class="flex-1">
+                        <Text class="text-xs" style={{ color: p.error ? "#d95555" : "#c7cdd6" }}>
+                          {p.error ? "✗ " + p.id + "：" + p.error : "✓ " + p.name + "  v" + p.version + (p.supportedHere ? "" : "（当前系统不支持）") + " · " + packSourceLabel(p.source)}
+                        </Text>
+                        {!p.error ? (
+                          <Text class="text-xs" style={{ color: p.source !== "github" && !p.trusted ? "#f6c177" : "#8b93a1" }}>
+                            {packTrustLabel(p)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {p.source !== "github" && p.trusted ? (
+                        <View
+                          class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                          style={{ borderColor: "#5a6575", backgroundColor: "#22262e" }}
+                          onPress={() => untrustPack(p.id)}
+                        >
+                          <Text class="text-xs" style={{ color: "#c7cdd6" }}>撤销信任</Text>
+                        </View>
+                      ) : null}
+                    </View>
                   ))}
                 </View>
               ) : (
@@ -2106,7 +2249,7 @@ function App() {
               </Text>
             ) : null}
             <Text class="text-xs" style={{ color: "#8b93a1" }}>
-              官方设备包来自 GitHub Releases（cpf23333/crosshid-devices）。安装完成后应用会自动重启。
+              官方设备包来自 GitHub Releases（cpf23333/crosshid-devices）。ZIP 导入仅限你信任的来源，官方包与本地导入包会分别标记来源；安装完成后会自动重新加载设备包。
             </Text>
           </View>
         ) : selectedPack() && selectedPack().hasUi && selectedPack().uiMode !== "generic" ? (
@@ -2460,6 +2603,168 @@ function App() {
             <Text class="text-xs" style={{ color: "#8b93a1" }}>
               选择只修改草稿，返回设置页后点击「保存任务栏设置」才生效。
             </Text>
+          </View>
+        </View>
+      ) : null}
+      {preparedZip() ? (
+        <View
+          class="items-center justify-center"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 110,
+            backgroundColor: "rgba(0,0,0,0.80)",
+          }}
+        >
+          <View
+            class="w-[560px] rounded-xl border p-5 gap-3"
+            style={{ backgroundColor: "#1b1e24", borderColor: "#b7791f" }}
+          >
+            <Text class="text-lg font-semibold" style={{ color: "#f6c177" }}>
+              导入前确认：是否信任此设备包？
+            </Text>
+            <Text class="text-sm" style={{ color: "#e6e8ec" }}>
+              ZIP 已解析并通过格式校验，尚未安装，也不会重载设备包。
+            </Text>
+            <View class="gap-1 rounded-lg p-3" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37", borderWidth: 1 }}>
+              {preparedZip().packs.map((p: any) => (
+                <Text class="text-xs" style={{ color: "#c7cdd6" }}>
+                  {p.name}（{p.id}）{p.oldVersion ? "：更新 " + p.oldVersion + " → " + p.version : " v" + p.version}
+                </Text>
+              ))}
+            </View>
+            <Text class="text-sm" style={{ color: "#f6c177" }}>
+              来源：本地 ZIP（第三方来源） · 未经 CrossHid 官方审核
+            </Text>
+            <Text class="text-xs" style={{ color: "#c7cdd6" }}>
+              第三方设备包可以显示自定义界面，并调用设备声明的配置能力（包括写入设备）。只在你信任此设备包来源时继续。
+            </Text>
+            <View class="gap-2">
+              <Text class="text-xs font-semibold" style={{ color: "#8b93a1" }}>信任范围</Text>
+              <View class="flex-row flex-wrap gap-2">
+                <View
+                  class="rounded-md border px-3 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                  style={{
+                    borderColor: !zipTrustAlways() ? accent() : "#3a414c",
+                    backgroundColor: !zipTrustAlways() ? accentSolid() : "transparent",
+                  }}
+                  onPress={() => { if (!zipTrustBusy()) zipTrustAlways.set(false); }}
+                >
+                  <Text class="text-xs" style={{ color: "#e6e8ec" }}>仅信任此版本</Text>
+                </View>
+                <View
+                  class="rounded-md border px-3 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                  style={{
+                    borderColor: zipTrustAlways() ? accent() : "#3a414c",
+                    backgroundColor: zipTrustAlways() ? accentSolid() : "transparent",
+                  }}
+                  onPress={() => { if (!zipTrustBusy()) zipTrustAlways.set(true); }}
+                >
+                  <Text class="text-xs" style={{ color: "#e6e8ec" }}>开发模式：始终信任此设备包 ID</Text>
+                </View>
+              </View>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                仅信任此版本会在设备包内容变化后重新确认；开发模式跳过版本变化后的确认，但不会增加或减少设备能力。确认后才安装并重新加载设备包，可在设置页撤销信任。
+              </Text>
+            </View>
+            <View class="flex-row justify-end gap-2">
+              <View
+                class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ borderColor: "#3a414c", opacity: zipTrustBusy() ? 0.5 : 1 }}
+                onPress={() => { if (!zipTrustBusy()) cancelPreparedZip(); }}
+              >
+                <Text class="text-xs" style={{ color: "#c7cdd6" }}>取消导入</Text>
+              </View>
+              <View
+                class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ backgroundColor: "#8a4b0c", borderColor: "#f6c177", opacity: zipTrustBusy() ? 0.5 : 1 }}
+                onPress={() => { if (!zipTrustBusy()) confirmPreparedZip(); }}
+              >
+                <Text class="text-xs" style={{ color: "#fff7e6" }}>{zipTrustBusy() ? "正在安装…" : "我信任此设备包，安装并重新加载"}</Text>
+              </View>
+            </View>
+          </View>
+        </View>
+      ) : null}
+      {trustPrompt() ? (
+        <View
+          class="items-center justify-center"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 100,
+            backgroundColor: "rgba(0,0,0,0.78)",
+          }}
+        >
+          <View
+            class="w-[540px] rounded-xl border p-5 gap-3"
+            style={{ backgroundColor: "#1b1e24", borderColor: "#b7791f" }}
+          >
+            <Text class="text-lg font-semibold" style={{ color: "#f6c177" }}>
+              此设备包不是通过官方源安装的
+            </Text>
+            <Text class="text-sm" style={{ color: "#e6e8ec" }}>
+              设备包：{trustPrompt().name || trustPrompt().id}（{trustPrompt().id}）
+            </Text>
+            <Text class="text-sm" style={{ color: "#e6e8ec" }}>
+              来源：{packSourceLabel(trustPrompt().source)}
+            </Text>
+            <Text class="text-sm" style={{ color: "#f6c177" }}>
+              状态：未经 CrossHid 官方审核
+            </Text>
+            <Text class="text-xs" style={{ color: "#c7cdd6" }}>
+              第三方设备包可以显示自定义界面，并调用该设备声明的配置能力（包括写入设备）。只在你信任此设备包来源时继续。
+            </Text>
+            <View class="gap-2">
+              <Text class="text-xs font-semibold" style={{ color: "#8b93a1" }}>信任范围</Text>
+              <View class="flex-row flex-wrap gap-2">
+                <View
+                  class="rounded-md border px-3 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                  style={{
+                    borderColor: !trustAlways() ? accent() : "#3a414c",
+                    backgroundColor: !trustAlways() ? accentSolid() : "transparent",
+                  }}
+                  onPress={() => trustAlways.set(false)}
+                >
+                  <Text class="text-xs" style={{ color: "#e6e8ec" }}>仅信任此版本</Text>
+                </View>
+                <View
+                  class="rounded-md border px-3 py-2 cursor-pointer hover:brightness-110 active:brightness-90"
+                  style={{
+                    borderColor: trustAlways() ? accent() : "#3a414c",
+                    backgroundColor: trustAlways() ? accentSolid() : "transparent",
+                  }}
+                  onPress={() => trustAlways.set(true)}
+                >
+                  <Text class="text-xs" style={{ color: "#e6e8ec" }}>开发模式：始终信任此设备包 ID</Text>
+                </View>
+              </View>
+              <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                仅信任此版本会在设备包内容变化后重新确认；开发模式跳过版本变化后的确认，但不会增加或减少设备能力。可在设置页撤销信任。
+              </Text>
+            </View>
+            <View class="flex-row justify-end gap-2">
+              <View
+                class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ borderColor: "#3a414c" }}
+                onPress={() => trustPrompt.set(null)}
+              >
+                <Text class="text-xs" style={{ color: "#c7cdd6" }}>取消</Text>
+              </View>
+              <View
+                class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                style={{ backgroundColor: "#8a4b0c", borderColor: "#f6c177" }}
+                onPress={confirmTrustPack}
+              >
+                <Text class="text-xs" style={{ color: "#fff7e6" }}>我信任此设备包，继续</Text>
+              </View>
+            </View>
           </View>
         </View>
       ) : null}

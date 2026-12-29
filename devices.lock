@@ -1,0 +1,19 @@
+# 设备库固定版本（crosshid 容器的离线门禁输入）。
+#
+# 更新流程：
+#   1. 修改本文件的 commit（并同步 release_tag）
+#   2. 运行 `pwsh tools/ci-packs.ps1`（或把 -DevicesSrc 指向已 checkout 的设备库）
+#   3. verify + replay 全通过后再提交本文件
+#
+# 设备包自身仍由 crosshid-devices 仓库管理；本文件只固定 CI/复现使用的干净源码版本。
+schema = 1
+repository = "cpf23333/crosshid-devices"
+commit = "43192bf990cdec9fb1a4512f80bc3ccd61a80ceb"
+release_tag = "packs-2026.12.28"
+
+# replay 必须使用抓包里真实出现过的参数值（见 AGENTS.md 的验证矩阵）。
+[replay."langtu.t88"]
+vars = ["effect=6", "level=3"]
+
+[replay."rapoo.vt9pro"]
+vars = []

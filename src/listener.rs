@@ -10,6 +10,7 @@
 //! 容器只做这两件事，具体是哪个界面、哪个寄存器、字段在哪，全部来自设备包。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,8 +20,14 @@ use crate::pack::DevicePack;
 
 pub type Values = Arc<Mutex<HashMap<String, i64>>>;
 
+/// 每次 `spawn_all` 递增；旧监听线程看到自己代次过期后退出（poll 循环会
+/// 在下一个轮询周期前退出，推送线程在下一次底层读取返回后退出），且旧线程
+/// 只写入旧 Values 映射，不会污染热重载后的新状态。
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// 为设备包里所有 `listen` 能力启动后台更新线程。
 pub fn spawn_all(packs: Vec<Arc<DevicePack>>) -> Values {
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let values: Values = Arc::new(Mutex::new(HashMap::new()));
 
     for pack in packs {
@@ -47,17 +54,36 @@ pub fn spawn_all(packs: Vec<Arc<DevicePack>>) -> Values {
 
             thread::spawn(move || match mode.as_str() {
                 "poll" => loop {
+                    if GENERATION.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
                     if let Ok(v) = device::poll_value(&pack, &cap_name) {
-                        if let Ok(mut m) = sink.lock() {
-                            m.insert(key.clone(), v);
+                        if GENERATION.load(Ordering::SeqCst) == generation {
+                            if let Ok(mut m) = sink.lock() {
+                                m.insert(key.clone(), v);
+                            }
                         }
                     }
-                    thread::sleep(interval);
+                    // Sleep in short slices so a superseded generation exits soon.
+                    let mut remaining = interval;
+                    while !remaining.is_zero() {
+                        if GENERATION.load(Ordering::SeqCst) != generation {
+                            break;
+                        }
+                        let step = remaining.min(Duration::from_millis(250));
+                        thread::sleep(step);
+                        remaining = remaining.saturating_sub(step);
+                    }
                 },
                 _ => {
                     // push：挂着读，设备一有动作就推上来
+                    if GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     if let Err(e) = device::listen_push(&pack, &cap_name, sink, key.clone()) {
-                        eprintln!("[listener] {key}: {e}");
+                        if GENERATION.load(Ordering::SeqCst) == generation {
+                            eprintln!("[listener] {key}: {e}");
+                        }
                     }
                 }
             });

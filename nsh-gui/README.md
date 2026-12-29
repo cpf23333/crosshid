@@ -307,6 +307,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   - 仍是主窗口内一个 WebView，不是每包独立子 WebView/label 绑定；host 侧能力已按 session token 绑定 pack，但底层 WebView 仍复用；
   - loopback 服务只监听 `127.0.0.1` 的临时端口、只读对应 pack 的 `ui/`，但**无 token**，不是对任意本机进程的强安全边界；
     个人信任设备包够用；要运行未知来源设备包，下一步应改为真正的自定义 scheme / 独立子 WebView 或给 loopback 加鉴权与更窄的权限边界。
+  - **2026-12-29 后续**：loopback 已增加每服务随机 token 路径（无/错 token 返回 404）；同时采用“来源标识 + 首次阻断式信任确认（仅此版本 / 开发模式始终信任）+ 常驻第三方来源条 + 设置页撤销信任”的信任模型，**不削减设备能力**（保证本地设备包开发可用）。强隔离仍未实现，仅作为将来开放不可信第三方商店时的选项；详见当前 [验证记录](../docs/验证记录.md)。
 - 新增 `device_http` 的 `percent_decode` 单测；`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test --bin crosshid-nsh` 已通过。
 
 ## 主窗口改为官方 TSX `<Window>` 风格（最新一轮）

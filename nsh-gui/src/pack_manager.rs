@@ -8,11 +8,13 @@
 //!   * validate packs with the normal container loader before switching
 //!   * keep a timestamped backup of replaced packs and roll back on error
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -80,9 +82,45 @@ pub struct PackStatus {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// Recorded install source: "github", "zip", or "unknown" for packs that
+    /// predate provenance tracking / were placed manually in the data dir.
+    pub source: String,
+    pub trusted: bool,
+    /// "official" | "version" | "always" | "untrusted"
+    pub trust_mode: String,
     pub readable: bool,
     pub supported_here: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct OriginStore {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    packs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustInfo {
+    pub trusted: bool,
+    /// "official" | "version" | "always" | "untrusted"
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct TrustRecord {
+    fingerprint: String,
+    #[serde(default)]
+    always: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct TrustStore {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    packs: BTreeMap<String, TrustRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +136,7 @@ pub struct ManagerStatus {
 pub fn status() -> ManagerStatus {
     let data_dir = settings::data_dir();
     let devices_dir = settings::devices_dir();
+    let origins = load_origins();
     let mut installed = Vec::new();
     if let Ok(rd) = fs::read_dir(&devices_dir) {
         let mut dirs: Vec<PathBuf> = rd
@@ -115,10 +154,18 @@ pub fn status() -> ManagerStatus {
             match toml_path.to_str().map(crosshid::pack::load) {
                 Some(Ok(pack)) => {
                     let errs = crosshid::pack::validate(&pack);
+                    let source = origins
+                        .get(&pack.pack.id)
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let trust = trust_state(&pack.pack.id, &dir, &source);
                     installed.push(PackStatus {
                         id: pack.pack.id.clone(),
                         name: pack.pack.name.clone(),
                         version: pack.pack.version.clone().unwrap_or_default(),
+                        source,
+                        trusted: trust.trusted,
+                        trust_mode: trust.mode,
                         readable: pack.device.readable,
                         supported_here: crosshid::platform::supported_here(&pack),
                         error: if errs.is_empty() {
@@ -128,14 +175,24 @@ pub fn status() -> ManagerStatus {
                         },
                     });
                 }
-                Some(Err(e)) => installed.push(PackStatus {
-                    id,
-                    name: String::new(),
-                    version: String::new(),
-                    readable: false,
-                    supported_here: false,
-                    error: Some(e),
-                }),
+                Some(Err(e)) => {
+                    let source = origins
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let trust = trust_state(&id, &dir, &source);
+                    installed.push(PackStatus {
+                        id,
+                        name: String::new(),
+                        version: String::new(),
+                        source,
+                        trusted: trust.trusted,
+                        trust_mode: trust.mode,
+                        readable: false,
+                        supported_here: false,
+                        error: Some(e),
+                    });
+                }
                 None => {}
             }
         }
@@ -149,16 +206,371 @@ pub fn status() -> ManagerStatus {
     }
 }
 
-/// Import a runtime device-pack ZIP selected by the user.
-pub fn import_zip_file(zip_path: &Path) -> Result<InstallOutcome, String> {
+fn origins_path() -> PathBuf {
+    settings::data_dir().join("packs-origin.json")
+}
+
+fn load_origins() -> BTreeMap<String, String> {
+    load_origins_from(&origins_path())
+}
+
+fn load_origins_from(path: &Path) -> BTreeMap<String, String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(store) = serde_json::from_str::<OriginStore>(&raw) else {
+        return BTreeMap::new();
+    };
+    if store.schema != 1 {
+        return BTreeMap::new();
+    }
+    store.packs
+}
+
+fn save_origins(origins: &BTreeMap<String, String>) -> Result<(), String> {
+    save_origins_to(&origins_path(), origins)
+}
+
+fn save_origins_to(path: &Path, origins: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    }
+    let store = OriginStore {
+        schema: 1,
+        packs: origins.clone(),
+    };
+    let raw = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("序列化设备包来源记录失败：{e}"))?;
+    fs::write(path, raw).map_err(|e| format!("写入设备包来源记录失败：{e}"))
+}
+
+fn record_origins<'a>(ids: impl IntoIterator<Item = &'a str>, source: &str) -> Result<(), String> {
+    let mut origins = load_origins();
+    for id in ids {
+        origins.insert(id.to_owned(), source.to_owned());
+    }
+    save_origins(&origins)
+}
+
+fn trust_path() -> PathBuf {
+    settings::data_dir().join("packs-trust.json")
+}
+
+fn load_trusts_from(path: &Path) -> BTreeMap<String, TrustRecord> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(store) = serde_json::from_str::<TrustStore>(&raw) else {
+        return BTreeMap::new();
+    };
+    if store.schema != 1 {
+        return BTreeMap::new();
+    }
+    store.packs
+}
+
+fn save_trusts_to(path: &Path, trusts: &BTreeMap<String, TrustRecord>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    }
+    let store = TrustStore {
+        schema: 1,
+        packs: trusts.clone(),
+    };
+    let raw = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("序列化设备包信任记录失败：{e}"))?;
+    fs::write(path, raw).map_err(|e| format!("写入设备包信任记录失败：{e}"))
+}
+
+fn hash_file_into(hasher: &mut Sha256, path: &Path) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+fn hash_path_tree(hasher: &mut Sha256, base: &Path, path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for entry in entries {
+            hash_path_tree(hasher, base, &entry)?;
+        }
+    } else if meta.is_file() {
+        let rel = path
+            .strip_prefix(base)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(meta.len().to_le_bytes());
+        hash_file_into(hasher, path)?;
+    }
+    Ok(())
+}
+
+/// Stable content fingerprint for a pack: `device.toml` plus all files under
+/// `ui/`. Used so a "trust this version" decision expires when the pack
+/// content changes (for example after replacing it with a new ZIP).
+pub fn pack_fingerprint(dir: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"crosshid-pack-fingerprint-v1\0");
+    let toml = dir.join("device.toml");
+    if !toml.is_file() || hash_file_into(&mut hasher, &toml).is_err() {
+        return String::new();
+    }
+    hasher.update(b"device.toml\0");
+    let ui = dir.join("ui");
+    if ui.is_dir() && hash_path_tree(&mut hasher, dir, &ui).is_err() {
+        return String::new();
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn source_for(pack_id: &str) -> String {
+    load_origins()
+        .get(pack_id)
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Decide whether a pack's UI/capabilities may load without a new blocking
+/// trust prompt. Official-source packs are trusted; local ZIP / unknown packs
+/// need an explicit host-window confirmation.
+pub fn trust_state(pack_id: &str, dir: &Path, source: &str) -> TrustInfo {
+    trust_state_at(pack_id, dir, source, &trust_path())
+}
+
+fn trust_state_at(pack_id: &str, dir: &Path, source: &str, trust_file: &Path) -> TrustInfo {
+    if source == "github" {
+        return TrustInfo {
+            trusted: true,
+            mode: "official".into(),
+        };
+    }
+    let trusts = load_trusts_from(trust_file);
+    if let Some(record) = trusts.get(pack_id) {
+        if record.always {
+            return TrustInfo {
+                trusted: true,
+                mode: "always".into(),
+            };
+        }
+        let current = pack_fingerprint(dir);
+        if !current.is_empty() && current == record.fingerprint {
+            return TrustInfo {
+                trusted: true,
+                mode: "version".into(),
+            };
+        }
+    }
+    TrustInfo {
+        trusted: false,
+        mode: "untrusted".into(),
+    }
+}
+
+/// Record the user's trust decision for the current pack content.
+/// `mode = "version"` expires when device.toml/UI changes; `"always"` is the
+/// explicit development mode that trusts the pack id across content changes.
+pub fn trust_pack(pack_id: &str, mode: &str) -> Result<(), String> {
+    if !valid_pack_id(pack_id) {
+        return Err(format!("设备包 id 非法：{pack_id}"));
+    }
+    if mode != "version" && mode != "always" {
+        return Err("信任模式必须是 version 或 always".into());
+    }
+    let dir = settings::devices_dir().join(pack_id);
+    if !dir.join("device.toml").is_file() {
+        return Err(format!("没有设备包 {pack_id}"));
+    }
+    if source_for(pack_id) == "github" {
+        return Ok(());
+    }
+    let fingerprint = pack_fingerprint(&dir);
+    if fingerprint.is_empty() {
+        return Err(format!("无法读取设备包 {pack_id} 的内容指纹"));
+    }
+    let path = trust_path();
+    let mut trusts = load_trusts_from(&path);
+    trusts.insert(
+        pack_id.to_owned(),
+        TrustRecord {
+            fingerprint,
+            always: mode == "always",
+        },
+    );
+    save_trusts_to(&path, &trusts)
+}
+
+pub fn untrust_pack(pack_id: &str) -> Result<(), String> {
+    if !valid_pack_id(pack_id) {
+        return Err(format!("设备包 id 非法：{pack_id}"));
+    }
+    let path = trust_path();
+    let mut trusts = load_trusts_from(&path);
+    if trusts.remove(pack_id).is_some() {
+        save_trusts_to(&path, &trusts)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedPackInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub old_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedImport {
+    pub token: String,
+    pub packs: Vec<PreparedPackInfo>,
+}
+
+struct PreparedZip {
+    staging: PathBuf,
+    layout_root: PathBuf,
+}
+
+fn prepared() -> &'static Mutex<HashMap<String, PreparedZip>> {
+    static PREPARED: OnceLock<Mutex<HashMap<String, PreparedZip>>> = OnceLock::new();
+    PREPARED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn new_stage_token() -> String {
+    use std::hash::BuildHasher;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = (now, std::process::id(), seq);
+    let a = std::collections::hash_map::RandomState::new().hash_one((seed, 0u8));
+    let b = std::collections::hash_map::RandomState::new().hash_one((seed, 1u8));
+    format!("{a:016x}{b:016x}")
+}
+
+fn installed_pack_version(pack_id: &str) -> Option<String> {
+    let path = settings::devices_dir().join(pack_id).join("device.toml");
+    let raw = fs::read_to_string(path).ok()?;
+    toml::from_str::<toml::Value>(&raw)
+        .ok()?
+        .get("pack")?
+        .get("version")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Phase 1 of ZIP import: extract and validate into a staging directory without
+/// touching the active devices directory or restarting. The UI uses the parsed
+/// pack metadata to ask for a trust decision first.
+pub fn prepare_zip_file(zip_path: &Path) -> Result<PreparedImport, String> {
     let staging = temp_work_dir("packs-import-")?;
+    let result = (|| -> Result<PreparedImport, String> {
+        let layout = extract_runtime_zip(zip_path, &staging.join("extracted"))?;
+        let selected = validate_staged(&layout, None)?;
+        let packs = selected
+            .iter()
+            .map(|(dir_name, pack)| PreparedPackInfo {
+                id: pack.pack.id.clone(),
+                name: pack.pack.name.clone(),
+                version: pack.pack.version.clone().unwrap_or_else(|| "0.0.0".into()),
+                old_version: installed_pack_version(dir_name),
+            })
+            .collect();
+        let token = new_stage_token();
+        prepared().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            token.clone(),
+            PreparedZip {
+                staging: staging.clone(),
+                layout_root: layout.root.clone(),
+            },
+        );
+        Ok(PreparedImport { token, packs })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+/// Cancel a prepared ZIP import without installing anything.
+pub fn cancel_zip_import(token: &str) -> Result<(), String> {
+    let entry = prepared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(token);
+    if let Some(entry) = entry {
+        let _ = fs::remove_dir_all(&entry.staging);
+    }
+    Ok(())
+}
+
+/// Phase 2 of ZIP import: install the already-prepared packs and (when the user
+/// confirmed trust) persist the trust decision before returning so the upcoming
+/// restart loads the pack without another modal.
+pub fn commit_zip_import(token: &str, trust_mode: Option<&str>) -> Result<InstallOutcome, String> {
+    let entry = prepared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(token)
+        .ok_or_else(|| "ZIP 导入会话不存在或已过期，请重新选择 ZIP".to_string())?;
     let result = (|| -> Result<InstallOutcome, String> {
-        let layout = extract_runtime_zip(zip_path, &staging)?;
+        if let Some(mode) = trust_mode
+            && mode != "version"
+            && mode != "always"
+        {
+            return Err("信任模式必须是 version 或 always".into());
+        }
+        let layout = ExtractedLayout {
+            root: entry.layout_root.clone(),
+        };
         let outcome = install_staged(&layout, None, "zip", None)?;
+        if let Some(mode) = trust_mode {
+            for installed in &outcome.installed {
+                trust_pack(&installed.id, mode).map_err(|e| {
+                    format!(
+                        "设备包已安装，但记录对 {} 的信任失败：{e}；可重启后在信任确认框中重试",
+                        installed.id
+                    )
+                })?;
+            }
+        }
         Ok(outcome)
     })();
-    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&entry.staging);
     result
+}
+
+/// Legacy/direct ZIP import: parse + install without a trust decision (used by
+/// tests and programmatic callers; the desktop UI uses prepare/commit so the
+/// user confirms trust before the restart).
+pub fn import_zip_file(zip_path: &Path) -> Result<InstallOutcome, String> {
+    let prepared = prepare_zip_file(zip_path)?;
+    commit_zip_import(&prepared.token, None)
 }
 
 pub fn open_official_releases() -> Result<(), String> {
@@ -464,12 +876,10 @@ fn dirs_with_manifest(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn install_staged(
+fn validate_staged(
     layout: &ExtractedLayout,
     only_ids: Option<&HashSet<String>>,
-    source: &str,
-    release: Option<&str>,
-) -> Result<InstallOutcome, String> {
+) -> Result<Vec<(String, crosshid::pack::DevicePack)>, String> {
     let pack_dirs = dirs_with_manifest(&layout.root);
     if pack_dirs.is_empty() {
         return Err("压缩包中没有找到任何设备包".into());
@@ -513,6 +923,16 @@ fn install_staged(
     if selected.is_empty() {
         return Err("压缩包中没有匹配官方目录的设备包".into());
     }
+    Ok(selected)
+}
+
+fn install_staged(
+    layout: &ExtractedLayout,
+    only_ids: Option<&HashSet<String>>,
+    source: &str,
+    release: Option<&str>,
+) -> Result<InstallOutcome, String> {
+    let selected = validate_staged(layout, only_ids)?;
     let devices = settings::devices_dir();
     fs::create_dir_all(&devices).map_err(|e| format!("创建 devices 目录失败：{e}"))?;
     let stamp = SystemTime::now()
@@ -562,6 +982,12 @@ fn install_staged(
             old_version,
             updated: backups.iter().any(|(id, _)| id == dir_name),
         });
+    }
+    // Provenance is informational (official source vs local ZIP). A failure to
+    // persist it must not turn an already-committed install into "failed" and
+    // suppress the required restart, so only warn here.
+    if let Err(e) = record_origins(installed.iter().map(|p| p.id.as_str()), source) {
+        eprintln!("warning: {e}");
     }
     let names: Vec<String> = installed
         .iter()
@@ -754,6 +1180,141 @@ mod tests {
         index.packs[0].id = "../evil".into();
         let raw = serde_json::to_string(&index).unwrap();
         assert!(parse_and_validate_index(&raw).is_err());
+    }
+
+    #[test]
+    fn origin_store_round_trips_and_ignores_unknown_schema() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "crosshid-origins-test-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut origins = BTreeMap::new();
+        origins.insert("langtu.t88".to_owned(), "github".to_owned());
+        origins.insert("rapoo.vt9pro".to_owned(), "zip".to_owned());
+        save_origins_to(&path, &origins).expect("save origins");
+        assert_eq!(load_origins_from(&path), origins);
+        assert_eq!(
+            origins.get("langtu.t88").map(String::as_str),
+            Some("github")
+        );
+        assert_eq!(origins.get("rapoo.vt9pro").map(String::as_str), Some("zip"));
+
+        fs::write(&path, r#"{"schema":999,"packs":{"langtu.t88":"github"}}"#).unwrap();
+        assert!(load_origins_from(&path).is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pack_fingerprint_tracks_device_and_ui_content() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "crosshid-fingerprint-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("device.toml"), "pack = {}\n").unwrap();
+        fs::write(dir.join("ui").join("index.html"), "<html>one</html>").unwrap();
+        let first = pack_fingerprint(&dir);
+        assert_eq!(first.len(), 64);
+        fs::write(dir.join("ui").join("index.html"), "<html>two</html>").unwrap();
+        let second = pack_fingerprint(&dir);
+        assert_ne!(first, second);
+        fs::write(dir.join("device.toml"), "pack = { } \n").unwrap();
+        let third = pack_fingerprint(&dir);
+        assert_ne!(second, third);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_store_round_trips_and_ignores_unknown_schema() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "crosshid-trust-test-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut trusts = BTreeMap::new();
+        trusts.insert(
+            "langtu.t88".to_owned(),
+            TrustRecord {
+                fingerprint: "abc".into(),
+                always: true,
+            },
+        );
+        save_trusts_to(&path, &trusts).expect("save trust");
+        let loaded = load_trusts_from(&path);
+        assert!(loaded.get("langtu.t88").is_some_and(|r| r.always));
+        fs::write(&path, r#"{"schema":999,"packs":{}}"#).unwrap();
+        assert!(load_trusts_from(&path).is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trust_state_distinguishes_official_version_and_development_mode() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "crosshid-trust-state-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("device.toml"), "pack = {}\n").unwrap();
+        fs::write(dir.join("ui").join("index.html"), "<html>one</html>").unwrap();
+        let trust_file = dir.join("packs-trust.json");
+
+        let official = trust_state_at("test.pack", &dir, "github", &trust_file);
+        assert!(official.trusted);
+        assert_eq!(official.mode, "official");
+
+        let untrusted = trust_state_at("test.pack", &dir, "zip", &trust_file);
+        assert!(!untrusted.trusted);
+        assert_eq!(untrusted.mode, "untrusted");
+
+        let first_fp = pack_fingerprint(&dir);
+        let mut version_trusts = BTreeMap::new();
+        version_trusts.insert(
+            "test.pack".to_owned(),
+            TrustRecord {
+                fingerprint: first_fp.clone(),
+                always: false,
+            },
+        );
+        save_trusts_to(&trust_file, &version_trusts).unwrap();
+        let version = trust_state_at("test.pack", &dir, "zip", &trust_file);
+        assert!(version.trusted);
+        assert_eq!(version.mode, "version");
+
+        // A version-scoped trust expires when UI content changes.
+        fs::write(dir.join("ui").join("index.html"), "<html>two</html>").unwrap();
+        let changed = trust_state_at("test.pack", &dir, "zip", &trust_file);
+        assert!(!changed.trusted);
+        assert_eq!(changed.mode, "untrusted");
+
+        let mut always_trusts = BTreeMap::new();
+        always_trusts.insert(
+            "test.pack".to_owned(),
+            TrustRecord {
+                fingerprint: first_fp,
+                always: true,
+            },
+        );
+        save_trusts_to(&trust_file, &always_trusts).unwrap();
+        let dev = trust_state_at("test.pack", &dir, "zip", &trust_file);
+        assert!(dev.trusted);
+        assert_eq!(dev.mode, "always");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1120,7 +1120,7 @@ fn collect_devices_snapshot_with(
             })
             .collect()
     };
-    let values = state.values.lock().unwrap().clone();
+    let values = state.current_values().lock().unwrap().clone();
     let mut out = Vec::new();
     let mut connected_ids = BTreeSet::new();
     for (pack, name, model, dir) in entries {
@@ -4285,7 +4285,7 @@ unit = "{unit}"
         assert!(collect_devices_with(&state, &cfg, connected).is_empty());
 
         state
-            .values
+            .current_values()
             .lock()
             .unwrap()
             .insert("fake.a:battery".into(), 42);
@@ -4298,12 +4298,12 @@ unit = "{unit}"
         assert_eq!(one[0].icon, IconSource::Builtin("mouse"));
 
         state
-            .values
+            .current_values()
             .lock()
             .unwrap()
             .insert("fake.b:battery".into(), 17);
         state
-            .values
+            .current_values()
             .lock()
             .unwrap()
             .insert("fake.temp:battery".into(), 99);
@@ -4371,7 +4371,8 @@ unit = "charge"
         let cfg = TaskbarConfig::default();
         let connected = |_: &crosshid::pack::DevicePack| true;
         {
-            let mut values = state.values.lock().unwrap();
+            let values = state.current_values();
+            let mut values = values.lock().unwrap();
             values.insert("fake.charge:battery".into(), 42);
             values.insert("fake.charge:charging".into(), 2);
         }
@@ -4380,7 +4381,7 @@ unit = "charge"
         assert_eq!(value_text(&chip), "42% ⚡");
 
         state
-            .values
+            .current_values()
             .lock()
             .unwrap()
             .insert("fake.charge:charging".into(), 1);
@@ -4389,7 +4390,11 @@ unit = "charge"
         assert_eq!(value_text(&chip), "42%");
 
         // unit=charge is not a percentage and cannot be mistaken for battery.
-        state.values.lock().unwrap().remove("fake.charge:battery");
+        state
+            .current_values()
+            .lock()
+            .unwrap()
+            .remove("fake.charge:battery");
         assert!(collect_devices_with(&state, &cfg, connected).is_empty());
     }
 
@@ -4400,7 +4405,7 @@ unit = "charge"
             fake_pack("fake.ov", "Fake OV", "FAKE OV", "%"),
         )]);
         state
-            .values
+            .current_values()
             .lock()
             .unwrap()
             .insert("fake.ov:battery".into(), 25);

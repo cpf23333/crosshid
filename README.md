@@ -26,9 +26,9 @@
 2. 首次启动若还没有设备包，点击 **安装 / 更新官方设备包**：
    应用会从 [设备库 GitHub Releases](https://github.com/cpf23333/crosshid-devices/releases)
    下载官方目录 `packs-index.json` 和运行时 `crosshid-devices-runtime.zip`，
-   校验 SHA256 后只安装到 `<数据目录>\devices\`，然后自动重启加载。
+   校验 SHA256 后只安装到 `<数据目录>\devices\`，然后在同一进程内重新加载设备包（无需重启）。
 3. 离线或想安装别人分享的包：在设置页 **设备包 → 导入 ZIP…**，
-   选择运行时 ZIP 即可（同样只写入 `<数据目录>\devices\`，替换前会备份旧包）。
+   选择运行时 ZIP 后，应用会**先解析并校验 ZIP、显示包信息与信任确认**；确认信任范围（仅此版本/开发模式）后才安装到 `<数据目录>\devices\`（替换前备份旧包）并**热重载设备包，进程不重启**。取消导入不会安装也不会重载，staging 会被清理。
 
 设备包只从数据目录读取；安装目录、resources 和 target 中都不会出现第二份副本。
 官方源当前只托管在 GitHub Releases。
@@ -197,12 +197,17 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 - **主窗口**：原版风格 header + 左侧设备列表 + 右侧设备面板 + 底部状态栏；设备 HTML 用设备包自己的 `ui/`。
 - **托盘**：电量、DPI 档位、灯光开关、各设备包动作和监听值 tooltip；设置/打开数据目录入口。
 - **设备自带界面**：在 NSH WebView 里加载（设备包 `ui/index.html`），相对资源经每包独立 loopback origin +
-  `baseUrl`/`allowOrigin` 原生加载；动态 `import()`、相对 `new Worker()`、`fetch`、动态图片都可用。
+  per-server 随机 token 路径 + `baseUrl`/`allowOrigin` 原生加载（不带 token 的请求返回 404）；动态 `import()`、相对 `new Worker()`、`fetch`、动态图片都可用。
 - **设置**：右上角「设置」/托盘「设置…」可以改**数据目录**（设备包、状态、备份都在它下面），
   带「校验」（列出现有设备包）和「打开目录」，改完自动重启。
 - **安全边界**：设备页 host 调用通过 Rust host 的 session token → pack 绑定，忽略调用方传入的 `pack`；
-  但仍是主窗口内同一个 WebView + per-pack loopback origin，不是 Tauri 的独立子 WebView/label 隔离；
-  当前只适合信任的设备包，未知来源设备包的强隔离仍待做。
+  设备包来源记录在 `%APPDATA%\crosshid\packs-origin.json`（`github` / `zip` / `unknown`），设置页显示来源，
+  未记录来源的旧包/手动放置包标为“来源未记录”。选择非官方/未信任设备包前由宿主 UI 弹出阻断式信任确认：
+  “仅信任此版本”（内容变化后重新确认）或“开发模式：始终信任此设备包 ID”；信任状态保存在 `%APPDATA%\crosshid\packs-trust.json`，
+  已信任的第三方包在设备页顶部常驻醒目来源条，设置页可随时撤销信任。ZIP 导入处明确提示只导入可信来源。
+  但仍是主窗口内同一个 WebView + per-pack loopback origin + `WEB_SHIM`，不是 Tauri 的独立子 WebView/label 隔离；
+  当前决定**不做按信任分级的设备能力限制**（会卡住开发/自用包），以来源标识 + 首次阻断确认 + 常驻条幅作为信任边界；
+  loopback token 只降低本机端口扫描读取面，强隔离仅在将来开放不可信第三方商店时再考虑。
 - **悬浮窗**：per-pack AppView / CHDL overlay 尚未产品设计，UI 入口和自动启动已隐藏（`OVERLAYS_ENABLED=false`）。
 
 细节见 [容器使用.md](./docs/容器使用.md) 与 [nsh-gui/README.md](./nsh-gui/README.md)。

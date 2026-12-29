@@ -1009,7 +1009,7 @@ function App() {
 
   async function chooseTaskbarIcon(packId: string) {
     try {
-      const r: any = await host.call("taskbar.pickIcon");
+      const r: any = await host.call("taskbar.pickIcon", {}, { timeout: 0 });
       if (r && r.path) {
         setIconOverride(packId, { mode: "custom", path: r.path });
         taskbarMsg.set("已选择图片，正在自动保存…");
@@ -1107,7 +1107,11 @@ function App() {
     packManagerBusy.set(true);
     packManagerMsg.set("请选择设备包 ZIP 文件…");
     try {
-      const r: any = await host.call("packs.importZip", {});
+      // The native file picker and the subsequent ZIP extraction/host work can
+      // easily exceed the default 30s RPC timeout (a user may take their time
+      // choosing a file). HostCall timeout 0 means "wait as long as it takes";
+      // the promise still resolves/rejects with the actual result.
+      const r: any = await host.call("packs.importZip", {}, { timeout: 0 });
       if (!r || r.cancelled) {
         packManagerMsg.set("未选择 ZIP 文件。");
         return;
@@ -1127,7 +1131,9 @@ function App() {
     packManagerBusy.set(true);
     packManagerMsg.set("正在连接 GitHub Releases 检查官方设备包…");
     try {
-      const r: any = await host.call("packs.installOfficial", {});
+      // GitHub download + extraction can exceed 30s on slow networks; do not
+      // turn a successful install into a UI timeout error.
+      const r: any = await host.call("packs.installOfficial", {}, { timeout: 0 });
       packManagerMsg.set(r.message || (r.upToDate ? "官方设备包已是最新版本。" : "官方设备包已安装/更新。"));
       await loadPackManager();
       if (!r.upToDate && r.installed && r.installed.length > 0) {

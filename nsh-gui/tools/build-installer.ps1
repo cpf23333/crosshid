@@ -50,11 +50,22 @@ $exe = Join-Path $TargetDir 'release\crosshid-nsh.exe'
 if (-not $SkipHostBuild) {
     Write-Host '== 2/4 构建 Rust host (release) ==' -ForegroundColor Cyan
     $oldTarget = $env:CARGO_PROFILE_DEV_DEBUG
+    $oldRustFlags = $env:RUSTFLAGS
     $env:CARGO_TARGET_DIR = $TargetDir
     $env:CARGO_PROFILE_DEV_DEBUG = '0'
+    # Clean Windows 10/11 does not ship the Visual C++ redistributable DLLs
+    # (vcruntime140/vcruntime140_1). Statically link the MSVC C runtime into
+    # crosshid-nsh so the per-user installer works on a clean machine without
+    # requiring an administrator-run VC_redist.exe prerequisite.
+    if ($oldRustFlags -and $oldRustFlags -notmatch 'crt-static') {
+        $env:RUSTFLAGS = "$oldRustFlags -C target-feature=+crt-static"
+    } elseif (-not $oldRustFlags) {
+        $env:RUSTFLAGS = '-C target-feature=+crt-static'
+    }
     Push-Location $here
     try { cargo build --release; if ($LASTEXITCODE -ne 0) { throw 'cargo build --release 失败' } } finally { Pop-Location }
     $env:CARGO_PROFILE_DEV_DEBUG = $oldTarget
+    $env:RUSTFLAGS = $oldRustFlags
 }
 if (-not (Test-Path $exe)) { throw "找不到 release host：$exe" }
 

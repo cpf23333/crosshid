@@ -226,6 +226,10 @@ pub struct Capability {
     /// 读帧的长度字段（雷柏 `a5 a4 <len> <addr>` 里的 len）
     #[serde(default)]
     pub read_len: Option<usize>,
+    /// 读应答的前缀/状态头长度（字节），默认 4（如雷柏的 `01 00 00 00`）。
+    /// `run_set` 用它在应答里切出旧配置载荷；读字段偏移仍按完整应答计。
+    #[serde(default)]
+    pub read_prefix_len: Option<usize>,
     #[serde(default)]
     pub write_addr: Option<u32>,
     #[serde(default)]
@@ -495,6 +499,13 @@ pub fn validate(p: &DevicePack) -> Vec<String> {
     }
     // table 能力必须自洽
     for (name, cap) in &p.capabilities {
+        if let Some(prefix) = cap.read_prefix_len {
+            if prefix > 64 {
+                errs.push(format!(
+                    "capabilities.{name}.read_prefix_len={prefix} 过大（最多 64 字节）"
+                ));
+            }
+        }
         if cap.kind != "table" {
             if cap.table.is_some() {
                 errs.push(format!(

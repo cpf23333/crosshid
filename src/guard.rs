@@ -139,6 +139,7 @@ pub fn selftest() -> i32 {
             kind: "read_write".into(),
             read_addr: Some(addr),
             read_len: Some(len),
+            read_prefix_len: None,
             write_addr: Some(addr),
             write_payload: Some(crate::pack::PayloadSpec { len, fill: None }),
             flow_read: None,

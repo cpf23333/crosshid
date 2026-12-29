@@ -60,12 +60,8 @@
 
 ## P2 · 技术债 / 已知缺陷
 
-| # | 事项 | 位置 | 备注 |
-|---|---|---|---|
-| 1 | `state.toml` 无写锁，多实例并发会互相覆盖 | `src/state.rs` | CLI 与 GUI 同时操作才中招 |
-| 2 | 状态槽可能与真实状态不符（用户在官方驱动里改过） | `src/device.rs` | 加 `crosshid forget <pack>` 重置入口 |
-| 4 | `run_set` 假设读应答有 4 字节状态头 | `src/device.rs::run_set` | 设备包应声明 `read_prefix_len` |
-| 5 | 没有"看清楚要发什么"的手段 | `src/main.rs` | `action` 加 `--print-frame` |
+当前无未完成的 P2 项。已完成的 state 写锁、`crosshid forget`、`action --print-frame`、
+设备包可声明的 `read_prefix_len` 见 [验证记录](./docs/验证记录.md)。
 
 ---
 

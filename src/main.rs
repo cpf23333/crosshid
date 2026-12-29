@@ -22,11 +22,12 @@ crosshid —— 跨品牌键鼠配置工具
   crosshid menu [--pack <目录>]...
   crosshid pcap --file <抓包.pcap> [--filter 24ae:14a9] [--limit N]
   crosshid build --src <设备库源码> --out <输出目录> [--with-fixtures]
-  crosshid action  --pack <设备包目录> --cap <能力名> [--var k=v]...
+  crosshid action  --pack <设备包目录> --cap <能力名> [--var k=v]... [--print-frame]
   crosshid tray [--pack <设备包目录>]...
   crosshid settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
                     [--add-devices-dir <路径>] [--remove-devices-dir <路径>]
   crosshid reset --pack <设备包目录> --slot <状态槽>
+  crosshid forget --pack <设备包目录>
   crosshid restore --pack <设备包目录> --cap <能力名> [--yes]
   crosshid lock --check [--devices <设备包目录>]
   crosshid table --pack <设备包目录> --cap <能力名>
@@ -39,6 +40,7 @@ crosshid —— 跨品牌键鼠配置工具
   replay    用抓包回放，跑设备包的流程——验证引擎行为与官方驱动一致
   settings  查看/修改数据目录（设备包、状态、备份都在它下面）
   reset     把设备包的初始状态（[initial.<slot>]）发给设备——用户显式重置
+  forget    清除该设备包在 state.toml 中的全部记忆（仅容器状态，不改设备）
   restore   把 <数据目录>/backup 里的备份载荷写回设备（回滚）
   lock      校验 devices.lock 与实际设备包是否一致（可复现构建）
   table     读/改表格型能力（按键映射、曲线、profile 等）
@@ -527,6 +529,7 @@ fn main() -> ExitCode {
             let mut pack_dir = None;
             let mut cap = None;
             let mut vars: BTreeMap<String, u8> = BTreeMap::new();
+            let mut print_frame = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -548,6 +551,10 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
+                    "--print-frame" => {
+                        print_frame = true;
+                        i += 1;
+                    }
                     other => {
                         eprintln!("未知参数: {other}");
                         return ExitCode::from(2);
@@ -558,14 +565,40 @@ fn main() -> ExitCode {
                 eprintln!("action 需要 --pack 和 --cap");
                 return ExitCode::from(2);
             };
-            match device::run_action(&pack_dir, &cap, vars) {
-                Ok(()) => {
-                    println!("✓ {cap} 执行成功");
-                    ExitCode::SUCCESS
+            if print_frame {
+                match device::preview_action(&pack_dir, &cap, vars) {
+                    Ok(p) => {
+                        println!("设备  {} ({})", p.pack_name, p.pack_id);
+                        println!("能力  {}", p.cap);
+                        println!("帧    {}  flow={}", p.frame_name, p.flow_name);
+                        if !p.vars.is_empty() {
+                            let vs = p
+                                .vars
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            println!("参数  {vs}");
+                        }
+                        println!("字节  {}", p.frame_hex);
+                        println!("\n（--print-frame：未打开/写入设备，未修改 state.toml）");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("✗ 构造预览帧失败: {e}");
+                        ExitCode::from(1)
+                    }
                 }
-                Err(e) => {
-                    eprintln!("✗ {cap}: {e}");
-                    ExitCode::from(1)
+            } else {
+                match device::run_action(&pack_dir, &cap, vars) {
+                    Ok(()) => {
+                        println!("✓ {cap} 执行成功");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("✗ {cap}: {e}");
+                        ExitCode::from(1)
+                    }
                 }
             }
         }
@@ -958,6 +991,48 @@ fn main() -> ExitCode {
             match device::apply_initial(&pack_dir, &slot) {
                 Ok(()) => {
                     println!("✓ 已恢复 initial.{slot}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        "forget" => {
+            let mut pack_dir = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pack" => {
+                        pack_dir = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("未知参数: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let Some(pack_dir) = pack_dir else {
+                eprintln!("用法: crosshid forget --pack <设备包目录>");
+                return ExitCode::from(2);
+            };
+            let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
+            let pack = match crosshid::pack::load(&toml_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("✗ 设备包加载失败: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match crosshid::state::forget_pack(&pack.pack.id) {
+                Ok(n) => {
+                    println!(
+                        "✓ 已清除 {} 的 {} 项状态记忆（仅容器 state.toml；不修改设备）",
+                        pack.pack.id, n
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {

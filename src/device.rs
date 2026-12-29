@@ -259,6 +259,23 @@ pub struct SetOptions {
     pub yes: bool,
 }
 
+/// 从读应答中切出配置载荷：前 `prefix_len` 字节是设备包声明的状态头/前缀。
+fn payload_after_prefix(
+    response: &[u8],
+    prefix_len: usize,
+    payload_len: usize,
+) -> Result<Vec<u8>, String> {
+    if response.len() < prefix_len + payload_len {
+        return Err(format!(
+            "应答长度不足：{} 字节（需要前缀 {} + 配置区 {}）",
+            response.len(),
+            prefix_len,
+            payload_len
+        ));
+    }
+    Ok(response[prefix_len..prefix_len + payload_len].to_vec())
+}
+
 /// 设备包声明的安全开关（`[safety]`）。缺省全部开启——框架下限，包只能收紧不能放宽。
 #[derive(Debug, Clone, Copy)]
 pub struct SafetyFlags {
@@ -338,6 +355,7 @@ pub fn run_set(opts: &SetOptions) -> i32 {
         return 1;
     };
     let read_len = cap.read_len.unwrap_or(write_len);
+    let read_prefix_len = cap.read_prefix_len.unwrap_or(4);
 
     let Ok(win) = pack.transport_here() else {
         say!("✗ 缺少当前系统的 transport");
@@ -398,15 +416,20 @@ pub fn run_set(opts: &SetOptions) -> i32 {
             return 1;
         }
     };
-    // 应答体 = 4 字节状态头 + 配置区
-    if resp.len() < 4 + write_len {
-        say!("✗ 应答长度不足：{} 字节", resp.len());
-        return 1;
-    }
-    let old_payload = resp[4..4 + write_len].to_vec();
+    // 应答体 = 设备包声明的状态头前缀（默认 4 字节）+ 配置区
+    let old_payload = match payload_after_prefix(&resp, read_prefix_len, write_len) {
+        Ok(payload) => payload,
+        Err(e) => {
+            say!("✗ {e}");
+            return 1;
+        }
+    };
     let current = flow::extract(
         &resp,
-        cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
+        cap.field
+            .as_ref()
+            .map(|f| f.offset)
+            .unwrap_or(read_prefix_len),
         cap.field
             .as_ref()
             .map(|f| f.r#type.as_str())
@@ -569,7 +592,10 @@ pub fn run_set(opts: &SetOptions) -> i32 {
     };
     let got = flow::extract(
         &resp2,
-        cap.field.as_ref().map(|f| f.offset).unwrap_or(4),
+        cap.field
+            .as_ref()
+            .map(|f| f.offset)
+            .unwrap_or(read_prefix_len),
         cap.field
             .as_ref()
             .map(|f| f.r#type.as_str())
@@ -883,43 +909,149 @@ pub fn run_action(
     cap_name: &str,
     vars: std::collections::BTreeMap<String, u8>,
 ) -> Result<(), String> {
-    let mut vars = vars;
-    let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
-    let pack = pack::load(&toml_path)?;
-    let cap = pack
-        .capabilities
-        .get(cap_name)
-        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let plan = prepare_action_frame(pack_dir, cap_name, vars)?;
+    let spec = recv_spec(&plan.pack, &plan.flow_name)?;
+    let win = plan.pack.transport_here()?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let mut tx = HidTransport::open(&plan.pack)?;
 
-    let (frame_name, remembered) = pick_frame(&pack, cap)?;
-    let fr = pack
-        .frames
-        .get(&frame_name)
-        .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
-
-    fill_vars(fr, &mut vars, &remembered, &|pname, def| {
-        crate::state::get(&format!("{}:{pname}", pack.pack.id), def)
-    });
-
-    send_frame(&pack, &frame_name, &vars)?;
+    // 设备空闲后会进入低功耗：实测 T88 此时只回心跳、不回灯光帧。
+    // 对策：先发唤醒帧（优先 heartbeat，其次 handshake），再重试业务帧。
+    let mut resp = flow::exchange(&mut tx, &plan.frame, &spec)?;
+    if resp.is_none() {
+        for wake in build_wake_frames(&plan.pack, body_len, report_id) {
+            let _ = tx.send(&wake);
+            let _ = tx.recv(spec.timeout_ms);
+            resp = flow::exchange(&mut tx, &plan.frame, &spec)?;
+            if resp.is_some() {
+                break;
+            }
+        }
+    }
+    if resp.is_none() {
+        return Err("设备无应答".into());
+    }
 
     // 成功后记住这次用到的参数，供下次补全
-    for (pname, v) in &vars {
+    let fr = plan
+        .pack
+        .frames
+        .get(&plan.frame_name)
+        .ok_or_else(|| format!("找不到 frames.{}", plan.frame_name))?;
+    for (pname, v) in &plan.vars {
         if fr.params.contains_key(pname) {
-            crate::state::set(&format!("{}:{}", pack.pack.id, pname), *v as i64);
+            crate::state::set(&format!("{}:{pname}", plan.pack.pack.id), *v as i64);
         }
     }
     // 记住"当前灯光状态"，供调亮度 / 开灯 / 界面回显使用。
     // 关灯帧（off）不覆盖记忆：关灯后仍记得上次的灯效。
     if let Some(slot) = &fr.memorize {
         if fr.off {
-            crate::state::set(&off_key(&pack.pack.id, slot), 1);
+            crate::state::set(&off_key(&plan.pack.pack.id, slot), 1);
         } else {
-            crate::state::set(&off_key(&pack.pack.id, slot), 0);
-            mem_save(&pack.pack.id, slot, &frame_name, &vars);
+            crate::state::set(&off_key(&plan.pack.pack.id, slot), 0);
+            mem_save(&plan.pack.pack.id, slot, &plan.frame_name, &plan.vars);
         }
     }
     Ok(())
+}
+
+struct ActionFramePlan {
+    pack: DevicePack,
+    frame_name: String,
+    vars: BTreeMap<String, u8>,
+    frame: Vec<u8>,
+    flow_name: String,
+}
+
+/// 只做"选帧 + 补参数 + 构造字节"，不打开设备、不发送、不写状态。
+fn prepare_action_frame(
+    pack_dir: &str,
+    cap_name: &str,
+    input_vars: BTreeMap<String, u8>,
+) -> Result<ActionFramePlan, String> {
+    let mut vars = input_vars;
+    let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));
+    let pack = pack::load(&toml_path)?;
+    let cap = pack
+        .capabilities
+        .get(cap_name)
+        .ok_or_else(|| format!("没有能力 {cap_name}"))?;
+    let (frame_name, remembered) = pick_frame(&pack, cap)?;
+    let fr = pack
+        .frames
+        .get(&frame_name)
+        .ok_or_else(|| format!("找不到 frames.{frame_name}"))?;
+    fill_vars(fr, &mut vars, &remembered, &|pname, def| {
+        crate::state::get(&format!("{}:{pname}", pack.pack.id), def)
+    });
+    let win = pack.transport_here()?;
+    let frame_len = win.frame_len.unwrap_or(0);
+    let body_len = frame_len.saturating_sub(usize::from(win.report_id.is_some()));
+    let report_id = win.report_id.map(|v| v as u8);
+    let cs = cs_of(&pack, &fr.checksum)?;
+    let frame = wire::build_bytes(
+        &format!("frames.{frame_name}"),
+        &fr.bytes,
+        &FrameParams {
+            addr: None,
+            payload: Vec::new(),
+            vars: vars.clone(),
+        },
+        body_len,
+        report_id,
+        cs.as_ref().map(|(a, s, t)| (a.as_str(), s.as_str(), *t)),
+    )?;
+    let flow_name = pack
+        .flows
+        .iter()
+        .find(|(_, f)| {
+            f.send
+                .as_ref()
+                .and_then(|s| s.as_table())
+                .and_then(|t| t.get("frame"))
+                .and_then(|v| v.as_str())
+                == Some(frame_name.as_str())
+        })
+        .map(|(name, _)| name.clone())
+        .ok_or("找不到引用该帧的 flow")?;
+    Ok(ActionFramePlan {
+        pack,
+        frame_name,
+        vars,
+        frame,
+        flow_name,
+    })
+}
+
+/// `action --print-frame` 的预览结果（不含任何写设备/写状态副作用）。
+pub struct ActionPreview {
+    pub pack_id: String,
+    pub pack_name: String,
+    pub cap: String,
+    pub frame_name: String,
+    pub flow_name: String,
+    pub vars: BTreeMap<String, u8>,
+    pub frame_hex: String,
+}
+
+pub fn preview_action(
+    pack_dir: &str,
+    cap_name: &str,
+    vars: BTreeMap<String, u8>,
+) -> Result<ActionPreview, String> {
+    let plan = prepare_action_frame(pack_dir, cap_name, vars)?;
+    Ok(ActionPreview {
+        pack_id: plan.pack.pack.id.clone(),
+        pack_name: plan.pack.pack.name.clone(),
+        cap: cap_name.to_owned(),
+        frame_name: plan.frame_name,
+        flow_name: plan.flow_name,
+        vars: plan.vars,
+        frame_hex: hex(&plan.frame),
+    })
 }
 
 /// 发一帧：查引用它的 flow、开设备、发、无应答时先唤醒再重试。
@@ -1202,6 +1334,9 @@ fallback_frame = "static"
 [capabilities.off]
 kind = "action"
 frame = "off"
+
+[flows.off]
+send = { frame = "off" }
 "#;
 
     type Mem = Vec<(&'static str, &'static str, Vec<(&'static str, u8)>)>;
@@ -1364,6 +1499,45 @@ frame = "off"
         assert_eq!(back, vars);
         assert!(mem_decode("").is_none());
     }
+
+    #[test]
+    fn preview_action_builds_frame_without_opening_device() {
+        let dir =
+            std::env::temp_dir().join(format!("crosshid-preview-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("device.toml"), PACK).unwrap();
+        let preview =
+            preview_action(dir.to_str().unwrap(), "off", BTreeMap::new()).expect("preview");
+        assert_eq!(preview.frame_name, "off");
+        assert_eq!(preview.vars.len(), 0);
+        assert!(
+            preview.frame_hex.starts_with("05 10 00 00"),
+            "{}",
+            preview.frame_hex
+        );
+        assert_eq!(preview.frame_hex.split_whitespace().count(), 32);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capability_parses_optional_read_prefix_len() {
+        let cap: pack::Capability =
+            toml::from_str("kind = \"write\"\nread_prefix_len = 2\n").unwrap();
+        assert_eq!(cap.read_prefix_len, Some(2));
+        let default_cap: pack::Capability = toml::from_str("kind = \"write\"\n").unwrap();
+        assert_eq!(default_cap.read_prefix_len, None);
+    }
+
+    #[test]
+    fn payload_slicing_respects_declared_prefix_len() {
+        let response = [0xAA, 0xBB, 0x11, 0x22, 0x33, 0x44];
+        assert_eq!(
+            payload_after_prefix(&response, 2, 4).unwrap(),
+            vec![0x11, 0x22, 0x33, 0x44]
+        );
+        assert!(payload_after_prefix(&response, 4, 4).is_err());
+    }
 }
 
 /// 布尔 → "开/关"（日志用）
@@ -1477,6 +1651,7 @@ pub fn run_restore(opts: &RestoreOptions) -> i32 {
         say!("✗ 能力 {} 缺少 write_payload", opts.cap);
         return 1;
     };
+    let read_prefix_len = cap.read_prefix_len.unwrap_or(4);
     if backup.payload.len() != write_len {
         say!(
             "✗ 备份载荷长度 {} 与能力声明 {} 不一致",
@@ -1593,8 +1768,8 @@ pub fn run_restore(opts: &RestoreOptions) -> i32 {
                     &read_frame,
                     &recv_spec(&pack, &flow_read).unwrap_or(spec),
                 ) {
-                    if resp.len() >= 4 + backup.payload.len() {
-                        let got = &resp[4..4 + backup.payload.len()];
+                    if resp.len() >= read_prefix_len + backup.payload.len() {
+                        let got = &resp[read_prefix_len..read_prefix_len + backup.payload.len()];
                         if got == backup.payload.as_slice() {
                             say!("    回读一致 ✓");
                         } else {
@@ -1796,6 +1971,7 @@ fn read_table_blob(
         ));
     };
     let len = cap.read_len.unwrap_or_else(|| spec.bytes());
+    let read_prefix_len = cap.read_prefix_len.unwrap_or(4);
 
     let win = pack.transport_here()?;
     let frame_len = win.frame_len.unwrap_or(0);
@@ -1818,14 +1994,7 @@ fn read_table_blob(
     let mut tx = HidTransport::open(&pack)?;
     let resp =
         flow::exchange(&mut tx, &frame, &spec_recv)?.ok_or_else(|| "读配置区无应答".to_string())?;
-    if resp.len() < 4 + spec.bytes() {
-        return Err(format!(
-            "应答长度不足：{} 字节（需要 4 + {}）",
-            resp.len(),
-            spec.bytes()
-        ));
-    }
-    let blob = resp[4..4 + spec.bytes()].to_vec();
+    let blob = payload_after_prefix(&resp, read_prefix_len, spec.bytes())?;
     Ok((pack, spec, blob))
 }
 

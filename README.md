@@ -122,7 +122,8 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 │   ├── 设备描述规范.md       device.toml 怎么写（v0.2：协议完全数据化）
 │   ├── 容器使用.md           构建、运行、打包、界面与沙箱
 │   ├── 技术方案.md           可行性论证（实现前文档，架构部分已被取代）
-│   └── 验证记录.md           全部实测数据、协议解析、踩坑记录
+│   ├── 验证记录.md           当前有效结论、交付验收与未决风险
+│   └── archive/验证记录-2026-12.md  历史实测流水与协议解析原始记录
 ├── tools/                    逆向工作台 + 构建脚本（无 Python）
 │   ├── capture_usb.ps1       一键 USB 抓包（需管理员，USBPcap）
 │   ├── capture_raw.ps1       简化抓包：指定 hub / 时长 / 输出
@@ -238,9 +239,9 @@ $ crosshid set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
 
 > 写命令比读命令多一个 **2 字节偏移字段**（`A5 A5 <len> <addr> <off_lo> <off_hi> <payload>`）。
 > 漏掉它设备会**静默拒绝**——不报错、不回 NAK，状态序列停在 `0x02 → 0x00`。
-> 这个坑花了半小时才定位，详见 [验证记录 §12](./docs/验证记录.md)。
+> 这个坑花了半小时才定位，详见 [历史验证记录 §12](./docs/archive/验证记录-2026-12.md)。
 
-协议全文见 [验证记录 §11-§12](./docs/验证记录.md)。
+协议全文见 [历史验证记录 §11-§12](./docs/archive/验证记录-2026-12.md)。
 
 **狼途 T88 键盘也解出来了**（换品牌验证方法论可复用性）：
 
@@ -264,7 +265,7 @@ $ crosshid action --pack devices/langtu.t88 --cap brightness --var level=3
 
 T88 协议和雷柏**完全没有相似之处**（32 字节 + `sum & 0xFF` 校验和 + `aa 55` 魔数，
 必须用同步句柄；雷柏是 33 字节无校验、必须用 OVERLAPPED），
-但逆向方法一模一样，耗时从 2.5 小时降到 **10 分钟**。详见 [验证记录 §13](./docs/验证记录.md)。
+但逆向方法一模一样，耗时从 2.5 小时降到 **10 分钟**。详见 [历史验证记录 §13](./docs/archive/验证记录-2026-12.md)。
 
 ---
 
@@ -277,7 +278,7 @@ T88 协议和雷柏**完全没有相似之处**（32 字节 + `sum & 0xFF` 校�
 | 3 | T88 的 `0xFF60/0x61` 描述符**逐字节照抄 QMK**，但**不是 VIA 协议** | "支持 VIA 就能白嫖现成工具"的捷径被证伪 |
 | 4 | Windows 用户态**拿不到** Report Descriptor（IOCTL 全部 `ERROR_INVALID_FUNCTION`） | 必须用 `HidP_GetValueCaps` 重建，已实现 |
 
-详见 [验证记录](./docs/验证记录.md)。
+详见 [历史验证记录](./docs/archive/验证记录-2026-12.md)。
 
 ---
 

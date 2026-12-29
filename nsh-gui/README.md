@@ -59,7 +59,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   `run_set` 返回 code 1（错误提示正常），这是该能力/传输路径的失败，不代表全局写路径不可用。成功写入的 NSH UI 路径仍需按设备再区分确认。
 - **可分发打包/安装（本轮新增）**：已实现运行时资源路径解析 + 发布目录 + 便携 zip + NSIS 按用户安装器（无需管理员）；代码签名、自动更新/发布 CI 未做。最终已切换默认入口到 NSH，旧 Tauri 源码已从仓库移除。
 
-验证记录：
+历史验证记录（已归档，当前状态以 [当前验证记录](../docs/验证记录.md) 为准）：
 
 - **当前 UI 状态（2026-12-27）**：悬浮窗功能（per-pack AppView 与 CHDL overlay）尚未完成产品设计，
   `ui/App.tsx` 的 `OVERLAYS_ENABLED = false` 已从主窗口、托盘、设置页隐藏全部入口，并停止启动时自动创建 AppView；
@@ -575,7 +575,7 @@ nsh build App.tsx --release
 - 同一段 C# `Shell_NotifyIconW` 代码：
   - 在 `pwsh.exe` 进程里（Medium）→ `addOk=True, addErr=0, verOk=True`；
   - 单独编译成 `tray_cs_exe.exe` 放在 `target`（Low）→ `add=False err=5`；
-  - 把原来的 Rust `tray_probe.exe` 原样复制到 `C:\Users\32887\AppData\Local\CrossHidNshTest\`（不再带 Low 标签）→
+  - 把原来的 Rust `tray_probe.exe` 原样复制到 `%LOCALAPPDATA%\CrossHidNshTest\`（不再带 Low 标签）→
     `add=1 last=0`、`version=1`。**同一二进制，只是文件不再 Low，就成功。**
 - 把官方 NSH 的 `nsh-windows-host.exe` + 官方 tray bundle 复制到同样 Medium 路径运行：
   Focus 窗口出现，`Shell_NotifyIconGetRect` 找到 tray icon，rect = `1995,1255,2035,1295`。

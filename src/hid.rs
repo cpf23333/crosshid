@@ -339,6 +339,10 @@ pub fn probe(pack: &DevicePack) -> Probe {
     let Ok(api) = HidApi::new() else {
         return Probe::NotFound;
     };
+    probe_with_api(&api, pack)
+}
+
+fn probe_with_api(api: &HidApi, pack: &DevicePack) -> Probe {
     let host_buses: Vec<String> = pack
         .transport_here()
         .map(|w| w.buses.clone())
@@ -374,6 +378,43 @@ pub fn probe(pack: &DevicePack) -> Probe {
         Probe::NotFound
     } else {
         Probe::WrongBus { bus: other_buses }
+    }
+}
+
+/// Reusable HID enumeration cache for callers that probe several packs per
+/// refresh (the taskbar strip). Creating a fresh `HidApi` per pack repeatedly
+/// enumerates the whole HID bus and blocked the taskbar refresh.
+pub struct ProbeCache {
+    api: Option<HidApi>,
+}
+
+impl ProbeCache {
+    pub fn new() -> Self {
+        Self {
+            api: HidApi::new().ok(),
+        }
+    }
+
+    pub fn refresh(&mut self) -> bool {
+        match &mut self.api {
+            Some(api) => api.refresh_devices().is_ok(),
+            None => {
+                self.api = HidApi::new().ok();
+                self.api.is_some()
+            }
+        }
+    }
+
+    pub fn is_connected(&self, pack: &DevicePack) -> bool {
+        self.api
+            .as_ref()
+            .is_some_and(|api| matches!(probe_with_api(api, pack), Probe::Connected { .. }))
+    }
+}
+
+impl Default for ProbeCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

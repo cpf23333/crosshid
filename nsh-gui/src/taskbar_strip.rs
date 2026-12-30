@@ -6,6 +6,7 @@
 //! app-overlay window is involved. Explorer/taskbar reflow is handled by
 //! re-discovering the taskbar on every refresh.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -18,7 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::sync::atomic::AtomicUsize;
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_QUALITY,
@@ -29,6 +32,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
@@ -53,14 +57,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT,
     GWLP_HWNDPARENT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UnhookWindowsHookEx, UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx,
+    UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WindowFromPoint,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -75,6 +79,7 @@ const WATCHDOG_COOLDOWN_MS: u64 = 5_000;
 const ERROR_LOG_INTERVAL_MS: u64 = 5_000;
 const HEARTBEAT_STALE_MS: u64 = 5_000;
 const HEARTBEAT_WARN_COOLDOWN_MS: u64 = 30_000;
+const WM_APP_TASKBAR_BOOST: u32 = 0x8001;
 
 static TASKBAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -83,9 +88,15 @@ static STRIP_OWNER_ATTACHED: AtomicBool = AtomicBool::new(false);
 static STRIP_OWNER_BEFORE: AtomicIsize = AtomicIsize::new(0);
 static EXTERNAL_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static TOPMOST_GUARD_STARTED: AtomicBool = AtomicBool::new(false);
+static GUARD_EVENT: AtomicIsize = AtomicIsize::new(0);
 
 #[cfg(test)]
 static TEST_RENDER_FAILURE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static PROBE_CACHE: RefCell<Option<(crosshid::hid::ProbeCache, u64)>> =
+        const { RefCell::new(None) };
+}
 
 /// Test-only failure injection for the layered-window call. Production builds
 /// compile this to a constant false and have no test hook.
@@ -1139,11 +1150,24 @@ fn apply_test_battery_override(devices: &mut [Chip]) {
 fn apply_test_battery_override(_devices: &mut [Chip]) {}
 
 fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> DeviceSnapshot {
-    collect_devices_snapshot_with(state, cfg, |pack| {
-        matches!(
-            crosshid::hid::probe(pack),
-            crosshid::hid::Probe::Connected { .. }
-        )
+    const PROBE_REFRESH_MS: u64 = 2_000;
+    let now = now_ms();
+    PROBE_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let refresh = match &*slot {
+            None => true,
+            Some((_, last)) => now.saturating_sub(*last) >= PROBE_REFRESH_MS,
+        };
+        if refresh {
+            if let Some((cache, last)) = slot.as_mut() {
+                cache.refresh();
+                *last = now;
+            } else {
+                *slot = Some((crosshid::hid::ProbeCache::new(), now));
+            }
+        }
+        let probe = &slot.as_ref().expect("probe cache initialized").0;
+        collect_devices_snapshot_with(state, cfg, |pack| probe.is_connected(pack))
     })
 }
 
@@ -3174,6 +3198,15 @@ fn heartbeat_action(now: u64, heartbeat: u64, last_warn: u64) -> HeartbeatAction
 /// the taskbar message loop stalls; this thread only reads atomics, logs a
 /// stale heartbeat, and posts WM_TIMER in case the timer notification was lost.
 /// It never blocks on the taskbar UI mutex.
+fn wake_topmost_guard() {
+    let event = GUARD_EVENT.load(Ordering::Relaxed) as HANDLE;
+    if !event.is_null() {
+        unsafe {
+            SetEvent(event);
+        }
+    }
+}
+
 /// Independent 5ms poll of the physical left button/cursor while it is inside
 /// Shell_TrayWnd. This cannot be starved by HID probes on the taskbar thread:
 /// the moment a click begins, the guard attaches owner + repeatedly raises the
@@ -3183,11 +3216,16 @@ fn start_topmost_guard() {
     if TOPMOST_GUARD_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if !event.is_null() {
+        GUARD_EVENT.store(event as isize, Ordering::SeqCst);
+    }
     let _ = std::thread::Builder::new()
         .name("crosshid-taskbar-topmost-guard".into())
         .spawn(move || {
             loop {
                 let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+                let mut active = false;
                 if !hwnd.is_null() {
                     unsafe {
                         let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
@@ -3202,6 +3240,9 @@ fn start_topmost_guard() {
                                 && point.y < rect.bottom;
                             let left_down = GetAsyncKeyState(0x01) < 0;
                             let now = now_ms();
+                            let boost_active =
+                                now <= TOPMOST_BOOST_UNTIL_MS.load(Ordering::Relaxed);
+                            active = boost_active || (inside_taskbar && left_down);
                             if inside_taskbar && left_down {
                                 TOPMOST_BOOST_UNTIL_MS
                                     .store(now + TOPMOST_BOOST_MS, Ordering::Relaxed);
@@ -3223,7 +3264,18 @@ fn start_topmost_guard() {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                // 5ms only while a click/boost needs protection. Otherwise
+                // sleep on an auto-reset event (with a 200ms safety timeout);
+                // mouse/foreground hooks signal it immediately when needed.
+                let wait_ms: u32 = if active { 5 } else { 200 };
+                let event = GUARD_EVENT.load(Ordering::Relaxed) as HANDLE;
+                if !event.is_null() {
+                    unsafe {
+                        WaitForSingleObject(event, wait_ms);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(wait_ms as u64));
+                }
             }
         });
 }
@@ -3275,37 +3327,45 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code >= 0 {
         let message = wparam as u32;
         if message == WM_LBUTTONDOWN || message == WM_LBUTTONUP {
-            let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
             let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
             if !hwnd.is_null() {
                 unsafe {
-                    let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
-                    if !taskbar.is_null() {
-                        let mut rect = RECT::default();
-                        if GetWindowRect(taskbar, &mut rect) != 0
-                            && info.pt.x >= rect.left
-                            && info.pt.x < rect.right
-                            && info.pt.y >= rect.top
-                            && info.pt.y < rect.bottom
-                        {
-                            // Clicking the taskbar does not necessarily change
-                            // GetForegroundWindow (many shell windows are not
-                            // activatable), so the foreground WinEvent misses
-                            // this click. The low-level mouse hook fires before
-                            // Explorer handles it; arm the rapid topmost boost
-                            // from here and raise synchronously.
-                            TOPMOST_BOOST_UNTIL_MS
-                                .store(now_ms() + TOPMOST_BOOST_MS, Ordering::Relaxed);
-                            attach_strip_owner(hwnd, taskbar);
-                            SetTimer(hwnd, TIMER_ID_BOOST, TOPMOST_BOOST_INTERVAL_MS, None);
-                            raise_strip_above_taskbar(hwnd);
-                        }
-                    }
+                    // Keep the low-level hook thread latency near zero: only
+                    // arm the boost and post work to the strip thread. Calling
+                    // SetWindowLongPtr/SetWindowPos synchronously here could
+                    // stall all system mouse movement while the strip thread
+                    // is busy probing HID devices.
+                    TOPMOST_BOOST_UNTIL_MS.store(now_ms() + TOPMOST_BOOST_MS, Ordering::Relaxed);
+                    wake_topmost_guard();
+                    PostMessageW(hwnd, WM_APP_TASKBAR_BOOST, 0, 0);
                 }
             }
         }
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+fn start_mouse_hook() {
+    let _ = std::thread::Builder::new()
+        .name("crosshid-taskbar-mouse-hook".into())
+        .spawn(move || unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), module, 0);
+            if hook.is_null() {
+                let err = windows_sys::Win32::Foundation::GetLastError();
+                log_line(
+                    "WARN",
+                    &format!("taskbar mouse hook install failed: error={err}"),
+                );
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(hook);
+        });
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -3364,6 +3424,7 @@ unsafe extern "system" fn foreground_event_proc(
                 // window instead of only once, otherwise the strip still
                 // disappears for a frame and appears to flash.
                 TOPMOST_BOOST_UNTIL_MS.store(now_ms() + TOPMOST_BOOST_MS, Ordering::Relaxed);
+                wake_topmost_guard();
                 SetTimer(hwnd, TIMER_ID_BOOST, TOPMOST_BOOST_INTERVAL_MS, None);
                 // Do NOT queue the heavy refresh here: HID probes run on this
                 // same thread and can block 100s of ms, starving the 15ms boost
@@ -3383,6 +3444,17 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
+        WM_APP_TASKBAR_BOOST => {
+            unsafe {
+                let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                if !taskbar.is_null() {
+                    attach_strip_owner(hwnd, taskbar);
+                    SetTimer(hwnd, TIMER_ID_BOOST, TOPMOST_BOOST_INTERVAL_MS, None);
+                    raise_strip_above_taskbar(hwnd);
+                }
+            }
+            0
+        }
         WM_TIMER => {
             if wparam == TIMER_ID_BOOST {
                 if now_ms() <= TOPMOST_BOOST_UNTIL_MS.load(Ordering::Relaxed) {
@@ -3545,7 +3617,6 @@ pub fn start(state: Arc<crate::State>) {
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
-            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), module, 0);
             SetTimer(hwnd, TIMER_ID, 1000, None);
             refresh(&ctx);
             let mut msg: MSG = std::mem::zeroed();
@@ -3556,9 +3627,6 @@ pub fn start(state: Arc<crate::State>) {
             if !foreground_hook.is_null() {
                 UnhookWinEvent(foreground_hook);
             }
-            if !mouse_hook.is_null() {
-                UnhookWindowsHookEx(mouse_hook);
-            }
             DestroyWindow(hwnd);
             if !tip.is_null() {
                 DestroyWindow(tip);
@@ -3568,6 +3636,7 @@ pub fn start(state: Arc<crate::State>) {
             log_line("INFO", "taskbar thread exited");
         });
     start_external_watchdog();
+    start_mouse_hook();
     start_topmost_guard();
 }
 

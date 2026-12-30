@@ -37,6 +37,23 @@ const ACCENT_PRESETS: Record<string, AccentPalette> = {
   orange: { border: "#f0a04b", solid: "#8a4b0c", text: "#e6e8ec" },
   purple: { border: "#a78bfa", solid: "#5b3ea8", text: "#e6e8ec" },
 };
+const TASKBAR_NUMBER_DEFAULTS: Record<string, number> = {
+  item_gap: 6,
+  device_gap: 8,
+  row_gap: 0,
+  pad_left: 8,
+  pad_right: 8,
+  pad_top: 0,
+  pad_bottom: 0,
+  anchor_gap: 8,
+  offset_x: 0,
+  max_devices: 4,
+  per_line: 2,
+  font_pt: 9,
+  font_px: 12,
+  stale_grace_secs: 300,
+  low_battery_threshold: 20,
+};
 function luminanceOfHex(hex: string): number {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex);
   if (!m) return 0;
@@ -903,6 +920,54 @@ function App() {
     } else {
       taskbarMsg.set("请输入有效数字");
     }
+  }
+
+  function resetTaskbarNumberField(field: string) {
+    const def = TASKBAR_NUMBER_DEFAULTS[field];
+    if (def === undefined) return;
+    const next = { ...taskbarNumberDrafts() };
+    delete next[field];
+    taskbarNumberDrafts.set(next);
+    taskbarField(field, def);
+  }
+
+  function resetTaskbarSpacingDefaults() {
+    const fields = [
+      "item_gap",
+      "device_gap",
+      "row_gap",
+      "pad_left",
+      "pad_right",
+      "pad_top",
+      "pad_bottom",
+      "anchor_gap",
+    ];
+    const next = { ...taskbarNumberDrafts() };
+    for (const field of fields) delete next[field];
+    taskbarNumberDrafts.set(next);
+    const cfg = taskbarConfig();
+    if (!cfg) return;
+    const patch: Record<string, number> = {};
+    for (const field of fields) patch[field] = TASKBAR_NUMBER_DEFAULTS[field];
+    taskbarConfig.set({ ...cfg, ...patch });
+    taskbarDirty.set(true);
+    taskbarMsg.set("已恢复内容排版与间距默认值");
+  }
+
+  function taskbarNumberResetButton(field: string) {
+    const def = TASKBAR_NUMBER_DEFAULTS[field];
+    if (def === undefined) return null;
+    const current = taskbarNumberDraftValue(field).trim();
+    if (current !== "" && Number(current) === def) return null;
+    return (
+      <View
+        class="rounded-md border px-1.5 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+        style={{ borderColor: "#3a414c" }}
+        onPress={() => resetTaskbarNumberField(field)}
+      >
+        <Text class="text-xs" style={{ color: "#8b93a1" }}>↺</Text>
+      </View>
+    );
   }
 
   function applyTaskbarBgInput() {
@@ -1772,7 +1837,7 @@ function App() {
                   {taskbarHelp() === "appearance" ? (
                     <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
                       <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可输入 #RRGGBB。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。
+                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可在调色盘里选择自定义颜色。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。内容排版与间距的单位均为 px：名称与电量间距只作用于单个设备内部，且两端对齐方式不同时可能由两端布局决定；设备间距是相邻设备列之间的间距，行间距是多行之间的间距，控件外边距是条窗口内部四周的留白。与相邻项间距是条与相邻任务栏小组件（或任务栏端点）之间的外部间隙，默认 8px；设为 0 可贴合 TrafficMonitor 窗口，若仍有空隙则来自其窗口自身透明边距。垂直堆叠布局同样使用这些间距/边距。数值框旁出现 ↺ 表示当前值已偏离默认，可点击恢复该字段默认值；分组标题的「恢复默认」一次恢复全部排版/间距字段。
                       </Text>
                     </View>
                   ) : null}
@@ -1894,48 +1959,6 @@ function App() {
                     </View>
                   ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备名</Text>
-                    {[
-                      ["left", "靠左"],
-                      ["right", "靠右"],
-                    ].map(([value, label]) => (
-                      <View
-                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                        style={{
-                          borderColor: taskbarConfig().name_align === value ? accent() : "#3a414c",
-                          backgroundColor: taskbarConfig().name_align === value ? accentSolid() : "transparent",
-                        }}
-                        onPress={() => taskbarField("name_align", value)}
-                      >
-                        <Text class="text-xs" style={{ color: taskbarConfig().name_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
-                      </View>
-                    ))}
-                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>电量</Text>
-                    {[
-                      ["left", "靠左"],
-                      ["right", "靠右"],
-                    ].map(([value, label]) => (
-                      <View
-                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                        style={{
-                          borderColor: taskbarConfig().value_align === value ? accent() : "#3a414c",
-                          backgroundColor: taskbarConfig().value_align === value ? accentSolid() : "transparent",
-                        }}
-                        onPress={() => taskbarField("value_align", value)}
-                      >
-                        <Text class="text-xs" style={{ color: taskbarConfig().value_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
-                      </View>
-                    ))}
-                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>间距(px)</Text>
-                    <Input
-                      class="w-16 h-8 rounded-md px-2"
-                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={taskbarNumberDraftValue("item_gap")}
-                      onChange={(e: any) => setTaskbarNumberDraft("item_gap", e.value)}
-                      onBlur={() => commitTaskbarNumberDraft("item_gap")}
-                    />
-                  </View>
-                  <View class="flex-row flex-wrap gap-2 items-center">
                     {[
                       ["pack", "设备顺序"],
                       ["lowest", "电量低→高"],
@@ -1974,6 +1997,7 @@ function App() {
                       onChange={(e: any) => setTaskbarNumberDraft("max_devices", e.value)}
                       onBlur={() => commitTaskbarNumberDraft("max_devices")}
                     />
+                    {taskbarNumberResetButton("max_devices")}
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>
                       {taskbarConfig().orientation === "vertical" ? "每列设备数" : "每行设备数"}
                     </Text>
@@ -1984,6 +2008,7 @@ function App() {
                       onChange={(e: any) => setTaskbarNumberDraft("per_line", e.value)}
                       onBlur={() => commitTaskbarNumberDraft("per_line")}
                     />
+                    {taskbarNumberResetButton("per_line")}
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字体</Text>
                     <Input
                       class="w-44 h-8 rounded-md px-2"
@@ -2006,6 +2031,7 @@ function App() {
                       onChange={(e: any) => setTaskbarNumberDraft(taskbarFontUnit() === "px" ? "font_px" : "font_pt", e.value)}
                       onBlur={() => commitTaskbarNumberDraft(taskbarFontUnit() === "px" ? "font_px" : "font_pt")}
                     />
+                    {taskbarNumberResetButton(taskbarFontUnit() === "px" ? "font_px" : "font_pt")}
                     {["pt", "px"].map((unit) => (
                       <View
                         class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
@@ -2028,6 +2054,135 @@ function App() {
                       onChange={(e: any) => setTaskbarNumberDraft("offset_x", e.value)}
                       onBlur={() => commitTaskbarNumberDraft("offset_x")}
                     />
+                    {taskbarNumberResetButton("offset_x")}
+                  </View>
+                  <View
+                    class="rounded-md border p-3 gap-2 mt-1"
+                    style={{ borderColor: "#2a2f37", backgroundColor: "#16191e" }}
+                  >
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>内容排版与间距（px）</Text>
+                      <View
+                        class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{ borderColor: "#3a414c" }}
+                        onPress={resetTaskbarSpacingDefaults}
+                      >
+                        <Text class="text-xs" style={{ color: "#c7cdd6" }}>恢复默认</Text>
+                      </View>
+                    </View>
+                    <View class="flex-row flex-wrap gap-2 items-center">
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备名</Text>
+                      {[
+                        ["left", "靠左"],
+                        ["right", "靠右"],
+                      ].map(([value, label]) => (
+                        <View
+                          class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                          style={{
+                            borderColor: taskbarConfig().name_align === value ? accent() : "#3a414c",
+                            backgroundColor: taskbarConfig().name_align === value ? accentSolid() : "transparent",
+                          }}
+                          onPress={() => taskbarField("name_align", value)}
+                        >
+                          <Text class="text-xs" style={{ color: taskbarConfig().name_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
+                        </View>
+                      ))}
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>电量</Text>
+                      {[
+                        ["left", "靠左"],
+                        ["right", "靠右"],
+                      ].map(([value, label]) => (
+                        <View
+                          class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                          style={{
+                            borderColor: taskbarConfig().value_align === value ? accent() : "#3a414c",
+                            backgroundColor: taskbarConfig().value_align === value ? accentSolid() : "transparent",
+                          }}
+                          onPress={() => taskbarField("value_align", value)}
+                        >
+                          <Text class="text-xs" style={{ color: taskbarConfig().value_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
+                        </View>
+                      ))}
+                    </View>
+                    <View class="flex-row flex-wrap gap-3 items-center">
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>名称与电量间距（默认6）</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("item_gap")}
+                        onChange={(e: any) => setTaskbarNumberDraft("item_gap", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("item_gap")}
+                      />
+                      {taskbarNumberResetButton("item_gap")}
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备间距（默认8）</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("device_gap")}
+                        onChange={(e: any) => setTaskbarNumberDraft("device_gap", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("device_gap")}
+                      />
+                      {taskbarNumberResetButton("device_gap")}
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>行间距（默认0）</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("row_gap")}
+                        onChange={(e: any) => setTaskbarNumberDraft("row_gap", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("row_gap")}
+                      />
+                      {taskbarNumberResetButton("row_gap")}
+                    </View>
+                    <View class="flex-row flex-wrap gap-3 items-center">
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>控件外边距（左/右默认8，上/下默认0）</Text>
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>左</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("pad_left")}
+                        onChange={(e: any) => setTaskbarNumberDraft("pad_left", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("pad_left")}
+                      />
+                      {taskbarNumberResetButton("pad_left")}
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>右</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("pad_right")}
+                        onChange={(e: any) => setTaskbarNumberDraft("pad_right", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("pad_right")}
+                      />
+                      {taskbarNumberResetButton("pad_right")}
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>上</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("pad_top")}
+                        onChange={(e: any) => setTaskbarNumberDraft("pad_top", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("pad_top")}
+                      />
+                      {taskbarNumberResetButton("pad_top")}
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>下</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("pad_bottom")}
+                        onChange={(e: any) => setTaskbarNumberDraft("pad_bottom", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("pad_bottom")}
+                      />
+                      {taskbarNumberResetButton("pad_bottom")}
+                    </View>
+                    <View class="flex-row flex-wrap gap-3 items-center">
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>与相邻项间距（默认8）</Text>
+                      <Input
+                        class="w-16 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={taskbarNumberDraftValue("anchor_gap")}
+                        onChange={(e: any) => setTaskbarNumberDraft("anchor_gap", e.value)}
+                        onBlur={() => commitTaskbarNumberDraft("anchor_gap")}
+                      />
+                      {taskbarNumberResetButton("anchor_gap")}
+                    </View>
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字体快捷</Text>
@@ -2144,6 +2299,7 @@ function App() {
                       onChange={(e: any) => setTaskbarNumberDraft("stale_grace_secs", e.value)}
                       onBlur={() => commitTaskbarNumberDraft("stale_grace_secs")}
                     />
+                    {taskbarNumberResetButton("stale_grace_secs")}
                   </View>
                   <View class="flex-row items-center gap-2 mt-2">
                     <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>提醒与通知</Text>
@@ -2190,6 +2346,7 @@ function App() {
                       onChange={(e: any) => setTaskbarNumberDraft("low_battery_threshold", e.value)}
                       onBlur={() => commitTaskbarNumberDraft("low_battery_threshold")}
                     />
+                    {taskbarNumberResetButton("low_battery_threshold")}
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>10%/5% 跟催</Text>
                     {[
                       [true, "开"],

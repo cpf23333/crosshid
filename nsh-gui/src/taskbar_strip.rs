@@ -140,6 +140,8 @@ pub struct TaskbarConfig {
     pub sort: String,
     pub anchor: String,
     pub offset_x: i32,
+    /// Gap in px between the strip and its anchor reference (adjacent widget or taskbar edge).
+    pub anchor_gap: i32,
     /// Number of devices per line along the taskbar's long axis:
     /// horizontal taskbar = devices per row, vertical taskbar = devices per column.
     #[serde(default = "default_per_line")]
@@ -165,6 +167,15 @@ pub struct TaskbarConfig {
     pub value_align: String,
     /// optional extra px between the name block and the battery value
     pub item_gap: i32,
+    /// Gap in px between adjacent device columns (or columns of stacked vertical cells).
+    pub device_gap: i32,
+    /// Gap in px between rows of devices (or rows of stacked vertical cells).
+    pub row_gap: i32,
+    /// Outer padding in px around the chip content inside the strip window.
+    pub pad_left: i32,
+    pub pad_right: i32,
+    pub pad_top: i32,
+    pub pad_bottom: i32,
     /// Draw a last-known value dimmed when the device has no fresh reading.
     pub dim_sleeping: bool,
     /// Keep last-known values for this many seconds (0 = hide immediately).
@@ -212,6 +223,7 @@ impl Default for TaskbarConfig {
             sort: "pack".into(),
             anchor: "tray-left".into(),
             offset_x: 0,
+            anchor_gap: 8,
             per_line: 2,
             legacy_rows: None,
             font_pt: 9,
@@ -223,6 +235,12 @@ impl Default for TaskbarConfig {
             name_align: "left".into(),
             value_align: "left".into(),
             item_gap: 6,
+            device_gap: 8,
+            row_gap: 0,
+            pad_left: 8,
+            pad_right: 8,
+            pad_top: 0,
+            pad_bottom: 0,
             dim_sleeping: true,
             stale_grace_secs: 300,
             keep_disconnected: false,
@@ -254,6 +272,7 @@ impl TaskbarConfig {
         }
         self.max_devices = self.max_devices.clamp(1, 8);
         self.offset_x = self.offset_x.clamp(-1000, 1000);
+        self.anchor_gap = self.anchor_gap.clamp(0, 80);
         if let Some(legacy) = self.legacy_rows.take() {
             self.per_line = legacy;
         }
@@ -294,6 +313,12 @@ impl TaskbarConfig {
             self.value_align = "left".into();
         }
         self.item_gap = self.item_gap.clamp(0, 80);
+        self.device_gap = self.device_gap.clamp(0, 80);
+        self.row_gap = self.row_gap.clamp(0, 80);
+        self.pad_left = self.pad_left.clamp(0, 80);
+        self.pad_right = self.pad_right.clamp(0, 80);
+        self.pad_top = self.pad_top.clamp(0, 80);
+        self.pad_bottom = self.pad_bottom.clamp(0, 80);
         self.stale_grace_secs = self.stale_grace_secs.min(3600);
         self.low_battery_threshold = self.low_battery_threshold.clamp(5, 100);
         self.device_overrides.retain(|id, _| !id.trim().is_empty());
@@ -901,7 +926,11 @@ struct StripMetrics {
 /// calls makes the TrafficMonitor-style metrics testable without a desktop.
 fn strip_metrics(task_h: i32, rows: usize, cfg: &TaskbarConfig, dpi: i32) -> StripMetrics {
     let rows = rows.max(1);
-    let available_h = (task_h - 6).max(20);
+    let row_gap = cfg.row_gap.max(0);
+    let pad_top = cfg.pad_top.max(0);
+    let pad_bottom = cfg.pad_bottom.max(0);
+    let gaps = row_gap * (rows as i32 - 1) + pad_top + pad_bottom;
+    let available_h = (task_h - 6 - gaps).max(rows as i32).max(20);
     // TrafficMonitor uses DPI(32) for a two-line taskbar window (two 16px
     // rows at 96 DPI) and scales font points with the taskbar DPI.
     let target_h = if rows <= 2 {
@@ -913,13 +942,13 @@ fn strip_metrics(task_h: i32, rows: usize, cfg: &TaskbarConfig, dpi: i32) -> Str
     let min_h = (rows as i32 * min_row_h).min(available_h);
     let h = target_h.min(available_h).max(min_h);
     let row_h = (h / rows as i32).max(1);
-    let height = row_h * rows as i32;
+    let height = pad_top + pad_bottom + row_h * rows as i32 + row_gap * (rows as i32 - 1);
     let font_px = requested_font_px(cfg, dpi).min((row_h - 2).max(8)).max(6);
     StripMetrics {
         height,
         row_h,
         font_px,
-        item_space: dpi_scale(8, dpi),
+        item_space: cfg.device_gap.max(0),
     }
 }
 
@@ -968,16 +997,18 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
             col_widths[col] = col_widths[col].max(*width);
         }
         let mut out = Vec::with_capacity(count);
-        // TrafficMonitor's default item_space is 8 DIPs on both sides and
-        // between columns; keep that rhythm instead of extra inner padding.
-        let item_space = dpi_scale(8, screen_dpi());
+        let pad_left = cfg.pad_left.max(0);
+        let pad_right = cfg.pad_right.max(0);
+        let pad_top = cfg.pad_top.max(0);
+        let device_gap = cfg.device_gap.max(0);
+        let row_gap = cfg.row_gap.max(0);
         let mut col_x = Vec::with_capacity(per_line);
-        let mut cursor = item_space;
+        let mut cursor = pad_left;
         for col_w in &col_widths {
             col_x.push(cursor);
-            cursor += *col_w + item_space;
+            cursor += *col_w + device_gap;
         }
-        let total_width = cursor;
+        let total_width = (cursor - device_gap + pad_right).max(0);
         for row in 0..rows {
             for col in 0..per_line {
                 let i = row * per_line + col;
@@ -988,7 +1019,7 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
                 let x = col_x[col];
                 let col_w = col_widths[col];
                 c.x = x;
-                c.y = row as i32 * row_h;
+                c.y = pad_top + row as i32 * (row_h + row_gap);
                 c.w = col_w;
                 c.h = row_h;
                 if compact {
@@ -1048,9 +1079,12 @@ fn layout_chips_vertical(
         let start_font = (base_font * 9 / 10).max(10).min(base_font);
         let max_w = (taskbar_thickness - 8).max(16);
         let max_h = (taskbar_length - 8).max(20);
-        let padding = dpi_scale(2, dpi).max(1);
-        let col_gap = dpi_scale(4, dpi).max(2);
-        let row_gap = dpi_scale(2, dpi).max(1);
+        let pad_left = cfg.pad_left.max(0);
+        let pad_right = cfg.pad_right.max(0);
+        let pad_top = cfg.pad_top.max(0);
+        let pad_bottom = cfg.pad_bottom.max(0);
+        let col_gap = cfg.device_gap.max(0);
+        let row_gap = cfg.row_gap.max(0);
         let per_col = cfg.per_line.min(count).max(1);
         for font_px in (8..=start_font).rev() {
             let font = make_strip_font(&cfg.font_family, font_px, true);
@@ -1067,21 +1101,25 @@ fn layout_chips_vertical(
             let build = |rows: usize, cols: usize, col_widths: &[i32]| {
                 let mut out = Vec::with_capacity(count);
                 let mut col_x = Vec::with_capacity(cols);
-                let mut cursor = padding;
+                let mut cursor = pad_left;
                 for cw in col_widths {
                     col_x.push(cursor);
                     cursor += *cw + col_gap;
                 }
-                let width =
-                    padding * 2 + col_widths.iter().sum::<i32>() + col_gap * (cols as i32 - 1);
-                let height =
-                    padding * 2 + rows as i32 * cell_h + row_gap * (rows as i32 - 1).max(0);
+                let width = pad_left
+                    + pad_right
+                    + col_widths.iter().sum::<i32>()
+                    + col_gap * (cols as i32 - 1);
+                let height = pad_top
+                    + pad_bottom
+                    + rows as i32 * cell_h
+                    + row_gap * (rows as i32 - 1).max(0);
                 for (i, value_w) in value_widths.iter().enumerate() {
                     let col = i / rows;
                     let row = i % rows;
                     let mut c = chips[i].clone();
                     c.x = col_x[col];
-                    c.y = padding + row as i32 * (cell_h + row_gap);
+                    c.y = pad_top + row as i32 * (cell_h + row_gap);
                     c.w = col_widths[col];
                     c.h = cell_h;
                     c.stacked = true;
@@ -1100,11 +1138,14 @@ fn layout_chips_vertical(
                 let col = i / rows_wrap;
                 col_widths_wrap[col] = col_widths_wrap[col].max(*width);
             }
-            let width_wrap = padding * 2
+            let width_wrap = pad_left
+                + pad_right
                 + col_widths_wrap.iter().sum::<i32>()
                 + col_gap * (cols_wrap as i32 - 1);
-            let height_wrap =
-                padding * 2 + rows_wrap as i32 * cell_h + row_gap * (rows_wrap as i32 - 1).max(0);
+            let height_wrap = pad_top
+                + pad_bottom
+                + rows_wrap as i32 * cell_h
+                + row_gap * (rows_wrap as i32 - 1).max(0);
             if width_wrap <= max_w && height_wrap <= max_h {
                 let (out, width, height) = build(rows_wrap, cols_wrap, &col_widths_wrap);
                 ReleaseDC(std::ptr::null_mut(), dc);
@@ -1114,8 +1155,9 @@ fn layout_chips_vertical(
             // devices in a single column so the setting never hides devices.
             let rows_single = count;
             let cell_max = cell_widths.iter().copied().max().unwrap_or(icon_px);
-            let width_single = padding * 2 + cell_max;
-            let height_single = padding * 2
+            let width_single = pad_left + pad_right + cell_max;
+            let height_single = pad_top
+                + pad_bottom
                 + rows_single as i32 * cell_h
                 + row_gap * (rows_single as i32 - 1).max(0);
             if width_single <= max_w && height_single <= max_h {
@@ -2884,7 +2926,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             row_h = laid_out.first().map(|c| c.h).unwrap_or(h);
             rows = laid_out.len();
             x = tr.left + (task_w - width) / 2;
-            let gap = 8;
+            let gap = cfg.anchor_gap.max(0);
             y = match cfg.anchor.as_str() {
                 "taskbar-left" => tr.top + gap + cfg.offset_x,
                 "taskbar-right" => tr.bottom - h - gap - cfg.offset_x,
@@ -2917,11 +2959,11 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             }
             let anchor_x = |width: i32, anchor: &str, offset_x: i32| -> i32 {
                 match anchor {
-                    "taskbar-left" => tr.left + 8 + offset_x,
-                    "taskbar-right" => tr.right - width - 8 - offset_x,
+                    "taskbar-left" => tr.left + cfg.anchor_gap.max(0) + offset_x,
+                    "taskbar-right" => tr.right - width - cfg.anchor_gap.max(0) - offset_x,
                     _ => {
                         let limit = left_limit(taskbar, own_hwnd, tip_hwnd, &tr, tray_left);
-                        limit - width - 8 - offset_x
+                        limit - width - cfg.anchor_gap.max(0) - offset_x
                     }
                 }
             };
@@ -4744,9 +4786,9 @@ mod tests {
         let cfg = TaskbarConfig::default();
         let cases = [
             (96, 48, 32, 16, 12, 8),
-            (120, 60, 40, 20, 15, 10),
-            (144, 72, 48, 24, 18, 12),
-            (192, 96, 64, 32, 24, 16),
+            (120, 60, 40, 20, 15, 8),
+            (144, 72, 48, 24, 18, 8),
+            (192, 96, 64, 32, 24, 8),
         ];
         for (dpi, task_h, height, row_h, font_px, item_space) in cases {
             assert_eq!(
@@ -5232,6 +5274,41 @@ unit = "charge"
         assert!(wide_width > width);
         assert!(wide[2].x > wide[0].x);
         assert_eq!(wide[2].y, wide[0].y);
+    }
+
+    #[test]
+    fn configurable_gaps_and_padding_affect_horizontal_and_vertical_layouts() {
+        let chips = sample_chips();
+        let cfg = TaskbarConfig {
+            device_gap: 20,
+            row_gap: 4,
+            pad_left: 5,
+            pad_right: 7,
+            pad_top: 3,
+            pad_bottom: 2,
+            ..Default::default()
+        };
+        let (out, width) = layout_chips(&chips, &cfg, 12, 16);
+        assert_eq!(out[0].x, 5);
+        assert_eq!(out[0].y, 3);
+        assert_eq!(out[1].x, out[0].x + out[0].w + 20);
+        assert_eq!(out[1].y, 3);
+        assert_eq!(out[2].y, 3 + 16 + 4);
+        assert_eq!(width, out[1].x + out[1].w + 7);
+        let metrics = strip_metrics(96, 2, &cfg, 96);
+        assert_eq!(metrics.height, 3 + 2 + metrics.row_h * 2 + 4);
+
+        let vcfg = TaskbarConfig {
+            per_line: 4,
+            ..cfg.clone()
+        };
+        let (vout, vwidth, vheight, _) = layout_chips_vertical(&chips, &vcfg, 120, 800, 96);
+        assert_eq!(vout.len(), 3);
+        assert_eq!(vout[0].x, 5);
+        assert_eq!(vout[0].y, 3);
+        assert_eq!(vout[1].y, vout[0].y + vout[0].h + 4);
+        assert_eq!(vwidth, 5 + vout[0].w + 7);
+        assert_eq!(vheight, 3 + 2 + vout[0].h * 3 + 4 * 2);
     }
 
     #[test]

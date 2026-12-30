@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     读取仓库根目录 devices.lock：
-      * 未指定 -DevicesSrc 时，把 pin 的公开设备库 commit 取到 target\ci-devices-src；
+      * 未指定 -DevicesSrc 时，把 pin 的公开设备库 commit 取到系统临时目录
+        （如 %TEMP%\crosshid-ci-devices-src），不放在 Cargo 的 target/ 下，避免被 rust-cache 连工作树一起缓存恢复；
       * 校验工作区干净且 HEAD 等于 lock 的 commit；
       * 用 crosshid build --with-fixtures 构建到临时数据目录；
       * 校验生成的 devices.lock，并对每个包的**全部** pcap 一起跑 verify/replay。
@@ -68,7 +69,11 @@ foreach ($line in ($raw -split "`r?`n")) {
 if ($replay.Count -eq 0) { throw 'devices.lock 没有 [replay."<pack>"] 条目' }
 
 if (-not $DevicesSrc) {
-    $DevicesSrc = Join-Path $root 'target\ci-devices-src'
+    # Keep this checkout outside the Cargo target directory: rust-cache caches
+    # target/ and restoring a cached .git working tree can leave untracked build
+    # artifacts inside it, failing the clean-worktree gate below.
+    $tempParent = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+    $DevicesSrc = Join-Path $tempParent 'crosshid-ci-devices-src'
     if (-not (Test-Path -LiteralPath (Join-Path $DevicesSrc '.git'))) {
         if (Test-Path -LiteralPath $DevicesSrc) {
             throw "缓存目录 $DevicesSrc 已存在但不是 git 仓库；请移除它后重试"

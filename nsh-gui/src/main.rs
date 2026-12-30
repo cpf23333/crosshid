@@ -168,6 +168,11 @@ struct PackInfo {
     trusted: bool,
     trust_mode: String,
     readable: bool,
+    writable: bool,
+    operable: bool,
+    battery: bool,
+    charging_status: bool,
+    capability_names: Vec<String>,
     notes: String,
     has_ui: bool,
     ui_mode: String,
@@ -271,6 +276,34 @@ fn pack_list(state: &State) -> Vec<PackInfo> {
             let id = p.pack.pack.id.clone();
             let source = pack_manager::source_for(&id);
             let trust = pack_manager::trust_state(&id, std::path::Path::new(&p.dir), &source);
+            let caps = &p.pack.capabilities;
+            let writable = caps
+                .values()
+                .any(|c| matches!(c.kind.as_str(), "write" | "read_write" | "table"));
+            let operable = caps.values().any(|c| c.kind == "action");
+            let unit_is = |unit: &str| {
+                caps.values().any(|c| {
+                    c.kind == "listen"
+                        && c.field.as_ref().and_then(|f| f.unit.as_deref()) == Some(unit)
+                })
+            };
+            let battery = unit_is("%");
+            let charging_status = unit_is("charge");
+            let mut capability_names: Vec<String> = Vec::new();
+            for (key, cap) in caps {
+                let name = cap
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(key);
+                if !capability_names
+                    .iter()
+                    .any(|existing| existing.as_str() == name)
+                {
+                    capability_names.push(name.to_string());
+                }
+            }
             PackInfo {
                 id,
                 name: p.pack.pack.name.clone(),
@@ -288,6 +321,11 @@ fn pack_list(state: &State) -> Vec<PackInfo> {
                 trusted: trust.trusted,
                 trust_mode: trust.mode,
                 readable: p.pack.device.readable,
+                writable,
+                operable,
+                battery,
+                charging_status,
+                capability_names,
                 notes: p.pack.device.notes.clone().unwrap_or_default(),
                 has_ui: std::path::Path::new(&p.dir)
                     .join("ui")
@@ -1631,7 +1669,10 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
                     .collect::<Vec<_>>();
                 menus.push(serde_json::json!({
                     "id": loaded.pack.pack.id,
-                    "name": loaded.pack.pack.name,
+                    "name": taskbar_strip::display_name(
+                        &loaded.pack.pack.id,
+                        &loaded.pack.pack.name
+                    ),
                     "nodes": nodes,
                 }));
             }
@@ -1669,7 +1710,15 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
                             .as_ref()
                             .and_then(|f| f.unit.clone())
                             .unwrap_or_default();
-                        tooltip.push_str(&format!(" · {} {}{}", loaded.pack.pack.name, v, unit));
+                        tooltip.push_str(&format!(
+                            " · {} {}{}",
+                            taskbar_strip::display_name(
+                                &loaded.pack.pack.id,
+                                &loaded.pack.pack.name
+                            ),
+                            v,
+                            unit
+                        ));
                     }
                 }
             }
@@ -1954,7 +2003,10 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             };
             call.resolve(serde_json::json!({
                 "packId": loaded.pack.pack.id,
-                "name": loaded.pack.pack.name,
+                "name": taskbar_strip::display_name(
+                    &loaded.pack.pack.id,
+                    &loaded.pack.pack.name
+                ),
                 "vendor": loaded.pack.device.vendor,
                 "model": loaded.pack.device.model,
                 "readable": loaded.pack.device.readable,
@@ -2135,7 +2187,12 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
                 let packs = s.packs.lock().unwrap();
                 packs
                     .iter()
-                    .map(|l| (l.pack.pack.id.clone(), l.pack.pack.name.clone()))
+                    .map(|l| {
+                        (
+                            l.pack.pack.id.clone(),
+                            taskbar_strip::display_name(&l.pack.pack.id, &l.pack.pack.name),
+                        )
+                    })
                     .collect()
             };
             let mut windows = Vec::new();

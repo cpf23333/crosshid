@@ -470,6 +470,18 @@ pub fn taskbar_orientation() -> &'static str {
     }
 }
 
+/// Global per-device alias, stored with other device overrides in taskbar.toml.
+/// Empty/whitespace falls back to the device pack's declared name.
+pub fn display_name(pack_id: &str, fallback: &str) -> String {
+    load_config()
+        .device_overrides
+        .get(pack_id)
+        .map(|o| o.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 #[derive(Clone)]
 struct Chip {
     pack: String,
@@ -1964,6 +1976,10 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     let colorkey_text = transparent && style == "text" && font_render != "dwrite" && !has_stacked;
     if !colorkey_text && (style == "icon" || style == "compact" || has_stacked) {
         let icon_px = (font_px + 4).clamp(14, 20);
+        // Built-in glyphs have a slightly high optical center against the
+        // text line (most visible with lowercase Latin names); nudge only
+        // the built-in pack-independent icons, leaving user/pack images as-is.
+        let builtin_optical_dy = dpi_scale(1, screen_dpi());
         for chip in &chips {
             let icon_fg = if chip.stale { dim_fg } else { fg };
             let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
@@ -1972,7 +1988,13 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             let iy = if chip.stacked {
                 chip.y + 1
             } else {
-                chip.y + (chip.h - icon_px) / 2
+                chip.y
+                    + (chip.h - icon_px) / 2
+                    + if matches!(&chip.icon, IconSource::Builtin(_)) {
+                        builtin_optical_dy
+                    } else {
+                        0
+                    }
             };
             for yy in 0..icon_px {
                 for xx in 0..icon_px {

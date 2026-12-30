@@ -957,6 +957,7 @@ function App() {
         taskbarDirty.set(false);
         taskbarMsg.set("任务栏设置已保存");
         await refreshIconPreviews();
+        void refreshTray();
       }
     } catch (e: any) {
       if (seq === taskbarSaveSeq) taskbarMsg.set("保存失败: " + (e.message || e));
@@ -1101,6 +1102,24 @@ function App() {
     const dev = iconEditorDevice();
     if (dev?.packIcon) return "__pack_icon";
     return String(dev?.deviceType || "");
+  }
+
+  function deviceFeatureTags(dev: any) {
+    const tags: string[] = [];
+    if (!dev) return tags;
+    tags.push(dev.readable ? "可回读" : "只写");
+    if (dev.writable) tags.push("可配置");
+    if (dev.operable) tags.push("可操作");
+    if (dev.battery) tags.push("电量");
+    if (dev.chargingStatus) tags.push("充电状态");
+    if (dev.hasUi) tags.push("自定义界面");
+    return tags;
+  }
+
+  function deviceDisplayName(dev: any, fallback?: string) {
+    const id = String(dev?.id || "");
+    const custom = String(taskbarConfig()?.device_overrides?.[id]?.name || "").trim();
+    return custom || String(fallback ?? dev?.name ?? id);
   }
 
   function setIconOverride(packId: string, patch: any) {
@@ -1485,7 +1504,7 @@ function App() {
                     class="flex-1 gap-1 cursor-pointer hover:brightness-110 active:brightness-90"
                     onPress={() => selectPack(p.id)}
                   >
-                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>{p.name}</Text>
+                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>{deviceDisplayName(p)}</Text>
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>
                       {p.vendor} {p.model} · {p.supportedHere ? (p.readable ? "可回读" : "只写 · 显示上次设置") : "当前系统不支持"}
                     </Text>
@@ -2604,7 +2623,7 @@ function App() {
         ) : selectedPack() ? (
           <View class="flex-1 gap-2">
             <View class="gap-1">
-              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>{selectedPack().name}</Text>
+              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>{deviceDisplayName(selectedPack())}</Text>
               <Text class="text-xs" style={{ color: "#8b93a1" }}>
                 {selectedPack().readable ? "可回读：显示实时值" : "只写设备：显示上次设置值"}
               </Text>
@@ -2713,9 +2732,16 @@ function App() {
             style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}
           >
             <View class="flex-row items-center justify-between">
-              <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>
-                任务栏设备设置 · {iconEditorDevice() ? iconEditorDevice().name : iconEditorPack()}
-              </Text>
+              <View class="gap-1">
+                <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>
+                  设备显示与提醒 · {iconEditorDevice() ? deviceDisplayName(iconEditorDevice()) : iconEditorPack()}
+                </Text>
+                {iconEditorDevice() ? (
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    {iconEditorDevice().vendor} {iconEditorDevice().model}
+                  </Text>
+                ) : null}
+              </View>
               <View
                 class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                 style={{ borderColor: "#3a414c" }}
@@ -2726,6 +2752,45 @@ function App() {
             </View>
             {iconEditorDevice() ? (
               <View class="gap-2">
+                <View class="rounded-md border p-2 gap-2" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                  <View class="flex-row flex-wrap gap-1 items-center">
+                    {deviceFeatureTags(iconEditorDevice()).map((tag: string) => (
+                      <View
+                        class="rounded-md border px-2 py-0.5"
+                        style={{ backgroundColor: "#1b1e24", borderColor: "#3a414c" }}
+                      >
+                        <Text class="text-xs" style={{ color: "#c7cdd6" }}>{tag}</Text>
+                      </View>
+                    ))}
+                  </View>
+                  {(iconEditorDevice().capabilityNames || []).length > 0 ? (
+                    <View class="flex-row flex-wrap gap-1 items-center">
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>支持功能</Text>
+                      {(iconEditorDevice().capabilityNames || []).map((name: string) => (
+                        <View
+                          class="rounded-md border px-2 py-0.5"
+                          style={{ backgroundColor: "#22262e", borderColor: "#3a414c" }}
+                        >
+                          <Text class="text-xs" style={{ color: "#c7cdd6" }}>{name}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+                  <View class="gap-1">
+                    <View class="flex-row flex-wrap gap-2 items-center">
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备名称</Text>
+                      <Input
+                        class="w-64 h-8 rounded-md px-2"
+                        style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                        value={String(deviceOverrideFor(iconEditorPack()).name || "")}
+                        onChange={(e: any) => setDeviceOverride(iconEditorPack(), { name: e.value })}
+                      />
+                    </View>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      全局别名（自动保存）：设备列表、主界面、托盘、任务栏和通知统一使用；留空使用设备包名称（最多 40 字）
+                    </Text>
+                  </View>
+                </View>
                 <View class="flex-row flex-wrap gap-2 items-center">
                   {[
                     ["mouse", "鼠标"],
@@ -2824,16 +2889,6 @@ function App() {
                 ) : null}
                 <View class="rounded-lg border p-2 gap-2" style={{ borderColor: "#2a2f37" }}>
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏显示与提醒（自动保存）</Text>
-                  <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>名称</Text>
-                    <Input
-                      class="w-64 h-8 rounded-md px-2"
-                      style={{ backgroundColor: "#14161a", color: "#e6e8ec" }}
-                      value={String(deviceOverrideFor(iconEditorPack()).name || "")}
-                      onChange={(e: any) => setDeviceOverride(iconEditorPack(), { name: e.value })}
-                    />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>留空使用设备包名称（最多 40 字）</Text>
-                  </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
                     {[
                       [false, "任务栏显示"],

@@ -187,6 +187,8 @@ function App() {
   const taskbarBgInput = signal("");
   const taskbarDirty = signal(false);
   const taskbarSaving = signal(false);
+  const taskbarHelp = signal("");
+  const toggleTaskbarHelp = (key: string) => taskbarHelp.set(taskbarHelp() === key ? "" : key);
   const unsavedPrompt = signal(false);
   const fontPickerOpen = signal(false);
   const fontQuery = signal("");
@@ -1619,20 +1621,58 @@ function App() {
               </Text>
               {themeMsg() ? <Text class="text-xs" style={{ color: "#8b93a1" }}>{themeMsg()}</Text> : null}
             </View>
-            <View class="rounded-lg border p-3 gap-2 mt-4" style={{ borderColor: "#2a2f37" }}>
-              <Text class="text-xs" style={{ color: "#8b93a1" }}>任务栏电量条（Windows）</Text>
-              <Text class="text-xs" style={{ color: "#8b93a1" }}>修改后点击「保存任务栏设置」，约 1 秒内生效。</Text>
+            <View class="rounded-lg border p-4 gap-3 mt-4" style={{ borderColor: "#2a2f37" }}>
+              <View class="flex-row items-center justify-between gap-3">
+                <View class="gap-1 flex-1">
+                  <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>任务栏电量条（Windows）</Text>
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    {taskbarConfig()?.enabled
+                      ? "修改后点击底部「保存任务栏设置」，约 1 秒内生效。"
+                      : "当前已关闭；下方设置仍可调整，开启并保存后生效。"}
+                  </Text>
+                </View>
+                <View
+                  class="rounded-md border px-3 py-2 cursor-pointer hover:brightness-110 active:brightness-90 flex-row items-center gap-2"
+                  style={{
+                    borderColor: taskbarConfig()?.enabled ? accent() : "#3a414c",
+                    backgroundColor: taskbarConfig()?.enabled ? accentSolid() : "#14161a",
+                  }}
+                  onPress={() => taskbarField("enabled", !taskbarConfig()?.enabled)}
+                >
+                  <Text class="text-xs font-semibold" style={{ color: taskbarConfig()?.enabled ? "#e6e8ec" : "#c7cdd6" }}>启用任务栏电量条</Text>
+                  <View
+                    class="rounded-md px-2 py-0.5"
+                    style={{ backgroundColor: taskbarConfig()?.enabled ? "rgba(0,0,0,0.25)" : "#2a2f37" }}
+                  >
+                    <Text class="text-xs font-semibold" style={{ color: taskbarConfig()?.enabled ? "#e6e8ec" : "#8b93a1" }}>
+                      {taskbarConfig()?.enabled ? "开" : "关"}
+                    </Text>
+                  </View>
+                </View>
+              </View>
               {taskbarConfig() ? (
-                <View class="gap-2">
-                  <View class="flex-row flex-wrap gap-2 items-center">
+                <View class="gap-2" style={{ opacity: taskbarConfig().enabled ? 1 : 0.55 }}>
+                  <View class="flex-row items-center gap-2 mt-1">
+                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>显示与布局</Text>
                     <View
-                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: "#3a414c" }}
-                      onPress={() => taskbarField("enabled", !taskbarConfig().enabled)}
+                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: taskbarHelp() === "appearance" ? accent() : "#3a414c" }}
+                      onPress={() => toggleTaskbarHelp("appearance")}
                     >
-                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>启用：{taskbarConfig().enabled ? "开" : "关"}</Text>
+                      <Text class="text-xs" style={{ color: taskbarHelp() === "appearance" ? accentText() : "#8b93a1" }}>
+                        {taskbarHelp() === "appearance" ? "收起" : "?"}
+                      </Text>
                     </View>
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>显示形式</Text>
+                  </View>
+                  {taskbarHelp() === "appearance" ? (
+                    <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可输入 #RRGGBB。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。
+                      </Text>
+                    </View>
+                  ) : null}
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>显示形式</Text>
                     {[
                       ["text", "纯文字"],
                       ["icon", "图标 + 名称 + 电量"],
@@ -1651,7 +1691,7 @@ function App() {
                     ))}
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>背景</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>背景</Text>
                     {[
                       ["auto", "自动"],
                       ["none", "无背景"],
@@ -1686,7 +1726,7 @@ function App() {
                     </View>
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>设备名</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备名</Text>
                     {[
                       ["left", "靠左"],
                       ["right", "靠右"],
@@ -1702,7 +1742,7 @@ function App() {
                         <Text class="text-xs" style={{ color: taskbarConfig().name_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>电量</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>电量</Text>
                     {[
                       ["left", "靠左"],
                       ["right", "靠右"],
@@ -1718,7 +1758,7 @@ function App() {
                         <Text class="text-xs" style={{ color: taskbarConfig().value_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>间距(px)</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>间距(px)</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
@@ -1757,14 +1797,14 @@ function App() {
                     ))}
                   </View>
                   <View class="flex-row flex-wrap gap-3 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>最多设备</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>最多设备</Text>
                     <Input
                       class="w-20 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().max_devices)}
                       onChange={(e: any) => taskbarNumberField("max_devices", e.value)}
                     />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>
                       {taskbarConfig().orientation === "vertical" ? "每列设备数" : "每行设备数"}
                     </Text>
                     <Input
@@ -1773,7 +1813,7 @@ function App() {
                       value={String(taskbarConfig().per_line ?? 2)}
                       onChange={(e: any) => taskbarNumberField("per_line", e.value)}
                     />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字体</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字体</Text>
                     <Input
                       class="w-44 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
@@ -1787,7 +1827,7 @@ function App() {
                     >
                       <Text class="text-xs" style={{ color: "#c7cdd6" }}>选择字体…</Text>
                     </View>
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字号</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字号</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
@@ -1806,7 +1846,7 @@ function App() {
                         <Text class="text-xs" style={{ color: taskbarFontUnit() === unit ? "#e6e8ec" : "#c7cdd6" }}>{unit}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>
                       {taskbarConfig().orientation === "vertical" ? "垂直偏移(px)" : "水平偏移(px)"}
                     </Text>
                     <Input
@@ -1817,7 +1857,16 @@ function App() {
                     />
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>字体快捷</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字体快捷</Text>
+                    <View
+                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: taskbarHelp() === "font" ? accent() : "#3a414c" }}
+                      onPress={() => toggleTaskbarHelp("font")}
+                    >
+                      <Text class="text-xs" style={{ color: taskbarHelp() === "font" ? accentText() : "#8b93a1" }}>
+                        {taskbarHelp() === "font" ? "收起" : "?"}
+                      </Text>
+                    </View>
                     {[
                       ["Microsoft YaHei", "微软雅黑"],
                       ["Microsoft YaHei UI", "微软雅黑 UI"],
@@ -1834,12 +1883,16 @@ function App() {
                         <Text class="text-xs" style={{ color: taskbarConfig().font_family === font ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      可填系统已安装的字体名；pt 按 DPI 换算（9pt≈96 DPI 下 12px），px 为固定像素（6–32px）。
-                    </Text>
                   </View>
+                  {taskbarHelp() === "font" ? (
+                    <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                        可填系统已安装的字体名；pt 按 DPI 换算（9pt≈96 DPI 下 12px），px 为固定像素（6–32px）。文字渲染的 DirectWrite 实验路径失败会自动回退 GDI；修改后需点击底部「保存任务栏设置」生效。
+                      </Text>
+                    </View>
+                  ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>文字渲染</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>文字渲染</Text>
                     {[
                       ["gdi", "GDI（默认）"],
                       ["dwrite", "DirectWrite 实验"],
@@ -1855,12 +1908,28 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().font_render || "gdi") === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      DirectWrite 实验路径失败会自动回退 GDI；需点保存任务栏设置生效。
-                    </Text>
                   </View>
+                  <View class="flex-row items-center gap-2 mt-2">
+                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>休眠、断连与保留</Text>
+                    <View
+                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: taskbarHelp() === "stale" ? accent() : "#3a414c" }}
+                      onPress={() => toggleTaskbarHelp("stale")}
+                    >
+                      <Text class="text-xs" style={{ color: taskbarHelp() === "stale" ? accentText() : "#8b93a1" }}>
+                        {taskbarHelp() === "stale" ? "收起" : "?"}
+                      </Text>
+                    </View>
+                  </View>
+                  {taskbarHelp() === "stale" ? (
+                    <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                        保留时间 0 表示立即隐藏，默认 300 秒，最长 3600 秒。默认仅对仍连接但暂无新读数的设备保留上次电量；已断开的设备需单独开启「保留到宽限结束」。悬浮提示会显示上次读数距今多久。
+                      </Text>
+                    </View>
+                  ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>休眠/无新读数</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>休眠/无新读数</Text>
                     {[
                       [true, "保留上次电量并变淡"],
                       [false, "保留但正常亮度"],
@@ -1876,7 +1945,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().dim_sleeping ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>已断开</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>已断开</Text>
                     {[
                       [false, "不保留"],
                       [true, "保留到宽限结束"],
@@ -1892,19 +1961,35 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().keep_disconnected ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>保留(秒)</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>保留(秒)</Text>
                     <Input
                       class="w-20 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().stale_grace_secs ?? 300)}
                       onChange={(e: any) => taskbarNumberField("stale_grace_secs", e.value)}
                     />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      0=立即隐藏，默认 300 秒（最长 3600）；默认仅对仍连接但暂无新读数的设备保留，已断开需单独开启保留；悬浮显示上次读数距今多久。
-                    </Text>
                   </View>
+                  <View class="flex-row items-center gap-2 mt-2">
+                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>提醒与通知</Text>
+                    <View
+                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: taskbarHelp() === "alerts" ? accent() : "#3a414c" }}
+                      onPress={() => toggleTaskbarHelp("alerts")}
+                    >
+                      <Text class="text-xs" style={{ color: taskbarHelp() === "alerts" ? accentText() : "#8b93a1" }}>
+                        {taskbarHelp() === "alerts" ? "收起" : "?"}
+                      </Text>
+                    </View>
+                  </View>
+                  {taskbarHelp() === "alerts" ? (
+                    <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                        低电量提醒只在新鲜的 0–100% 读数上触发；一次放电提醒一次，电量比阈值高 10% 以上或重新充电后重新武装。满电通知需要先看到充电中低于 100%，每次充电只触发一次。事件写入 taskbar.log；声音默认关闭。全屏静默会在 Windows 报告全屏、忙碌、演示或锁屏时暂存事件，恢复后补记日志并响一次。系统通知默认关闭，开启后使用托盘气泡。
+                      </Text>
+                    </View>
+                  ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>低电量提醒</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>低电量提醒</Text>
                     {[
                       [true, "开启"],
                       [false, "关闭"],
@@ -1920,14 +2005,14 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_alert ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>阈值(5–100%)</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>阈值(5–100%)</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
                       value={String(taskbarConfig().low_battery_threshold ?? 20)}
                       onChange={(e: any) => taskbarNumberField("low_battery_threshold", e.value)}
                     />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>10%/5% 跟催</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>10%/5% 跟催</Text>
                     {[
                       [true, "开"],
                       [false, "关"],
@@ -1943,7 +2028,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_followups ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>声音</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>声音</Text>
                     {[
                       [true, "开"],
                       [false, "关"],
@@ -1959,7 +2044,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_sound ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>满电通知</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>满电通知</Text>
                     {[
                       [true, "开"],
                       [false, "关"],
@@ -1975,7 +2060,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().full_charge_alert ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>全屏静默</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>全屏静默</Text>
                     {[
                       [true, "开"],
                       [false, "关"],
@@ -1991,7 +2076,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().quiet_fullscreen ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>全屏游戏隐藏控件</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>全屏游戏隐藏控件</Text>
                     {[
                       [true, "开"],
                       [false, "关"],
@@ -2007,7 +2092,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().hide_in_fullscreen ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>系统通知</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>系统通知</Text>
                     {[
                       [true, "开（托盘气泡）"],
                       [false, "关"],
@@ -2023,12 +2108,28 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().toast_notifications ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      仅新鲜 0–100% 读数触发；一次放电一次，比阈值高 10 以上或充电后重新武装；满电通知需先看到充电中低于 100%，每次充电只一次；触发写 taskbar.log，声音默认关。全屏静默：Windows 报告全屏/忙碌/演示/锁屏时暂存事件，恢复后补记日志并响一次。系统通知默认关（托盘气泡，需本地确认实际弹出）。
-                    </Text>
                   </View>
+                  <View class="flex-row items-center gap-2 mt-2">
+                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>历史与使用提示</Text>
+                    <View
+                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: taskbarHelp() === "history" ? accent() : "#3a414c" }}
+                      onPress={() => toggleTaskbarHelp("history")}
+                    >
+                      <Text class="text-xs" style={{ color: taskbarHelp() === "history" ? accentText() : "#8b93a1" }}>
+                        {taskbarHelp() === "history" ? "收起" : "?"}
+                      </Text>
+                    </View>
+                  </View>
+                  {taskbarHelp() === "history" ? (
+                    <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
+                      <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                        历史写入 battery-history.json：每设备最多 30 分钟一个点（充电切换可 60 秒），保留 30 天且不超过 2MB；仅在至少 4 点、跨度至少 2 小时、电量下降至少 3 个百分点时给出保守预计续航，不提供图表或插值。设备图标在左侧设备卡片的「图标…」中按设备单独配置；优先显示当前读数，无新读数时在保留时间内显示上次电量。悬浮显示详情，双击设备打开主窗口并选中。
+                      </Text>
+                    </View>
+                  ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>历史/预计续航</Text>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>历史/预计续航</Text>
                     {[
                       [true, "记录（本地）"],
                       [false, "关闭"],
@@ -2044,17 +2145,17 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().history_enabled ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                      写 battery-history.json：每设备最多 30 分钟一个点（充电切换可 60 秒），保留 30 天/≤2MB；hover 在 ≥4 点、≥2h、下降≥3pp 时给保守预计，无图表/插值。
-                    </Text>
                   </View>
-                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                    设备图标：在左侧设备卡片的「图标…」中按设备单独配置；优先显示当前读数，无新读数时在保留时间内显示上次电量。
-                  </Text>
-                  <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                    悬浮显示详情，双击设备打开主窗口并选中。
-                  </Text>
-                  <View class="flex-row items-center gap-2">
+                  <View
+                    class="flex-row flex-wrap items-center gap-2 pt-3 border-t"
+                    style={{
+                      position: "sticky",
+                      bottom: 0,
+                      zIndex: 10,
+                      backgroundColor: "#1b1e24",
+                      borderColor: "#2a2f37",
+                    }}
+                  >
                     <View
                       class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                       style={{

@@ -15,7 +15,7 @@
 
 ### 后续功能候选（未排期）
 
-- [ ] **多显示器 / 副任务栏**：当前只支持主任务栏 `Shell_TrayWnd`，未支持 `Shell_SecondaryTrayWnd`；后续需要每显示器独立方向、锚点、偏移、间距和显示状态。
+- [ ] **多显示器同时显示 / 每显示器独立配置**：已支持在设置中选择主任务栏或某个副任务栏（`Shell_SecondaryTrayWnd`）并实测切换不同 DPI；仍需实现同时在多个任务栏显示、每显示器独立锚点/偏移/间距/显示状态，以及副任务栏上 tooltip/点击置顶/全屏/Explorer 重建的完整实机验收。
 - [ ] **自由拖动 / 每显示器位置记忆 / 托盘回退**：当前只有 anchor/offset 与空间不足时的 compact 缩窄；无拖动、多屏记忆或托盘图标回退。
 - [ ] **历史图表 / hover 卡片 UI**：数据层已有 `chart_points`（24h/7d/30d）、`forecast_points` 和报告摘要，但还没有图表、hover 卡片。
 - [ ] **其余样式与相同类型区分**：Classic/Pixel 风格、Bar/Ring/Tray、两个同类设备自动取 3 字母 caption。

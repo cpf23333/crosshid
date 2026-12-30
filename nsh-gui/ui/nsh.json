@@ -54,6 +54,7 @@
       "theme.get",
       "theme.save",
       "taskbar.get",
+      "taskbar.monitors",
       "taskbar.save",
       "taskbar.takeSelect",
       "taskbar.pickIcon",

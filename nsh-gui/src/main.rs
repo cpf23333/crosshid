@@ -2391,6 +2391,11 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             }
             call.resolve(value);
         });
+        channel.handle("taskbar.monitors", move |call| {
+            call.resolve(serde_json::json!({
+                "monitors": taskbar_strip::list_taskbar_monitors(),
+            }));
+        });
     }
     {
         channel.handle("taskbar.save", move |call| {
@@ -2400,7 +2405,14 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             match serde_json::from_value::<taskbar_strip::TaskbarConfig>(value) {
                 Ok(config) => match taskbar_strip::save_config(&config) {
                     Ok(saved) => {
-                        call.resolve(serde_json::to_value(saved).unwrap_or_default());
+                        let mut value = serde_json::to_value(saved).unwrap_or_default();
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert(
+                                "orientation".into(),
+                                serde_json::json!(taskbar_strip::taskbar_orientation()),
+                            );
+                        }
+                        call.resolve(value);
                     }
                     Err(e) => call.reject(e),
                 },

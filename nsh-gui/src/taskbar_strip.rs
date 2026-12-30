@@ -24,12 +24,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_QUALITY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_QUALITY,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, GdiFlush,
     GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel, GetTextExtentPoint32W, HDC, HFONT,
-    InvalidateRect, LOGFONTW, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
+    InvalidateRect, LOGFONTW, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
+    MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
+    TEXTMETRICW,
 };
+use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
@@ -57,14 +59,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT,
     GWLP_HWNDPARENT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx,
-    UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WindowFromPoint,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, PW_RENDERFULLCONTENT, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UnhookWindowsHookEx, UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -83,6 +85,7 @@ const WM_APP_TASKBAR_BOOST: u32 = 0x8001;
 
 static TASKBAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static TOPMOST_BOOST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static STRIP_OWNER_ATTACHED: AtomicBool = AtomicBool::new(false);
 static STRIP_OWNER_BEFORE: AtomicIsize = AtomicIsize::new(0);
@@ -139,6 +142,8 @@ pub struct TaskbarConfig {
     pub max_devices: usize,
     pub sort: String,
     pub anchor: String,
+    /// Selected taskbar monitor: "primary" (default) or a secondary monitor device name (`\\.\DISPLAYn`).
+    pub monitor: String,
     pub offset_x: i32,
     /// Gap in px between the strip and its anchor reference (adjacent widget or taskbar edge).
     pub anchor_gap: i32,
@@ -222,6 +227,7 @@ impl Default for TaskbarConfig {
             max_devices: 4,
             sort: "pack".into(),
             anchor: "tray-left".into(),
+            monitor: "primary".into(),
             offset_x: 0,
             anchor_gap: 8,
             per_line: 2,
@@ -270,6 +276,12 @@ impl TaskbarConfig {
         if !["tray-left", "taskbar-left", "taskbar-right"].contains(&self.anchor.as_str()) {
             self.anchor = "tray-left".into();
         }
+        let monitor = self.monitor.trim();
+        self.monitor = if monitor.is_empty() || monitor.eq_ignore_ascii_case("primary") {
+            "primary".into()
+        } else {
+            monitor.chars().take(80).collect()
+        };
         self.max_devices = self.max_devices.clamp(1, 8);
         self.offset_x = self.offset_x.clamp(-1000, 1000);
         self.anchor_gap = self.anchor_gap.clamp(0, 80);
@@ -476,10 +488,151 @@ pub fn take_pending_select() -> Option<String> {
     pending_select().lock().ok().and_then(|mut p| p.take())
 }
 
-/// Current primary taskbar orientation, for UI labels such as per-line count.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskbarMonitorInfo {
+    pub id: String,
+    pub label: String,
+    pub primary: bool,
+    pub width: i32,
+    pub height: i32,
+}
+
+unsafe fn monitor_info_for_window(hwnd: HWND) -> Option<(RECT, String)> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(
+            monitor,
+            &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+        ) == 0
+        {
+            return None;
+        }
+        let len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let name = String::from_utf16_lossy(&info.szDevice[..len]);
+        Some((info.monitorInfo.rcMonitor, name))
+    }
+}
+
+unsafe extern "system" fn enum_secondary_taskbar(hwnd: HWND, lparam: LPARAM) -> i32 {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0
+            && String::from_utf16_lossy(&class_buf[..len as usize]) == "Shell_SecondaryTrayWnd"
+        {
+            let list = &mut *(lparam as *mut Vec<HWND>);
+            list.push(hwnd);
+        }
+        1
+    }
+}
+
+fn secondary_taskbars() -> Vec<HWND> {
+    let mut list: Vec<HWND> = Vec::new();
+    unsafe {
+        EnumWindows(
+            Some(enum_secondary_taskbar),
+            &mut list as *mut Vec<HWND> as isize,
+        );
+    }
+    list
+}
+
+/// Resolve the configured taskbar: primary (default) or a secondary taskbar
+/// matched by its monitor device name. Falls back to the primary taskbar when
+/// the selected monitor/taskbar is currently unavailable.
+pub fn selected_taskbar_hwnd(cfg: &TaskbarConfig) -> HWND {
+    unsafe {
+        let primary = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        let want = cfg.monitor.trim();
+        if want.is_empty() || want.eq_ignore_ascii_case("primary") {
+            return primary;
+        }
+        if !primary.is_null()
+            && let Some((_, dev)) = monitor_info_for_window(primary)
+            && dev.eq_ignore_ascii_case(want)
+        {
+            return primary;
+        }
+        for hwnd in secondary_taskbars() {
+            if let Some((_, dev)) = monitor_info_for_window(hwnd)
+                && dev.eq_ignore_ascii_case(want)
+            {
+                return hwnd;
+            }
+        }
+        primary
+    }
+}
+
+/// Taskbars currently present on the desktop, for the settings monitor picker.
+pub fn list_taskbar_monitors() -> Vec<TaskbarMonitorInfo> {
+    unsafe {
+        let mut out = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let primary = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if !primary.is_null()
+            && let Some((rect, dev)) = monitor_info_for_window(primary)
+        {
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            out.push(TaskbarMonitorInfo {
+                id: "primary".into(),
+                label: format!("主显示器 · {width}×{height}"),
+                primary: true,
+                width,
+                height,
+            });
+            seen.push(dev);
+        }
+        let mut secondaries = secondary_taskbars();
+        secondaries.sort_by_key(|hwnd| {
+            monitor_info_for_window(*hwnd)
+                .map(|(r, _)| (r.left, r.top))
+                .unwrap_or((i32::MAX, i32::MAX))
+        });
+        let mut index = 0;
+        for hwnd in secondaries {
+            let Some((rect, dev)) = monitor_info_for_window(hwnd) else {
+                continue;
+            };
+            if seen.iter().any(|d| d.eq_ignore_ascii_case(&dev)) {
+                continue;
+            }
+            index += 1;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            seen.push(dev.clone());
+            out.push(TaskbarMonitorInfo {
+                id: dev.clone(),
+                label: format!("副显示器 {index} · {width}×{height} ({dev})"),
+                primary: false,
+                width,
+                height,
+            });
+        }
+        out
+    }
+}
+
+/// Current selected taskbar orientation, for UI labels such as per-line count.
 pub fn taskbar_orientation() -> &'static str {
     unsafe {
-        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        let cfg = load_config();
+        let taskbar = selected_taskbar_hwnd(&cfg);
         if taskbar.is_null() {
             return "unknown";
         }
@@ -1435,6 +1588,11 @@ fn collect_devices_snapshot_with(
     cfg: &TaskbarConfig,
     connected: impl Fn(&crosshid::pack::DevicePack) -> bool,
 ) -> DeviceSnapshot {
+    // Debug-only test hook: let a no-hardware VM display deterministic chips
+    // without pretending real HID devices are connected. Never compiled into
+    // release builds.
+    let fake_devices =
+        cfg!(debug_assertions) && std::env::var_os("CROSSHID_TEST_FAKE_DEVICES").is_some();
     let entries: Vec<(Arc<crosshid::pack::DevicePack>, String, String, String)> = {
         let packs = state.packs.lock().unwrap();
         packs
@@ -1455,7 +1613,7 @@ fn collect_devices_snapshot_with(
     let mut out = Vec::new();
     let mut connected_ids = BTreeSet::new();
     for (pack, name, model, dir) in entries {
-        if !connected(&pack) {
+        if !fake_devices && !connected(&pack) {
             continue;
         }
         let id = pack.pack.id.clone();
@@ -1489,7 +1647,11 @@ fn collect_devices_snapshot_with(
             {
                 continue;
             }
-            if let Some(pct) = values.get(&format!("{id}:{key}")).copied() {
+            let pct = values
+                .get(&format!("{id}:{key}"))
+                .copied()
+                .or_else(|| fake_devices.then_some(50));
+            if let Some(pct) = pct {
                 let icon = resolve_icon(&pack, &dir, cfg);
                 let updated_at = crate::listener::last_update_ms(&format!("{id}:{key}"));
                 let (stale, age_secs) = match updated_at {
@@ -2566,13 +2728,12 @@ fn monitor_rect_for_window(hwnd: HWND) -> Option<RECT> {
 /// whose taskbar owns this strip. SHQueryUserNotificationState alone is too
 /// broad: a fullscreen browser/game on another monitor keeps QUNS_BUSY while
 /// the primary desktop/taskbar is fully usable.
-fn fullscreen_hides_strip_now(own: HWND) -> bool {
+fn fullscreen_hides_strip_now(own: HWND, taskbar: HWND) -> bool {
     unsafe {
         let mut state = 0;
         if SHQueryUserNotificationState(&mut state) < 0 || !notification_state_hides_strip(state) {
             return false;
         }
-        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
         if taskbar.is_null() {
             return false;
         }
@@ -2720,8 +2881,213 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, devices: Vec<Chip>) 
     );
 }
 
+/// Generic visual occupancy scan for any taskbar (primary or secondary,
+/// horizontal or vertical). Captures the taskbar's center band, treats
+/// high-contrast column/row groups as content (icons, text, clock, widgets),
+/// filters tiny noise, ignores CrossHid's own strip, and returns the free
+/// spans along the taskbar's long axis in absolute screen coordinates.
+/// Returns None on capture failure so callers can fall back to HWND-based
+/// geometry; no process names, clock text or language are hardcoded here.
+fn detect_taskbar_free_spans(
+    taskbar: HWND,
+    taskbar_rect: &RECT,
+    own_rect: &RECT,
+    vertical: bool,
+) -> Option<Vec<(i32, i32)>> {
+    unsafe {
+        let w = taskbar_rect.right - taskbar_rect.left;
+        let h = taskbar_rect.bottom - taskbar_rect.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen = GetDC(std::ptr::null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return None;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(
+            mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return None;
+        }
+        let old = SelectObject(mem, bmp as _);
+        // PrintWindow renders the taskbar itself, so our own overlaid strip
+        // (a separate top-level window) is not in the captured image and can
+        // never hide taskbar content behind it. Fall back to screen BitBlt
+        // (with own-rect exclusion) if PrintWindow is unsupported/fails.
+        let print_ok = !taskbar.is_null() && PrintWindow(taskbar, mem, PW_RENDERFULLCONTENT) != 0;
+        let copied = print_ok
+            || BitBlt(
+                mem,
+                0,
+                0,
+                w,
+                h,
+                screen,
+                taskbar_rect.left,
+                taskbar_rect.top,
+                SRCCOPY,
+            ) != 0;
+        let exclude_own = !print_ok;
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        let mut captured = false;
+        if copied {
+            let data = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            let long_len = if vertical { h } else { w };
+            let axis_start = if vertical {
+                taskbar_rect.top
+            } else {
+                taskbar_rect.left
+            };
+            let own_overlaps = own_rect.right > taskbar_rect.left
+                && own_rect.left < taskbar_rect.right
+                && own_rect.bottom > taskbar_rect.top
+                && own_rect.top < taskbar_rect.bottom;
+            let mut occupied = vec![false; long_len as usize];
+            let short0 = if vertical {
+                (w / 4).max(3)
+            } else {
+                (h / 4).max(3)
+            };
+            let short1 = if vertical {
+                (w * 3 / 4).min(w - 3)
+            } else {
+                (h * 3 / 4).min(h - 3)
+            };
+            for pos in 0..long_len {
+                let global = axis_start + pos;
+                let is_own = exclude_own
+                    && own_overlaps
+                    && if vertical {
+                        global >= own_rect.top && global < own_rect.bottom
+                    } else {
+                        global >= own_rect.left && global < own_rect.right
+                    };
+                if is_own {
+                    continue;
+                }
+                let mut min_lum = 255u32;
+                let mut max_lum = 0u32;
+                for s in short0..short1 {
+                    let (x, y) = if vertical { (s, pos) } else { (pos, s) };
+                    let off = ((y * w + x) * 4) as usize;
+                    let b = data[off] as u32;
+                    let g = data[off + 1] as u32;
+                    let r = data[off + 2] as u32;
+                    let lum = (r * 299 + g * 587 + b * 114) / 1000;
+                    min_lum = min_lum.min(lum);
+                    max_lum = max_lum.max(lum);
+                }
+                occupied[pos as usize] = max_lum.saturating_sub(min_lum) >= 45;
+            }
+            let mut cursor = 0i32;
+            let mut x = 0usize;
+            while x < occupied.len() {
+                if !occupied[x] {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                let mut last = x;
+                let mut count = 0usize;
+                while x < occupied.len() {
+                    if occupied[x] {
+                        count += 1;
+                        last = x;
+                        x += 1;
+                    } else if x - last <= 6 {
+                        x += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count >= 4 && last - start >= 6 {
+                    if start as i32 > cursor {
+                        spans.push((axis_start + cursor, axis_start + start as i32));
+                    }
+                    cursor = (last + 1) as i32;
+                }
+            }
+            if cursor < long_len {
+                spans.push((axis_start + cursor, axis_start + long_len));
+            }
+            if spans.is_empty() {
+                spans.push((axis_start, axis_start + long_len));
+            }
+            captured = true;
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        if captured { Some(spans) } else { None }
+    }
+}
+
+/// Pick a position inside the free spans for the configured anchor.
+/// `prefer_end_for_tray` is true when the tray/clock is at the high-coordinate
+/// end (right for horizontal taskbars, bottom for vertical), false when it is
+/// at the low-coordinate end (top for vertical).
+fn choose_free_span_position(
+    spans: &[(i32, i32)],
+    width_or_height: i32,
+    anchor: &str,
+    gap: i32,
+    offset: i32,
+    prefer_end_for_tray: bool,
+) -> Option<i32> {
+    let fits = |pos: i32, span: (i32, i32)| pos >= span.0 && pos + width_or_height <= span.1;
+    match anchor {
+        "taskbar-left" => spans.iter().find_map(|&span| {
+            let pos = span.0 + gap + offset;
+            fits(pos, span).then_some(pos)
+        }),
+        "taskbar-right" => spans.iter().rev().find_map(|&span| {
+            let pos = span.1 - width_or_height - gap - offset;
+            fits(pos, span).then_some(pos)
+        }),
+        _ if prefer_end_for_tray => spans.iter().rev().find_map(|&span| {
+            let pos = span.1 - width_or_height - gap - offset;
+            fits(pos, span).then_some(pos)
+        }),
+        _ => spans.iter().find_map(|&span| {
+            let pos = span.0 + gap + offset;
+            fits(pos, span).then_some(pos)
+        }),
+    }
+}
+
 fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSnapshot) {
     let mut ui = ctx.ui.lock().unwrap();
+    let selected_taskbar = if cfg.enabled {
+        selected_taskbar_hwnd(&cfg)
+    } else {
+        std::ptr::null_mut()
+    };
+    ACTIVE_TASKBAR_HWND.store(selected_taskbar as isize, Ordering::Relaxed);
     let (fresh_now, stale_now): (Vec<Chip>, Vec<Chip>) =
         snapshot.fresh.into_iter().partition(|c| !c.stale);
     let mut devices = fresh_now;
@@ -2824,7 +3190,10 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         ui.last_known.clear();
         ui.alert_states.clear();
     }
-    if cfg.enabled && cfg.hide_in_fullscreen && fullscreen_hides_strip_now(ui.hwnd) {
+    if cfg.enabled
+        && cfg.hide_in_fullscreen
+        && fullscreen_hides_strip_now(ui.hwnd, selected_taskbar)
+    {
         ui.chips.clear();
         clear_native_tooltips(&mut ui);
         ui.shown = false;
@@ -2864,7 +3233,11 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         return;
     }
     unsafe {
-        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        let taskbar = if selected_taskbar.is_null() {
+            FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())
+        } else {
+            selected_taskbar
+        };
         if taskbar.is_null() {
             clear_native_tooltips(&mut ui);
             ui.shown = false;
@@ -2895,6 +3268,13 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         );
         let mut tray_rect = RECT::default();
         let tray_exists = !tray.is_null() && GetWindowRect(tray, &mut tray_rect) != 0;
+        let own_rect = RECT {
+            left: ui.x,
+            top: ui.y,
+            right: ui.x + ui.width,
+            bottom: ui.y + ui.height,
+        };
+        let free_spans = detect_taskbar_free_spans(taskbar, &tr, &own_rect, vertical);
         let h;
         let row_h;
         let rows;
@@ -2927,7 +3307,24 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             rows = laid_out.len();
             x = tr.left + (task_w - width) / 2;
             let gap = cfg.anchor_gap.max(0);
-            y = match cfg.anchor.as_str() {
+            let tray_prefers_end = if tray_exists {
+                let tray_center = (tray_rect.top + tray_rect.bottom) / 2;
+                let task_center = (tr.top + tr.bottom) / 2;
+                tray_center > task_center
+            } else {
+                true
+            };
+            let pixel_y = free_spans.as_ref().and_then(|spans| {
+                choose_free_span_position(
+                    spans,
+                    h,
+                    &cfg.anchor,
+                    gap,
+                    cfg.offset_x,
+                    tray_prefers_end,
+                )
+            });
+            y = pixel_y.unwrap_or_else(|| match cfg.anchor.as_str() {
                 "taskbar-left" => tr.top + gap + cfg.offset_x,
                 "taskbar-right" => tr.bottom - h - gap - cfg.offset_x,
                 _ => {
@@ -2943,7 +3340,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
                         tr.bottom - h - gap - cfg.offset_x
                     }
                 }
-            };
+            });
             // Vertical layout is already the compact stacked icon+value form.
             used_compact = false;
         } else {
@@ -2953,7 +3350,21 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             row_h = metrics.row_h;
             effective_font = metrics.font_px;
             y = tr.top + (task_h - h) / 2;
-            let mut tray_left = tr.right - 190;
+            let taskbar_dpi = (GetDpiForWindow(taskbar) as i32).max(96);
+            let mut class_buf = [0u16; 64];
+            let class_len = GetClassNameW(taskbar, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let is_secondary_taskbar = class_len > 0
+                && String::from_utf16_lossy(&class_buf[..class_len as usize])
+                    == "Shell_SecondaryTrayWnd";
+            // Fallback geometry when pixel occupancy capture is unavailable:
+            // secondary taskbars have no TrayNotifyWnd HWND (only the clock/date
+            // region), so reserve ~72 DIP; primary keeps the legacy estimate
+            // and prefers TrayNotifyWnd/left_limit below.
+            let mut tray_left = if is_secondary_taskbar {
+                tr.right - dpi_scale(72, taskbar_dpi)
+            } else {
+                tr.right - 190
+            };
             if tray_exists && tray_rect.left > tr.left && tray_rect.left < tr.right {
                 tray_left = tray_rect.left;
             }
@@ -2968,7 +3379,22 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
                 }
             };
             let (mut out, mut w) = layout_chips(&devices, &cfg, effective_font, row_h);
-            let mut computed_x = anchor_x(w, &cfg.anchor, cfg.offset_x);
+            let choose_x = |width: i32, c: &TaskbarConfig| -> i32 {
+                free_spans
+                    .as_ref()
+                    .and_then(|spans| {
+                        choose_free_span_position(
+                            spans,
+                            width,
+                            &c.anchor,
+                            c.anchor_gap.max(0),
+                            c.offset_x,
+                            true,
+                        )
+                    })
+                    .unwrap_or_else(|| anchor_x(width, &c.anchor, c.offset_x))
+            };
+            let mut computed_x = choose_x(w, &cfg);
             if !taskbar_room_ok(computed_x, w, tr.left, tr.right) && cfg.style != "compact" {
                 // BatteryHub-like graceful fallback: first try the narrower
                 // icon+value style before giving up and hiding the strip.
@@ -2976,7 +3402,7 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
                 compact_cfg.style = "compact".into();
                 let (compact_out, compact_width) =
                     layout_chips(&devices, &compact_cfg, effective_font, row_h);
-                let compact_x = anchor_x(compact_width, &compact_cfg.anchor, compact_cfg.offset_x);
+                let compact_x = choose_x(compact_width, &compact_cfg);
                 if taskbar_room_ok(compact_x, compact_width, tr.left, tr.right) {
                     out = compact_out;
                     w = compact_width;
@@ -3612,7 +4038,14 @@ fn start_topmost_guard() {
                 let mut active = false;
                 if !hwnd.is_null() {
                     unsafe {
-                        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                        let taskbar = {
+                            let active = ACTIVE_TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+                            if active.is_null() {
+                                FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())
+                            } else {
+                                active
+                            }
+                        };
                         if !taskbar.is_null() {
                             let mut point = POINT::default();
                             let mut rect = RECT::default();
@@ -3770,7 +4203,14 @@ unsafe extern "system" fn foreground_event_proc(
             // Raise synchronously first: refresh() probes HID devices and can
             // take tens/hundreds of ms, during which the taskbar would visibly
             // cover the strip.
-            let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            let taskbar = {
+                let active = ACTIVE_TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+                if active.is_null() {
+                    FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())
+                } else {
+                    active
+                }
+            };
             let foreground = GetForegroundWindow();
             let foreground_root = if foreground.is_null() {
                 foreground
@@ -3830,7 +4270,14 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_APP_TASKBAR_BOOST => {
             unsafe {
-                let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                let taskbar = {
+                    let active = ACTIVE_TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+                    if active.is_null() {
+                        FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())
+                    } else {
+                        active
+                    }
+                };
                 if !taskbar.is_null() {
                     attach_strip_owner(hwnd, taskbar);
                     SetTimer(hwnd, TIMER_ID_BOOST, TOPMOST_BOOST_INTERVAL_MS, None);
@@ -4016,6 +4463,7 @@ pub fn start(state: Arc<crate::State>) {
                 DestroyWindow(tip);
             }
             TASKBAR_HWND.store(0, Ordering::Relaxed);
+            ACTIVE_TASKBAR_HWND.store(0, Ordering::Relaxed);
             TASKBAR_HEARTBEAT_MS.store(0, Ordering::Relaxed);
             log_line("INFO", "taskbar thread exited");
         });
@@ -4042,6 +4490,9 @@ mod tests {
         assert_eq!(cfg.font_pt, 9);
         assert_eq!(cfg.font_px, 12);
         assert_eq!(cfg.item_gap, 6);
+        assert_eq!(cfg.monitor, "primary");
+        assert_eq!(cfg.device_gap, 8);
+        assert_eq!(cfg.anchor_gap, 8);
         assert!(cfg.dim_sleeping);
         assert_eq!(cfg.stale_grace_secs, 300);
         assert!(!cfg.keep_disconnected);
@@ -4072,6 +4523,8 @@ mod tests {
         assert!(cfg.history_enabled);
         let legacy: TaskbarConfig = toml::from_str("rows = 3\n").unwrap();
         assert_eq!(legacy.normalized().per_line, 3);
+        let mon: TaskbarConfig = toml::from_str("monitor = '  \\\\.\\DISPLAY2  '\n").unwrap();
+        assert_eq!(mon.normalized().monitor, "\\\\.\\DISPLAY2");
     }
 
     #[test]
@@ -5353,6 +5806,37 @@ unit = "charge"
             HeartbeatAction::Recovered {
                 downtime_ms: 10_000
             }
+        );
+    }
+
+    #[test]
+    fn free_span_anchor_choice_respects_gaps_offsets_and_direction() {
+        let spans = [(0, 100), (150, 500), (520, 600)];
+        assert_eq!(
+            choose_free_span_position(&spans, 100, "taskbar-left", 8, 0, true),
+            Some(158)
+        );
+        assert_eq!(
+            choose_free_span_position(&spans, 100, "taskbar-right", 8, 0, true),
+            Some(392)
+        );
+        assert_eq!(
+            choose_free_span_position(&spans, 100, "tray-left", 8, 0, true),
+            Some(392)
+        );
+        assert_eq!(
+            choose_free_span_position(&spans, 100, "tray-left", 8, 0, false),
+            Some(158)
+        );
+        // The rightmost span (80px) fits a 60px item with gap 8.
+        assert_eq!(
+            choose_free_span_position(&spans, 60, "tray-left", 8, 0, true),
+            Some(532)
+        );
+        // Nothing can overlap content when no span fits.
+        assert_eq!(
+            choose_free_span_position(&spans, 1000, "tray-left", 8, 0, true),
+            None
         );
     }
 

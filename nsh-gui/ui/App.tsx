@@ -217,6 +217,7 @@ function App() {
   const taskbarHelp = signal("");
   const toggleTaskbarHelp = (key: string) => taskbarHelp.set(taskbarHelp() === key ? "" : key);
   const taskbarColorOpen = signal(false);
+  const taskbarMonitors = signal<any[]>([]);
   const unsavedPrompt = signal(false);
   const fontPickerOpen = signal(false);
   const fontQuery = signal("");
@@ -839,6 +840,12 @@ function App() {
       } catch (_) {
         taskbarConfig.set(null);
         taskbarNumberDrafts.set({});
+      }
+      try {
+        const m: any = await host.call("taskbar.monitors");
+        taskbarMonitors.set(Array.isArray(m?.monitors) ? m.monitors : []);
+      } catch (_) {
+        taskbarMonitors.set([]);
       }
       view.set("settings");
     } catch (e: any) {
@@ -1837,7 +1844,7 @@ function App() {
                   {taskbarHelp() === "appearance" ? (
                     <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
                       <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可在调色盘里选择自定义颜色。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。内容排版与间距的单位均为 px：名称与电量间距只作用于单个设备内部，且两端对齐方式不同时可能由两端布局决定；设备间距是相邻设备列之间的间距，行间距是多行之间的间距，控件外边距是条窗口内部四周的留白。与相邻项间距是条与相邻任务栏小组件（或任务栏端点）之间的外部间隙，默认 8px；设为 0 可贴合 TrafficMonitor 窗口，若仍有空隙则来自其窗口自身透明边距。垂直堆叠布局同样使用这些间距/边距。数值框旁出现 ↺ 表示当前值已偏离默认，可点击恢复该字段默认值；分组标题的「恢复默认」一次恢复全部排版/间距字段。
+                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可在调色盘里选择自定义颜色。选择「显示任务栏」可把电量条放到主显示器或已存在的副显示器任务栏（当前每个进程显示一条，所选显示器/任务栏暂不可用时回退主任务栏）。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。内容排版与间距的单位均为 px：名称与电量间距只作用于单个设备内部，且两端对齐方式不同时可能由两端布局决定；设备间距是相邻设备列之间的间距，行间距是多行之间的间距，控件外边距是条窗口内部四周的留白。与相邻项间距是条与相邻任务栏小组件（或任务栏端点）之间的外部间隙，默认 8px；设为 0 可贴合 TrafficMonitor 窗口，若仍有空隙则来自其窗口自身透明边距。垂直堆叠布局同样使用这些间距/边距。数值框旁出现 ↺ 表示当前值已偏离默认，可点击恢复该字段默认值；分组标题的「恢复默认」一次恢复全部排版/间距字段。
                       </Text>
                     </View>
                   ) : null}
@@ -1985,6 +1992,21 @@ function App() {
                         onPress={() => taskbarField("anchor", value)}
                       >
                         <Text class="text-xs" style={{ color: taskbarConfig().anchor === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      </View>
+                    ))}
+                  </View>
+                  <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>显示任务栏</Text>
+                    {(taskbarMonitors().length ? taskbarMonitors() : [{ id: "primary", label: "主显示器" }]).map((m: any) => (
+                      <View
+                        class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                        style={{
+                          borderColor: (taskbarConfig().monitor || "primary") === m.id ? accent() : "#3a414c",
+                          backgroundColor: (taskbarConfig().monitor || "primary") === m.id ? accentSolid() : "transparent",
+                        }}
+                        onPress={() => taskbarField("monitor", m.id)}
+                      >
+                        <Text class="text-xs" style={{ color: (taskbarConfig().monitor || "primary") === m.id ? "#e6e8ec" : "#c7cdd6" }}>{m.label}</Text>
                       </View>
                     ))}
                   </View>

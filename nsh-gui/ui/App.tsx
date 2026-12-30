@@ -1636,7 +1636,7 @@ function App() {
                     {[
                       ["text", "纯文字"],
                       ["icon", "图标 + 名称 + 电量"],
-                      ["compact", "仅图标（省空间）"],
+                      ["compact", "图标 + 电量（省空间）"],
                     ].map(([value, label]) => (
                       <View
                         class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
@@ -1743,9 +1743,9 @@ function App() {
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
                     {[
-                      ["tray-left", "托盘左侧"],
-                      ["taskbar-left", "任务栏左端"],
-                      ["taskbar-right", "任务栏右端"],
+                      ["tray-left", taskbarConfig().orientation === "vertical" ? "托盘旁" : "托盘左侧"],
+                      ["taskbar-left", taskbarConfig().orientation === "vertical" ? "任务栏上端" : "任务栏左端"],
+                      ["taskbar-right", taskbarConfig().orientation === "vertical" ? "任务栏下端" : "任务栏右端"],
                     ].map(([value, label]) => (
                       <View
                         class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
@@ -1764,12 +1764,14 @@ function App() {
                       value={String(taskbarConfig().max_devices)}
                       onChange={(e: any) => taskbarNumberField("max_devices", e.value)}
                     />
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>行数</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      {taskbarConfig().orientation === "vertical" ? "每列设备数" : "每行设备数"}
+                    </Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().rows ?? 2)}
-                      onChange={(e: any) => taskbarNumberField("rows", e.value)}
+                      value={String(taskbarConfig().per_line ?? 2)}
+                      onChange={(e: any) => taskbarNumberField("per_line", e.value)}
                     />
                     <Text class="text-xs" style={{ color: "#8b93a1" }}>字体</Text>
                     <Input
@@ -1804,7 +1806,9 @@ function App() {
                         <Text class="text-xs" style={{ color: taskbarFontUnit() === unit ? "#e6e8ec" : "#c7cdd6" }}>{unit}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>水平偏移(px)</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      {taskbarConfig().orientation === "vertical" ? "垂直偏移(px)" : "水平偏移(px)"}
+                    </Text>
                     <Input
                       class="w-24 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}

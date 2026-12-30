@@ -127,6 +127,10 @@ pub struct DeviceOverride {
     pub alerts_disabled: bool,
 }
 
+fn default_per_line() -> usize {
+    2
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskbarConfig {
@@ -136,7 +140,13 @@ pub struct TaskbarConfig {
     pub sort: String,
     pub anchor: String,
     pub offset_x: i32,
-    pub rows: usize,
+    /// Number of devices per line along the taskbar's long axis:
+    /// horizontal taskbar = devices per row, vertical taskbar = devices per column.
+    #[serde(default = "default_per_line")]
+    pub per_line: usize,
+    /// Legacy config key (old column-major "rows" setting); migrated to per_line on load.
+    #[serde(default, rename = "rows", skip_serializing)]
+    pub legacy_rows: Option<usize>,
     /// Font size in points, converted with the taskbar DPI (TrafficMonitor-like).
     pub font_pt: i32,
     /// Fixed pixel size, used when font_unit == "px".
@@ -202,7 +212,8 @@ impl Default for TaskbarConfig {
             sort: "pack".into(),
             anchor: "tray-left".into(),
             offset_x: 0,
-            rows: 2,
+            per_line: 2,
+            legacy_rows: None,
             font_pt: 9,
             font_px: 12,
             font_unit: "pt".into(),
@@ -243,7 +254,10 @@ impl TaskbarConfig {
         }
         self.max_devices = self.max_devices.clamp(1, 8);
         self.offset_x = self.offset_x.clamp(-1000, 1000);
-        self.rows = self.rows.clamp(1, 3);
+        if let Some(legacy) = self.legacy_rows.take() {
+            self.per_line = legacy;
+        }
+        self.per_line = self.per_line.clamp(1, 4);
         self.font_pt = self.font_pt.clamp(5, 24);
         self.font_px = self.font_px.clamp(6, 32);
         if self.font_unit != "px" {
@@ -437,6 +451,25 @@ pub fn take_pending_select() -> Option<String> {
     pending_select().lock().ok().and_then(|mut p| p.take())
 }
 
+/// Current primary taskbar orientation, for UI labels such as per-line count.
+pub fn taskbar_orientation() -> &'static str {
+    unsafe {
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if taskbar.is_null() {
+            return "unknown";
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(taskbar, &mut rect) == 0 {
+            return "unknown";
+        }
+        if rect.right - rect.left >= rect.bottom - rect.top {
+            "horizontal"
+        } else {
+            "vertical"
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Chip {
     pack: String,
@@ -459,6 +492,8 @@ struct Chip {
     icon_x: i32,
     name_x: i32,
     value_x: i32,
+    /// Vertical-taskbar fallback layout: icon above the battery value inside one cell.
+    stacked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -862,7 +897,9 @@ fn strip_metrics(task_h: i32, rows: usize, cfg: &TaskbarConfig, dpi: i32) -> Str
     } else {
         dpi_scale(16, dpi) * rows as i32
     };
-    let h = target_h.min(available_h).max(rows as i32 * 12);
+    let min_row_h = if rows <= 3 { 12 } else { 10 };
+    let min_h = (rows as i32 * min_row_h).min(available_h);
+    let h = target_h.min(available_h).max(min_h);
     let row_h = (h / rows as i32).max(1);
     let height = row_h * rows as i32;
     let font_px = requested_font_px(cfg, dpi).min((row_h - 2).max(8)).max(6);
@@ -885,7 +922,13 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
         } else {
             0
         };
-        let icon_gap = if cfg.style == "icon" { 3 } else { 0 };
+        let icon_gap = if cfg.style == "icon" {
+            3
+        } else if compact {
+            2
+        } else {
+            0
+        };
         let count = chips.len();
         if count == 0 {
             SelectObject(dc, old);
@@ -893,12 +936,13 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
             ReleaseDC(std::ptr::null_mut(), dc);
             return (Vec::new(), 40);
         }
-        let rows = cfg.rows.min(count).max(1);
-        let cols = count.div_ceil(rows);
+        let per_line = cfg.per_line.min(count).max(1);
+        let rows = count.div_ceil(per_line);
         let mut widths = vec![0i32; count];
         for (i, chip) in chips.iter().enumerate() {
             if compact {
-                widths[i] = icon_px;
+                let value_w = measure_text(dc, &value_text(chip));
+                widths[i] = icon_px + icon_gap + value_w;
             } else {
                 let name_w = measure_text(dc, &chip.short);
                 let value_w = measure_text(dc, &value_text(chip));
@@ -906,37 +950,45 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
                 widths[i] = left_w + cfg.item_gap + value_w;
             }
         }
-        let mut col_widths = vec![0i32; cols];
+        let mut col_widths = vec![0i32; per_line];
         for (i, width) in widths.iter().enumerate() {
-            let col = i / rows;
+            let col = i % per_line;
             col_widths[col] = col_widths[col].max(*width);
         }
         let mut out = Vec::with_capacity(count);
         // TrafficMonitor's default item_space is 8 DIPs on both sides and
         // between columns; keep that rhythm instead of extra inner padding.
         let item_space = dpi_scale(8, screen_dpi());
-        let mut x = item_space;
-        for (col, col_w) in col_widths.iter().enumerate() {
-            for row in 0..rows {
-                let i = col * rows + row;
+        let mut col_x = Vec::with_capacity(per_line);
+        let mut cursor = item_space;
+        for col_w in &col_widths {
+            col_x.push(cursor);
+            cursor += *col_w + item_space;
+        }
+        let total_width = cursor;
+        for row in 0..rows {
+            for col in 0..per_line {
+                let i = row * per_line + col;
                 if i >= count {
                     break;
                 }
                 let mut c = chips[i].clone();
+                let x = col_x[col];
+                let col_w = col_widths[col];
                 c.x = x;
                 c.y = row as i32 * row_h;
-                c.w = *col_w;
+                c.w = col_w;
                 c.h = row_h;
                 if compact {
-                    c.icon_x = x + (*col_w - icon_px).max(0) / 2;
+                    c.icon_x = x;
                     c.name_x = x;
-                    c.value_x = x;
+                    c.value_x = x + icon_px + icon_gap;
                 } else {
                     let name_w = measure_text(dc, &c.short);
                     let value_w = measure_text(dc, &value_text(&c));
                     let left_w = icon_px + icon_gap + name_w;
                     let content_l = x;
-                    let content_r = x + *col_w;
+                    let content_r = x + col_w;
                     let (left_x, value_x) =
                         match (cfg.name_align.as_str(), cfg.value_align.as_str()) {
                             ("left", "left") => (content_l, content_l + left_w + cfg.item_gap),
@@ -953,12 +1005,115 @@ fn layout_chips(chips: &[Chip], cfg: &TaskbarConfig, font_px: i32, row_h: i32) -
                 }
                 out.push(c);
             }
-            x += col_w + item_space;
         }
         SelectObject(dc, old);
         DeleteObject(font as _);
         ReleaseDC(std::ptr::null_mut(), dc);
-        (out, x)
+        (out, total_width)
+    }
+}
+
+/// Vertical taskbars are narrow across the taskbar thickness, so the regular
+/// horizontal chip rows do not fit. Render each device as an upright compact
+/// cell instead: icon above, battery value (with charging bolt) below. Cells
+/// stack along the vertical long axis; `per_line` is "devices per column".
+/// If wrapping into multiple columns would exceed the taskbar thickness, fall
+/// back to one column containing all devices.
+fn layout_chips_vertical(
+    chips: &[Chip],
+    cfg: &TaskbarConfig,
+    taskbar_thickness: i32,
+    taskbar_length: i32,
+    dpi: i32,
+) -> (Vec<Chip>, i32, i32, i32) {
+    if chips.is_empty() {
+        return (Vec::new(), 0, 0, requested_font_px(cfg, dpi));
+    }
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let count = chips.len();
+        let base_font = requested_font_px(cfg, dpi);
+        let start_font = (base_font * 9 / 10).max(10).min(base_font);
+        let max_w = (taskbar_thickness - 8).max(16);
+        let max_h = (taskbar_length - 8).max(20);
+        let padding = dpi_scale(2, dpi).max(1);
+        let col_gap = dpi_scale(4, dpi).max(2);
+        let row_gap = dpi_scale(2, dpi).max(1);
+        let per_col = cfg.per_line.min(count).max(1);
+        for font_px in (8..=start_font).rev() {
+            let font = make_strip_font(&cfg.font_family, font_px, true);
+            let old_font = SelectObject(dc, font as _);
+            let value_widths: Vec<i32> = chips
+                .iter()
+                .map(|c| measure_text(dc, &value_text(c)))
+                .collect();
+            SelectObject(dc, old_font);
+            DeleteObject(font as _);
+            let icon_px = (font_px + 4).clamp(14, 20);
+            let cell_h = icon_px + 1 + font_px + 4;
+            let cell_widths: Vec<i32> = value_widths.iter().map(|w| (*w).max(icon_px)).collect();
+            let build = |rows: usize, cols: usize, col_widths: &[i32]| {
+                let mut out = Vec::with_capacity(count);
+                let mut col_x = Vec::with_capacity(cols);
+                let mut cursor = padding;
+                for cw in col_widths {
+                    col_x.push(cursor);
+                    cursor += *cw + col_gap;
+                }
+                let width =
+                    padding * 2 + col_widths.iter().sum::<i32>() + col_gap * (cols as i32 - 1);
+                let height =
+                    padding * 2 + rows as i32 * cell_h + row_gap * (rows as i32 - 1).max(0);
+                for (i, value_w) in value_widths.iter().enumerate() {
+                    let col = i / rows;
+                    let row = i % rows;
+                    let mut c = chips[i].clone();
+                    c.x = col_x[col];
+                    c.y = padding + row as i32 * (cell_h + row_gap);
+                    c.w = col_widths[col];
+                    c.h = cell_h;
+                    c.stacked = true;
+                    c.icon_x = c.x + (c.w - icon_px) / 2;
+                    c.name_x = c.x;
+                    c.value_x = c.x + (c.w - *value_w) / 2;
+                    out.push(c);
+                }
+                (out, width, height)
+            };
+            // Preferred: column-major grid with per_line devices per column.
+            let rows_wrap = per_col;
+            let cols_wrap = count.div_ceil(rows_wrap);
+            let mut col_widths_wrap = vec![0i32; cols_wrap];
+            for (i, width) in cell_widths.iter().enumerate() {
+                let col = i / rows_wrap;
+                col_widths_wrap[col] = col_widths_wrap[col].max(*width);
+            }
+            let width_wrap = padding * 2
+                + col_widths_wrap.iter().sum::<i32>()
+                + col_gap * (cols_wrap as i32 - 1);
+            let height_wrap =
+                padding * 2 + rows_wrap as i32 * cell_h + row_gap * (rows_wrap as i32 - 1).max(0);
+            if width_wrap <= max_w && height_wrap <= max_h {
+                let (out, width, height) = build(rows_wrap, cols_wrap, &col_widths_wrap);
+                ReleaseDC(std::ptr::null_mut(), dc);
+                return (out, width, height, font_px);
+            }
+            // Narrow taskbar thickness cannot fit multiple columns: stack all
+            // devices in a single column so the setting never hides devices.
+            let rows_single = count;
+            let cell_max = cell_widths.iter().copied().max().unwrap_or(icon_px);
+            let width_single = padding * 2 + cell_max;
+            let height_single = padding * 2
+                + rows_single as i32 * cell_h
+                + row_gap * (rows_single as i32 - 1).max(0);
+            if width_single <= max_w && height_single <= max_h {
+                let (out, width, height) = build(rows_single, 1, &[cell_max]);
+                ReleaseDC(std::ptr::null_mut(), dc);
+                return (out, width, height, font_px);
+            }
+        }
+        ReleaseDC(std::ptr::null_mut(), dc);
+        (Vec::new(), 0, 0, start_font)
     }
 }
 
@@ -1307,6 +1462,7 @@ fn collect_devices_snapshot_with(
                     icon_x: 0,
                     name_x: 0,
                     value_x: 0,
+                    stacked: false,
                 });
                 break;
             }
@@ -1366,6 +1522,7 @@ fn draw_text_mask(
     font_family: &str,
     fg: COLORREF,
     dim_fg: COLORREF,
+    values_only: bool,
 ) {
     unsafe {
         let bmi = BITMAPINFO {
@@ -1408,26 +1565,34 @@ fn draw_text_mask(
         for chip in chips {
             let single_row = chip.h > font_px * 2;
             let v_off = if single_row { 1 } else { 0 };
-            let name = wide(&chip.short);
-            let mut rc = RECT {
-                left: chip.name_x,
-                top: chip.y + v_off,
-                right: chip.x + chip.w,
-                bottom: chip.y + chip.h + v_off,
-            };
-            DrawTextW(
-                mem,
-                name.as_ptr(),
-                (name.len() - 1) as i32,
-                &mut rc,
-                0x20 | 0x4 | 0x800,
-            );
+            if !values_only {
+                let name = wide(&chip.short);
+                let mut rc = RECT {
+                    left: chip.name_x,
+                    top: chip.y + v_off,
+                    right: chip.x + chip.w,
+                    bottom: chip.y + chip.h + v_off,
+                };
+                DrawTextW(
+                    mem,
+                    name.as_ptr(),
+                    (name.len() - 1) as i32,
+                    &mut rc,
+                    0x20 | 0x4 | 0x800,
+                );
+            }
             let value = wide(&value_text(chip));
+            let (value_top, value_bottom) = if chip.stacked {
+                let icon_px = (font_px + 4).clamp(14, 20);
+                (chip.y + icon_px + 1, chip.y + chip.h)
+            } else {
+                (chip.y + v_off, chip.y + chip.h + v_off)
+            };
             let mut rv = RECT {
                 left: chip.value_x,
-                top: chip.y + v_off,
+                top: value_top,
                 right: chip.x + chip.w,
-                bottom: chip.y + chip.h + v_off,
+                bottom: value_bottom,
             };
             DrawTextW(
                 mem,
@@ -1670,6 +1835,7 @@ fn blend_premul_over(dst: &mut [u8], idx: usize, b: u8, g: u8, r: u8, a: u8) {
 
 /// Experimental DirectWrite/Direct2D text path. Returns false on any
 /// initialization/draw failure so the caller can fall back to GDI.
+#[allow(clippy::too_many_arguments)]
 fn draw_text_directwrite_group(
     buf: &mut [u8],
     w: i32,
@@ -1678,29 +1844,36 @@ fn draw_text_directwrite_group(
     font_px: i32,
     font_family: &str,
     fg: COLORREF,
+    values_only: bool,
 ) -> bool {
-    let runs: Vec<crate::dw_text::TextRun> = chips
-        .iter()
-        .flat_map(|chip| {
-            let right = chip.x + chip.w;
-            [
-                crate::dw_text::TextRun {
-                    text: chip.short.clone(),
-                    x: chip.name_x,
-                    y: chip.y,
-                    right,
-                    height: chip.h,
-                },
-                crate::dw_text::TextRun {
-                    text: value_text(chip),
-                    x: chip.value_x,
-                    y: chip.y,
-                    right,
-                    height: chip.h,
-                },
-            ]
-        })
-        .collect();
+    let mut runs: Vec<crate::dw_text::TextRun> = Vec::new();
+    for chip in chips {
+        let right = chip.x + chip.w;
+        if !values_only {
+            runs.push(crate::dw_text::TextRun {
+                text: chip.short.clone(),
+                x: chip.name_x,
+                y: chip.y,
+                right,
+                height: chip.h,
+            });
+        }
+        runs.push(crate::dw_text::TextRun {
+            text: value_text(chip),
+            x: chip.value_x,
+            y: if chip.stacked {
+                chip.y + (font_px + 4).clamp(14, 20) + 1
+            } else {
+                chip.y
+            },
+            right,
+            height: if chip.stacked {
+                chip.h - (font_px + 4).clamp(14, 20) - 1
+            } else {
+                chip.h
+            },
+        });
+    }
     let r = (fg & 0xff) as u8;
     let g = ((fg >> 8) & 0xff) as u8;
     let b = ((fg >> 16) & 0xff) as u8;
@@ -1728,16 +1901,26 @@ fn draw_text_directwrite(
     font_family: &str,
     fg: COLORREF,
     dim_fg: COLORREF,
+    values_only: bool,
 ) -> bool {
     let regular: Vec<&Chip> = chips.iter().filter(|chip| !chip.stale).collect();
     let stale: Vec<&Chip> = chips.iter().filter(|chip| chip.stale).collect();
     if !regular.is_empty()
-        && !draw_text_directwrite_group(buf, w, h, &regular, font_px, font_family, fg)
+        && !draw_text_directwrite_group(buf, w, h, &regular, font_px, font_family, fg, values_only)
     {
         return false;
     }
     if !stale.is_empty()
-        && !draw_text_directwrite_group(buf, w, h, &stale, font_px, font_family, dim_fg)
+        && !draw_text_directwrite_group(
+            buf,
+            w,
+            h,
+            &stale,
+            font_px,
+            font_family,
+            dim_fg,
+            values_only,
+        )
     {
         return false;
     }
@@ -1777,15 +1960,20 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     // Transparent plain-text GDI uses the TrafficMonitor color-key-style
     // ClearType path below; icon matte layers must be prepared inside
     // its DIB rather than as alpha overlays here.
-    let colorkey_text = transparent && style == "text" && font_render != "dwrite";
-    if !colorkey_text && (style == "icon" || style == "compact") {
+    let has_stacked = chips.iter().any(|chip| chip.stacked);
+    let colorkey_text = transparent && style == "text" && font_render != "dwrite" && !has_stacked;
+    if !colorkey_text && (style == "icon" || style == "compact" || has_stacked) {
         let icon_px = (font_px + 4).clamp(14, 20);
         for chip in &chips {
             let icon_fg = if chip.stale { dim_fg } else { fg };
             let Some(img) = load_icon_rgba(&chip.icon, icon_px as u32, icon_fg) else {
                 continue;
             };
-            let iy = chip.y + (chip.h - icon_px) / 2;
+            let iy = if chip.stacked {
+                chip.y + 1
+            } else {
+                chip.y + (chip.h - icon_px) / 2
+            };
             for yy in 0..icon_px {
                 for xx in 0..icon_px {
                     let px = img.get_pixel(xx as u32, yy as u32);
@@ -1805,9 +1993,20 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
             }
         }
     }
-    if style != "compact" {
+    let values_only = style == "compact" || has_stacked;
+    {
         let dwrite_ok = font_render == "dwrite"
-            && draw_text_directwrite(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+            && draw_text_directwrite(
+                &mut buf,
+                w,
+                h,
+                &chips,
+                font_px,
+                &font_family,
+                fg,
+                dim_fg,
+                values_only,
+            );
         if !dwrite_ok {
             let colorkey_ok = colorkey_text
                 && draw_text_colorkey(
@@ -1822,7 +2021,17 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
                     bg,
                 );
             if !colorkey_ok {
-                draw_text_mask(&mut buf, w, h, &chips, font_px, &font_family, fg, dim_fg);
+                draw_text_mask(
+                    &mut buf,
+                    w,
+                    h,
+                    &chips,
+                    font_px,
+                    &font_family,
+                    fg,
+                    dim_fg,
+                    values_only,
+                );
             }
         }
     }
@@ -2607,58 +2816,113 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         }
         let mut tr = RECT::default();
         GetWindowRect(taskbar, &mut tr);
+        let task_w = (tr.right - tr.left).max(1);
         let task_h = (tr.bottom - tr.top).max(1);
-        let rows = cfg.rows.min(devices.len()).max(1);
+        let vertical = task_w < task_h;
         let dpi = screen_dpi();
-        let metrics = strip_metrics(task_h, rows, &cfg, dpi);
-        let h = metrics.height;
-        let row_h = metrics.row_h;
-        let effective_font = metrics.font_px;
-        let y = tr.top + (task_h - h) / 2;
         let transparent = cfg.background == "none";
-        let mut tray_left = tr.right - 190;
+        let own_hwnd = ui.hwnd;
+        let tip_hwnd = ui.tip_hwnd;
         let tray = FindWindowExW(
             taskbar,
             std::ptr::null_mut(),
             wide("TrayNotifyWnd").as_ptr(),
             std::ptr::null(),
         );
-        if !tray.is_null() {
-            let mut rr = RECT::default();
-            GetWindowRect(tray, &mut rr);
-            if rr.left > tr.left && rr.left < tr.right {
-                tray_left = rr.left;
+        let mut tray_rect = RECT::default();
+        let tray_exists = !tray.is_null() && GetWindowRect(tray, &mut tray_rect) != 0;
+        let h;
+        let row_h;
+        let rows;
+        let effective_font;
+        let x;
+        let y;
+        let width;
+        let laid_out;
+        let mut used_compact = cfg.style == "compact";
+        if vertical {
+            let (out, w, hh, font) = layout_chips_vertical(&devices, &cfg, task_w, task_h, dpi);
+            if out.is_empty() {
+                ui.shown = false;
+                clear_native_tooltips(&mut ui);
+                ShowWindow(ui.hwnd, SW_HIDE);
+                let msg = format!("strip hidden: vertical taskbar too narrow (thickness={task_w})");
+                set_diag_state(
+                    &mut ui,
+                    "WARN",
+                    &format!("hidden:no-room:vertical:{task_w}"),
+                    &msg,
+                );
+                return;
             }
-        }
-        let own_hwnd = ui.hwnd;
-        let tip_hwnd = ui.tip_hwnd;
-        let anchor_x = |width: i32, anchor: &str, offset_x: i32| -> i32 {
-            match anchor {
-                "taskbar-left" => tr.left + 8 + offset_x,
-                "taskbar-right" => tr.right - width - 8 - offset_x,
+            laid_out = out;
+            width = w;
+            h = hh;
+            effective_font = font;
+            row_h = laid_out.first().map(|c| c.h).unwrap_or(h);
+            rows = laid_out.len();
+            x = tr.left + (task_w - width) / 2;
+            let gap = 8;
+            y = match cfg.anchor.as_str() {
+                "taskbar-left" => tr.top + gap + cfg.offset_x,
+                "taskbar-right" => tr.bottom - h - gap - cfg.offset_x,
                 _ => {
-                    let limit = left_limit(taskbar, own_hwnd, tip_hwnd, &tr, tray_left);
-                    limit - width - 8 - offset_x
+                    if tray_exists {
+                        let tray_center = (tray_rect.top + tray_rect.bottom) / 2;
+                        let task_center = (tr.top + tr.bottom) / 2;
+                        if tray_center > task_center {
+                            tray_rect.top - h - gap - cfg.offset_x
+                        } else {
+                            tray_rect.bottom + gap + cfg.offset_x
+                        }
+                    } else {
+                        tr.bottom - h - gap - cfg.offset_x
+                    }
+                }
+            };
+            // Vertical layout is already the compact stacked icon+value form.
+            used_compact = false;
+        } else {
+            rows = devices.len().div_ceil(cfg.per_line.max(1)).max(1);
+            let metrics = strip_metrics(task_h, rows, &cfg, dpi);
+            h = metrics.height;
+            row_h = metrics.row_h;
+            effective_font = metrics.font_px;
+            y = tr.top + (task_h - h) / 2;
+            let mut tray_left = tr.right - 190;
+            if tray_exists && tray_rect.left > tr.left && tray_rect.left < tr.right {
+                tray_left = tray_rect.left;
+            }
+            let anchor_x = |width: i32, anchor: &str, offset_x: i32| -> i32 {
+                match anchor {
+                    "taskbar-left" => tr.left + 8 + offset_x,
+                    "taskbar-right" => tr.right - width - 8 - offset_x,
+                    _ => {
+                        let limit = left_limit(taskbar, own_hwnd, tip_hwnd, &tr, tray_left);
+                        limit - width - 8 - offset_x
+                    }
+                }
+            };
+            let (mut out, mut w) = layout_chips(&devices, &cfg, effective_font, row_h);
+            let mut computed_x = anchor_x(w, &cfg.anchor, cfg.offset_x);
+            if !taskbar_room_ok(computed_x, w, tr.left, tr.right) && cfg.style != "compact" {
+                // BatteryHub-like graceful fallback: first try the narrower
+                // icon+value style before giving up and hiding the strip.
+                let mut compact_cfg = cfg.clone();
+                compact_cfg.style = "compact".into();
+                let (compact_out, compact_width) =
+                    layout_chips(&devices, &compact_cfg, effective_font, row_h);
+                let compact_x = anchor_x(compact_width, &compact_cfg.anchor, compact_cfg.offset_x);
+                if taskbar_room_ok(compact_x, compact_width, tr.left, tr.right) {
+                    out = compact_out;
+                    w = compact_width;
+                    computed_x = compact_x;
+                    used_compact = true;
                 }
             }
-        };
-        let (mut laid_out, mut width) = layout_chips(&devices, &cfg, effective_font, row_h);
-        let mut x = anchor_x(width, &cfg.anchor, cfg.offset_x);
-        let mut used_compact = cfg.style == "compact";
-        if !taskbar_room_ok(x, width, tr.left, tr.right) && cfg.style != "compact" {
-            // BatteryHub-like graceful fallback: first try the narrower
-            // icon-only style before giving up and hiding the strip.
-            let mut compact_cfg = cfg.clone();
-            compact_cfg.style = "compact".into();
-            let (compact_out, compact_width) =
-                layout_chips(&devices, &compact_cfg, effective_font, row_h);
-            let compact_x = anchor_x(compact_width, &compact_cfg.anchor, compact_cfg.offset_x);
-            if taskbar_room_ok(compact_x, compact_width, tr.left, tr.right) {
-                laid_out = compact_out;
-                width = compact_width;
-                x = compact_x;
-                used_compact = true;
-            }
+            laid_out = out;
+            width = w;
+            x = computed_x;
         }
         devices = laid_out;
         if used_compact {
@@ -2666,13 +2930,28 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             // untouched and the next refresh resets ui.config from disk.
             ui.config.style = "compact".into();
         }
-        if !taskbar_room_ok(x, width, tr.left, tr.right) {
+        let room_ok = if vertical {
+            let margin = 4;
+            x >= tr.left + margin
+                && x + width <= tr.right - margin
+                && y >= tr.top + margin
+                && y + h <= tr.bottom - margin
+        } else {
+            taskbar_room_ok(x, width, tr.left, tr.right)
+                && y >= tr.top + 3
+                && y + h <= tr.bottom - 3
+        };
+        if !room_ok {
             ui.shown = false;
             clear_native_tooltips(&mut ui);
             ShowWindow(ui.hwnd, SW_HIDE);
             let msg = format!(
-                "strip hidden: insufficient taskbar room (needed width={width}, x={x}, taskbar=[{},{})",
-                tr.left, tr.right
+                "strip hidden: insufficient taskbar room (needed {width}x{h}, at ({x},{y}), taskbar=[{},{})-({},{})), orientation={}",
+                tr.left,
+                tr.top,
+                tr.right,
+                tr.bottom,
+                if vertical { "vertical" } else { "horizontal" }
             );
             set_diag_state(
                 &mut ui,
@@ -3691,7 +3970,7 @@ mod tests {
         let cfg = TaskbarConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.style, "text");
-        assert_eq!(cfg.rows, 2);
+        assert_eq!(cfg.per_line, 2);
         assert_eq!(cfg.background, "none");
         assert_eq!(cfg.font_family, "Microsoft YaHei");
         assert_eq!(cfg.font_render, "gdi");
@@ -3722,11 +4001,13 @@ mod tests {
         assert_eq!(cfg.font_unit, "pt");
         assert_eq!(cfg.font_px, 12);
         assert_eq!(cfg.item_gap, 6);
-        assert_eq!(cfg.rows, 2);
+        assert_eq!(cfg.per_line, 2);
         assert!(cfg.dim_sleeping);
         assert_eq!(cfg.stale_grace_secs, 300);
         assert_eq!(cfg.low_battery_threshold, 20);
         assert!(cfg.history_enabled);
+        let legacy: TaskbarConfig = toml::from_str("rows = 3\n").unwrap();
+        assert_eq!(legacy.normalized().per_line, 3);
     }
 
     #[test]
@@ -3745,7 +4026,7 @@ mod tests {
             sort: "bogus".into(),
             anchor: "bogus".into(),
             offset_x: -5000,
-            rows: 99,
+            per_line: 99,
             font_pt: 1,
             font_px: 99,
             font_unit: "em".into(),
@@ -3765,7 +4046,7 @@ mod tests {
         assert_eq!(cfg.sort, "pack");
         assert_eq!(cfg.anchor, "tray-left");
         assert_eq!(cfg.offset_x, -1000);
-        assert_eq!(cfg.rows, 3);
+        assert_eq!(cfg.per_line, 4);
         assert_eq!(cfg.font_pt, 5);
         assert_eq!(cfg.font_px, 32);
         assert_eq!(cfg.font_unit, "pt");
@@ -3782,7 +4063,7 @@ mod tests {
         let low = TaskbarConfig {
             max_devices: 0,
             offset_x: 5000,
-            rows: 0,
+            per_line: 0,
             font_pt: -3,
             font_px: 1,
             item_gap: -1,
@@ -3790,7 +4071,7 @@ mod tests {
         }
         .normalized();
         assert_eq!(low.max_devices, 1);
-        assert_eq!(low.rows, 1);
+        assert_eq!(low.per_line, 1);
         assert_eq!(low.offset_x, 1000);
         assert_eq!(low.font_pt, 5);
         assert_eq!(low.font_px, 6);
@@ -4400,6 +4681,7 @@ mod tests {
             &cfg.font_family,
             rgb(31, 31, 31),
             rgb(120, 120, 120),
+            false,
         );
         assert!(ok, "DirectWrite experimental path should initialize");
         assert_ne!(
@@ -4576,6 +4858,7 @@ mod tests {
                 icon_x: 0,
                 name_x: 0,
                 value_x: 0,
+                stacked: false,
             })
             .collect()
     }
@@ -4836,7 +5119,8 @@ unit = "charge"
                     }
                 }
                 assert_eq!(out[0].y, 0);
-                assert_eq!(out[1].y, 16);
+                assert_eq!(out[1].y, 0);
+                assert!(out[1].x > out[0].x);
                 SelectObject(dc, old);
                 DeleteObject(font as _);
                 ReleaseDC(std::ptr::null_mut(), dc);
@@ -4847,9 +5131,10 @@ unit = "charge"
         let (out, width) = layout_chips(&chips, &cfg, 12, 16);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].y, 0);
-        assert_eq!(out[1].y, 16);
-        assert_eq!(out[2].y, 0);
-        assert!(out[2].x > out[0].x);
+        assert_eq!(out[1].y, 0);
+        assert_eq!(out[2].y, 16);
+        assert!(out[1].x > out[0].x);
+        assert_eq!(out[2].x, out[0].x);
         assert_eq!(out[0].x, dpi_scale(8, screen_dpi()));
         assert!(out.iter().all(|c| c.x + c.w <= width));
     }
@@ -4871,7 +5156,7 @@ unit = "charge"
     }
 
     #[test]
-    fn compact_style_is_icon_only_and_narrower_than_text() {
+    fn compact_style_shows_icon_and_battery_and_stays_narrower_than_text() {
         let chips = sample_chips();
         let compact_cfg = TaskbarConfig {
             style: "compact".into(),
@@ -4882,18 +5167,49 @@ unit = "charge"
         assert_eq!(out.len(), 3);
         assert!(width < text_width, "compact={width}, text={text_width}");
         assert!(out.iter().all(|c| c.x + c.w <= width));
-        assert!(out.iter().all(|c| c.w >= 14 && c.w <= 20));
-        assert!(
-            out.iter()
-                .all(|c| c.icon_x >= c.x && c.icon_x + c.w <= c.x + c.w)
-        );
+        assert!(out.iter().all(|c| c.w > 20));
+        assert!(out.iter().all(|c| c.icon_x == c.x));
+        assert!(out.iter().all(|c| c.value_x > c.icon_x));
         assert_eq!(out[0].y, 0);
-        assert_eq!(out[1].y, 16);
+        assert_eq!(out[1].y, 0);
+        assert_eq!(out[2].y, 16);
         assert_eq!(
             compact_cfg.normalized().style,
             "compact",
             "compact must survive config normalization"
         );
+    }
+
+    #[test]
+    fn vertical_layout_stacks_icon_and_battery_and_falls_back_to_one_column() {
+        let chips = sample_chips();
+        let cfg = TaskbarConfig::default();
+        // A typical vertical taskbar is only 48px thick: two columns of cells
+        // would not fit, so all three devices stay in one column.
+        let (out, width, height, font_px) = layout_chips_vertical(&chips, &cfg, 48, 1080, 96);
+        assert_eq!(out.len(), 3);
+        assert!(font_px >= 8);
+        assert!(
+            width <= 40,
+            "vertical width={width} must leave margins in 48px"
+        );
+        assert!(height > 3 * 20, "height={height}");
+        assert!(out.iter().all(|c| c.stacked));
+        assert!(
+            out.iter()
+                .all(|c| c.icon_x >= c.x && c.icon_x + 14 <= c.x + c.w + 1)
+        );
+        assert!(out.iter().all(|c| c.value_x >= c.x));
+        assert_eq!(out[0].x, out[1].x);
+        assert_eq!(out[1].x, out[2].x);
+        assert!(out[1].y > out[0].y);
+        assert!(out[2].y > out[1].y);
+        // Wide vertical taskbar can fit both columns when per_line=2.
+        let (wide, wide_width, _, _) = layout_chips_vertical(&chips, &cfg, 120, 1080, 96);
+        assert_eq!(wide.len(), 3);
+        assert!(wide_width > width);
+        assert!(wide[2].x > wide[0].x);
+        assert_eq!(wide[2].y, wide[0].y);
     }
 
     #[test]

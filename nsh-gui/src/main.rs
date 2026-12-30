@@ -2325,7 +2325,14 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
     }
     {
         channel.handle("taskbar.get", move |call| {
-            call.resolve(serde_json::to_value(taskbar_strip::load_config()).unwrap_or_default());
+            let mut value = serde_json::to_value(taskbar_strip::load_config()).unwrap_or_default();
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "orientation".into(),
+                    serde_json::json!(taskbar_strip::taskbar_orientation()),
+                );
+            }
+            call.resolve(value);
         });
     }
     {

@@ -1208,6 +1208,7 @@ pub fn listen_push(
     cap_name: &str,
     sink: crate::listener::Values,
     key: String,
+    generation: u64,
 ) -> Result<(), String> {
     let cap = pack
         .capabilities
@@ -1252,6 +1253,7 @@ pub fn listen_push(
                     if let Ok(mut m) = sink.lock() {
                         m.insert(key.clone(), v);
                     }
+                    crate::listener::mark_updated(generation, &key);
                 }
             }
             _ => {} // 超时：设备空闲，继续等

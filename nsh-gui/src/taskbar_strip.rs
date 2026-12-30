@@ -39,6 +39,9 @@ use windows_sys::Win32::UI::Controls::{
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTM_POP, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW,
     TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -105,7 +108,7 @@ pub struct DeviceOverride {
     pub hidden: bool,
     #[serde(default)]
     pub name: String,
-    /// None = follow the global threshold; Some(5..=40) overrides it.
+    /// None = follow the global threshold; Some(5..=100) overrides it.
     #[serde(default)]
     pub alert_threshold: Option<i32>,
     /// Per-device notification mute (does not hide the strip item).
@@ -149,7 +152,7 @@ pub struct TaskbarConfig {
     pub keep_disconnected: bool,
     /// Enable low-battery alerts (log + optional sound) once per discharge.
     pub low_battery_alert: bool,
-    /// Alert threshold in percent (5-40).
+    /// Alert threshold in percent (5-100).
     pub low_battery_threshold: i32,
     /// Also beep when a low-battery alert fires.
     pub low_battery_sound: bool,
@@ -267,12 +270,12 @@ impl TaskbarConfig {
         }
         self.item_gap = self.item_gap.clamp(0, 80);
         self.stale_grace_secs = self.stale_grace_secs.min(3600);
-        self.low_battery_threshold = self.low_battery_threshold.clamp(5, 40);
+        self.low_battery_threshold = self.low_battery_threshold.clamp(5, 100);
         self.device_overrides.retain(|id, _| !id.trim().is_empty());
         for ov in self.device_overrides.values_mut() {
             ov.name = ov.name.trim().chars().take(40).collect();
             if let Some(threshold) = ov.alert_threshold {
-                ov.alert_threshold = Some(threshold.clamp(5, 40));
+                ov.alert_threshold = Some(threshold.clamp(5, 100));
             }
         }
         for icon in self.icons.values_mut() {
@@ -798,6 +801,17 @@ fn measure_text(dc: HDC, text: &str) -> i32 {
 
 fn screen_dpi() -> i32 {
     unsafe {
+        // GetDC(NULL)/GetDeviceCaps stays at the system DPI in a PMv2 thread
+        // after the user changes the primary display's scaling at runtime
+        // (e.g. 125% -> 200%), so the strip kept 15px text in a 40px window.
+        // Query the actual strip window DPI; it follows the monitor change.
+        let hwnd = TASKBAR_HWND.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            let d = GetDpiForWindow(hwnd);
+            if d >= 96 {
+                return d as i32;
+            }
+        }
         let dc = GetDC(std::ptr::null_mut());
         let d = GetDeviceCaps(dc, LOGPIXELSY as i32);
         ReleaseDC(std::ptr::null_mut(), dc);
@@ -1080,6 +1094,50 @@ struct DeviceSnapshot {
     connected: BTreeSet<String>,
 }
 
+/// Debug-only test hook: feed deterministic `pack=pct,charging` lines through
+/// `CROSSHID_TEST_BATTERY_FILE` so full-charge/low-battery alert transitions
+/// can be exercised without waiting for a physical battery. Never compiled
+/// into release builds.
+#[cfg(debug_assertions)]
+fn apply_test_battery_override_text(devices: &mut [Chip], text: &str) {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((pack, spec)) = line.split_once('=') else {
+            continue;
+        };
+        let mut parts = spec.split(',');
+        let Some(pct) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let charging = matches!(
+            parts.next().map(str::trim),
+            Some("1" | "true" | "charging" | "on")
+        );
+        if let Some(chip) = devices.iter_mut().find(|c| c.pack == pack.trim()) {
+            chip.pct = pct;
+            chip.charging = charging;
+            chip.stale = false;
+            chip.age_secs = 0;
+            chip.low = false;
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn apply_test_battery_override(devices: &mut [Chip]) {
+    if let Ok(path) = std::env::var("CROSSHID_TEST_BATTERY_FILE")
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        apply_test_battery_override_text(devices, &text);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn apply_test_battery_override(_devices: &mut [Chip]) {}
+
 fn collect_devices(state: &crate::State, cfg: &TaskbarConfig) -> DeviceSnapshot {
     collect_devices_snapshot_with(state, cfg, |pack| {
         matches!(
@@ -1118,6 +1176,8 @@ fn collect_devices_snapshot_with(
             .collect()
     };
     let values = state.current_values().lock().unwrap().clone();
+    let now = now_ms();
+    let grace_ms = cfg.stale_grace_secs as u64 * 1000;
     let mut out = Vec::new();
     let mut connected_ids = BTreeSet::new();
     for (pack, name, model, dir) in entries {
@@ -1157,15 +1217,23 @@ fn collect_devices_snapshot_with(
             }
             if let Some(pct) = values.get(&format!("{id}:{key}")).copied() {
                 let icon = resolve_icon(&pack, &dir, cfg);
+                let updated_at = crate::listener::last_update_ms(&format!("{id}:{key}"));
+                let (stale, age_secs) = match updated_at {
+                    Some(t) if cfg.stale_grace_secs > 0 => {
+                        let age = now.saturating_sub(t);
+                        (age > grace_ms, age / 1000)
+                    }
+                    _ => (false, 0),
+                };
                 out.push(Chip {
                     pack: id.clone(),
                     name: name.clone(),
                     short: short.clone(),
                     pct,
-                    stale: false,
-                    age_secs: 0,
+                    stale,
+                    age_secs,
                     low: false,
-                    charging,
+                    charging: charging && !stale,
                     icon,
                     x: 0,
                     y: 0,
@@ -1273,12 +1341,14 @@ fn draw_text_mask(
         SetBkMode(mem, 1);
         SetTextColor(mem, rgb(255, 255, 255));
         for chip in chips {
+            let single_row = chip.h > font_px * 2;
+            let v_off = if single_row { 1 } else { 0 };
             let name = wide(&chip.short);
             let mut rc = RECT {
                 left: chip.name_x,
-                top: chip.y,
+                top: chip.y + v_off,
                 right: chip.x + chip.w,
-                bottom: chip.y + chip.h,
+                bottom: chip.y + chip.h + v_off,
             };
             DrawTextW(
                 mem,
@@ -1290,9 +1360,9 @@ fn draw_text_mask(
             let value = wide(&value_text(chip));
             let mut rv = RECT {
                 left: chip.value_x,
-                top: chip.y,
+                top: chip.y + v_off,
                 right: chip.x + chip.w,
-                bottom: chip.y + chip.h,
+                bottom: chip.y + chip.h + v_off,
             };
             DrawTextW(
                 mem,
@@ -1412,14 +1482,19 @@ fn draw_text_colorkey(
         let old_font = SelectObject(mem, font as _);
         SetBkMode(mem, 1);
         for chip in chips {
+            // Center the visible GDI glyphs in each row at every DPI. The old
+            // fixed -1px tweak was tuned at 96 DPI and left two-row layouts
+            // ~1.5 logical px high (visible as uneven top/bottom spacing at
+            // 200%); scale the optical correction with the current monitor.
+            let v_off = dpi_scale(1, screen_dpi()).max(1);
             let color = if chip.stale { dim_fg } else { fg };
             SetTextColor(mem, color);
             let name = wide(&chip.short);
             let mut rc = RECT {
                 left: chip.name_x,
-                top: chip.y - 1,
+                top: chip.y + v_off,
                 right: chip.x + chip.w,
-                bottom: chip.y + chip.h - 1,
+                bottom: chip.y + chip.h + v_off,
             };
             DrawTextW(
                 mem,
@@ -1431,9 +1506,9 @@ fn draw_text_colorkey(
             let value = wide(&value_text(chip));
             let mut rv = RECT {
                 left: chip.value_x,
-                top: chip.y - 1,
+                top: chip.y + v_off,
                 right: chip.x + chip.w,
-                bottom: chip.y + chip.h - 1,
+                bottom: chip.y + chip.h + v_off,
             };
             DrawTextW(
                 mem,
@@ -1782,6 +1857,7 @@ struct LeftLimitCtx {
     own: HWND,
     tip: HWND,
     pid: u32,
+    taskbar_pid: u32,
     top: i32,
     bottom: i32,
     left: i32,
@@ -1804,6 +1880,14 @@ unsafe extern "system" fn enum_left_limit(hwnd: HWND, lparam: LPARAM) -> i32 {
     // popup, which can be recreated/replaced by comctl32) become a left-limit
     // anchor and push our strip left.
     if pid == ctx.pid {
+        return 1;
+    }
+    // Ignore Explorer's own taskbar children (Start/search/pinned buttons,
+    // XAML host, tray, etc.). After a taskbar rebuild some of them are thin
+    // enough to pass the geometry filter; treating MSTaskSwWClass as a
+    // TrafficMonitor-style widget pushed our strip to the far left and into
+    // compact fallback (especially visible after switching to dark theme).
+    if pid == ctx.taskbar_pid {
         return 1;
     }
     let mut r = RECT::default();
@@ -1834,6 +1918,13 @@ fn left_limit(taskbar: HWND, own: HWND, tip: HWND, taskbar_rect: &RECT, tray_lef
         own,
         tip,
         pid: std::process::id(),
+        taskbar_pid: {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(taskbar, &mut pid);
+            }
+            pid
+        },
         top: taskbar_rect.top,
         bottom: taskbar_rect.bottom,
         left: tray_left,
@@ -1846,6 +1937,44 @@ fn left_limit(taskbar: HWND, own: HWND, tip: HWND, taskbar_rect: &RECT, tray_lef
         EnumChildWindows(taskbar, Some(enum_left_limit), &mut ctx as *mut _ as isize);
     }
     ctx.left
+}
+
+struct OwnTooltipProbe {
+    pid: u32,
+    visible: bool,
+}
+
+unsafe extern "system" fn enum_own_tooltip(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let probe = unsafe { &mut *(lparam as *mut OwnTooltipProbe) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != probe.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
+    }
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+    let target = wide("tooltips_class32");
+    if n > 0 && cls[..n as usize] == target[..target.len() - 1] {
+        probe.visible = true;
+        return 0;
+    }
+    1
+}
+
+fn own_tooltip_visible() -> bool {
+    let mut probe = OwnTooltipProbe {
+        pid: std::process::id(),
+        visible: false,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_own_tooltip),
+            &mut probe as *mut OwnTooltipProbe as isize,
+        );
+    }
+    probe.visible
 }
 
 fn refresh(ctx: &Arc<Ctx>) {
@@ -2255,16 +2384,19 @@ fn refresh_with_devices(ctx: &Arc<Ctx>, cfg: TaskbarConfig, devices: Vec<Chip>) 
 
 fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSnapshot) {
     let mut ui = ctx.ui.lock().unwrap();
-    let mut devices = snapshot.fresh;
+    let (fresh_now, stale_now): (Vec<Chip>, Vec<Chip>) =
+        snapshot.fresh.into_iter().partition(|c| !c.stale);
+    let mut devices = fresh_now;
     ui.config = cfg.clone();
     if cfg.enabled {
-        devices = merge_last_known(
-            devices,
-            &mut ui.last_known,
-            &cfg,
-            now_ms(),
-            &snapshot.connected,
-        );
+        let now = now_ms();
+        for chip in &stale_now {
+            ui.last_known.remove(&chip.pack);
+        }
+        devices = merge_last_known(devices, &mut ui.last_known, &cfg, now, &snapshot.connected);
+        devices.extend(stale_now);
+        apply_test_battery_override(&mut devices);
+        sort_and_limit(&mut devices, &cfg);
         devices.retain(|c| !cfg.device_overrides.get(&c.pack).is_some_and(|o| o.hidden));
         ui.last_known
             .retain(|pack, _| !cfg.device_overrides.get(pack).is_some_and(|o| o.hidden));
@@ -2311,6 +2443,14 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
                         "WARN",
                         &format!(
                             "toast notification failed: kind={} pack={}",
+                            event.kind, event.pack
+                        ),
+                    );
+                } else {
+                    log_line(
+                        "INFO",
+                        &format!(
+                            "toast notification shown: kind={} pack={}",
                             event.kind, event.pack
                         ),
                     );
@@ -2477,40 +2617,50 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             );
             return;
         }
-        let screen = GetDC(std::ptr::null_mut());
-        // Sample the taskbar color at the strip's own location (top margin,
-        // above the glyphs) instead of the far-left edge of the taskbar. The
-        // wallpaper/taskbar tint varies horizontally; a far-left sample gave
-        // the ClearType matte a distinctly bluer/lighter value than the
-        // pixels actually behind the strip, which made our edges look
-        // over-sharp with a light halo.
-        let sample_points = [
-            (x + 2, y + 2),
-            (x + width / 2, y + 2),
-            (x + width - 3, y + 2),
-        ];
-        let mut sum_r = 0u32;
-        let mut sum_g = 0u32;
-        let mut sum_b = 0u32;
-        let mut valid_samples = 0u32;
-        for (sx, sy) in sample_points {
-            let c = GetPixel(screen, sx, sy);
-            if c != u32::MAX {
-                sum_r += c & 0xff;
-                sum_g += (c >> 8) & 0xff;
-                sum_b += (c >> 16) & 0xff;
-                valid_samples += 1;
+        // While our native tooltip is visible (including its close animation),
+        // GetPixel at the strip location can see the tooltip's light surface or
+        // shadow instead of the taskbar. That makes contrast_color pick dark
+        // text for the dark taskbar and the strip briefly looks unreadable.
+        // Keep the last valid taskbar-derived colors until the tooltip is gone.
+        let mut sampled = if ui.shown && ui.bg != 0 && own_tooltip_visible() {
+            ui.bg
+        } else {
+            let screen = GetDC(std::ptr::null_mut());
+            // Sample the taskbar color at the strip's own location (top margin,
+            // above the glyphs) instead of the far-left edge of the taskbar. The
+            // wallpaper/taskbar tint varies horizontally; a far-left sample gave
+            // the ClearType matte a distinctly bluer/lighter value than the
+            // pixels actually behind the strip, which made our edges look
+            // over-sharp with a light halo.
+            let sample_points = [
+                (x + 2, y + 2),
+                (x + width / 2, y + 2),
+                (x + width - 3, y + 2),
+            ];
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            let mut valid_samples = 0u32;
+            for (sx, sy) in sample_points {
+                let c = GetPixel(screen, sx, sy);
+                if c != u32::MAX {
+                    sum_r += c & 0xff;
+                    sum_g += (c >> 8) & 0xff;
+                    sum_b += (c >> 16) & 0xff;
+                    valid_samples += 1;
+                }
             }
-        }
-        let mut sampled = match (
-            sum_r.checked_div(valid_samples),
-            sum_g.checked_div(valid_samples),
-            sum_b.checked_div(valid_samples),
-        ) {
-            (Some(r), Some(g), Some(b)) => rgb(r as u8, g as u8, b as u8),
-            _ => u32::MAX,
+            let sampled = match (
+                sum_r.checked_div(valid_samples),
+                sum_g.checked_div(valid_samples),
+                sum_b.checked_div(valid_samples),
+            ) {
+                (Some(r), Some(g), Some(b)) => rgb(r as u8, g as u8, b as u8),
+                _ => u32::MAX,
+            };
+            ReleaseDC(std::ptr::null_mut(), screen);
+            sampled
         };
-        ReleaseDC(std::ptr::null_mut(), screen);
         if sampled == u32::MAX {
             sampled = rgb(243, 243, 243);
             if !ui.diag.invalid_sample_logged {
@@ -2722,19 +2872,20 @@ fn age_text(secs: u64) -> String {
     }
 }
 
-/// Only supplemental information is exposed through the Windows-native
-/// tooltip: normal connected values already appear on the taskbar strip.
-fn native_tip_text(ui: &Ui, chip: &Chip) -> Option<String> {
+/// Native tooltip line: always include the base device name and battery level,
+/// then append the most relevant state/supplemental detail.
+fn native_tip_text(ui: &Ui, chip: &Chip) -> String {
+    let base = format!("{} · 电量 {}%", chip.name, chip.pct);
     if chip.stale {
-        return Some(format!(
+        return format!(
             "{} · 上次读数 {} · 电量 {}%（可能休眠或暂无新读数）",
             chip.name,
             age_text(chip.age_secs),
             chip.pct
-        ));
+        );
     }
     if chip.charging {
-        return Some(format!("{} · 充电中 · 电量 {}%", chip.name, chip.pct));
+        return format!("{base} · 充电中");
     }
     if (1..100).contains(&chip.pct)
         && ui.config.history_enabled
@@ -2744,13 +2895,12 @@ fn native_tip_text(ui: &Ui, chip: &Chip) -> Option<String> {
             now_ms() / 1000,
         )
     {
-        return Some(format!(
-            "{} · 预计还可 {}",
-            chip.name,
+        return format!(
+            "{base} · 预计还可 {}",
             crate::battery_history::eta_text(minutes)
-        ));
+        );
     }
-    None
+    base
 }
 
 fn make_tool_info(strip: HWND, tool: &mut NativeTipTool) -> TTTOOLINFOW {
@@ -2771,18 +2921,15 @@ fn make_tool_info(strip: HWND, tool: &mut NativeTipTool) -> TTTOOLINFOW {
 /// (not one tiny tool rect per row). A whole-strip rect lets the system place
 /// the tooltip above the taskbar strip instead of inside the row band where it
 /// would cover the strip itself or neighboring taskbar widgets. Only
-/// supplemental lines are included; with none, the tool is removed entirely.
+/// every visible chip contributes a base line (plus state/ETA when available);
+/// with no chips, the tool is removed entirely.
 fn sync_native_tooltips(ui: &mut Ui) {
     let tip = ui.tip_hwnd;
     if tip.is_null() {
         return;
     }
     let strip = ui.hwnd;
-    let lines: Vec<String> = ui
-        .chips
-        .iter()
-        .filter_map(|chip| native_tip_text(ui, chip))
-        .collect();
+    let lines = native_tip_lines(ui);
     let mut desired: BTreeMap<String, (RECT, String)> = BTreeMap::new();
     if !lines.is_empty() {
         desired.insert(
@@ -2889,6 +3036,13 @@ fn sync_native_tooltips(ui: &mut Ui) {
             ui.tip_tools.insert(pack, tool);
         }
     }
+}
+
+fn native_tip_lines(ui: &Ui) -> Vec<String> {
+    ui.chips
+        .iter()
+        .map(|chip| native_tip_text(ui, chip))
+        .collect()
 }
 
 fn clear_native_tooltips(ui: &mut Ui) {
@@ -3315,6 +3469,11 @@ pub fn start(state: Arc<crate::State>) {
     let _ = std::thread::Builder::new()
         .name("crosshid-taskbar-strip".into())
         .spawn(move || unsafe {
+            // State loading starts this thread before NSH may finish setting up
+            // its own DPI context; an unaware strip window is bitmap-stretched
+            // by DWM at 125%+ and looks blurry. Opt this thread into PMv2 so
+            // the layered strip is rendered at native pixels with the real DPI.
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             log_line(
                 "INFO",
                 &format!("taskbar thread started; log={}", log_path().display()),
@@ -3506,7 +3665,7 @@ mod tests {
         assert_eq!(cfg.value_align, "left");
         assert_eq!(cfg.item_gap, 80);
         assert_eq!(cfg.stale_grace_secs, 3600);
-        assert_eq!(cfg.low_battery_threshold, 40);
+        assert_eq!(cfg.low_battery_threshold, 100);
         assert_eq!(cfg.icons["pack"].mode, "auto");
         assert_eq!(cfg.icons["pack"].path, "icon.png");
 
@@ -3611,21 +3770,20 @@ mod tests {
     }
 
     #[test]
-    fn native_tip_text_only_exposes_supplemental_info() {
+    fn native_tip_text_always_has_base_and_appends_status() {
         let ui = Ui::default();
         let mut chip = sample_chips()[0].clone();
-        // Normal connected and low states are already visible on the strip.
-        assert!(native_tip_text(&ui, &chip).is_none());
+        assert_eq!(native_tip_text(&ui, &chip), "Device 0 · 电量 54%");
         chip.charging = true;
-        let charging = native_tip_text(&ui, &chip).expect("charging tooltip text");
+        let charging = native_tip_text(&ui, &chip);
+        assert!(charging.contains("电量 54%"), "{charging}");
         assert!(charging.contains("充电中"), "{charging}");
         chip.charging = false;
         chip.low = true;
-        assert!(native_tip_text(&ui, &chip).is_none());
-        // Stale age is supplemental and uses the native tooltip text helper.
+        assert_eq!(native_tip_text(&ui, &chip), "Device 0 · 电量 54%");
         chip.stale = true;
         chip.age_secs = 300;
-        let text = native_tip_text(&ui, &chip).expect("stale tooltip text");
+        let text = native_tip_text(&ui, &chip);
         assert!(text.contains("上次读数 5 分钟前"), "{text}");
         assert!(text.contains("54%"), "{text}");
     }
@@ -3665,11 +3823,47 @@ mod tests {
             },
         );
         let chip = sample_chips()[0].clone();
-        let text = native_tip_text(&ui, &chip).expect("ETA tooltip text");
+        let text = native_tip_text(&ui, &chip);
+        assert!(text.contains("电量 54%"), "{text}");
         assert!(text.contains("预计还可 约"), "{text}");
         let mut full = chip;
         full.pct = 100;
-        assert!(native_tip_text(&ui, &full).is_none());
+        assert_eq!(native_tip_text(&ui, &full), "Device 0 · 电量 100%");
+    }
+
+    #[test]
+    fn native_tip_lines_aggregates_all_devices_with_state_details() {
+        let mut chips = sample_chips();
+        let mut ui = Ui {
+            config: TaskbarConfig::default(),
+            ..Ui::default()
+        };
+        chips[0].stale = true;
+        chips[0].age_secs = 120;
+        chips[1].charging = true;
+        chips[2].low = true;
+        ui.chips = chips;
+        let lines = native_tip_lines(&ui);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("上次读数 2 分钟前"), "{lines:?}");
+        assert!(lines[1].contains("充电中"), "{lines:?}");
+        assert_eq!(lines[2], "Device 2 · 电量 56%");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_test_battery_override_updates_only_known_packs() {
+        let mut chips = sample_chips();
+        apply_test_battery_override_text(
+            &mut chips,
+            "pack0=100,1 # charging full\npack1=9,0\nmissing.pack=50,true\n",
+        );
+        assert_eq!(chips.len(), 3);
+        assert_eq!(chips[0].pct, 100);
+        assert!(chips[0].charging);
+        assert_eq!(chips[1].pct, 9);
+        assert!(!chips[1].charging);
+        assert_eq!(chips[2].pct, 56);
     }
 
     #[test]

@@ -850,6 +850,7 @@ function App() {
 
   let taskbarSaveTimer: any = null;
   let taskbarSaveSeq = 0;
+  let taskbarSavePending = false;
   function taskbarField(field: string, value: any) {
     const cfg = taskbarConfig();
     if (!cfg) return;
@@ -874,7 +875,14 @@ function App() {
 
   async function saveTaskbarConfig() {
     const cfg = taskbarConfig();
-    if (!cfg || taskbarSaving()) return;
+    if (!cfg) return;
+    if (taskbarSaving()) {
+      // An auto-save request can arrive while the previous request is in
+      // flight (especially while typing a device name). Don't drop it: run
+      // one more save with the latest draft as soon as this request finishes.
+      taskbarSavePending = true;
+      return;
+    }
     const seq = ++taskbarSaveSeq;
     taskbarSaving.set(true);
     try {
@@ -888,7 +896,13 @@ function App() {
     } catch (e: any) {
       if (seq === taskbarSaveSeq) taskbarMsg.set("保存失败: " + (e.message || e));
     } finally {
-      if (seq === taskbarSaveSeq) taskbarSaving.set(false);
+      // This request owns the in-flight flag, even when a newer keystroke made
+      // its response stale. Always release it, then flush the pending draft.
+      taskbarSaving.set(false);
+      if (taskbarSavePending) {
+        taskbarSavePending = false;
+        void saveTaskbarConfig();
+      }
     }
   }
 
@@ -1872,7 +1886,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (taskbarConfig().low_battery_alert ?? true) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>阈值(%)</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>阈值(5–100%)</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
@@ -2473,7 +2487,7 @@ function App() {
                         <Text class="text-xs" style={{ color: (deviceOverrideFor(iconEditorPack()).hidden ?? false) === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Text class="text-xs" style={{ color: "#8b93a1" }}>提醒阈值(%)</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>提醒阈值(5–100%)</Text>
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#14161a", color: "#e6e8ec" }}

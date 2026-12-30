@@ -11,9 +11,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::device;
 use crate::pack::DevicePack;
@@ -24,10 +24,45 @@ pub type Values = Arc<Mutex<HashMap<String, i64>>>;
 /// 在下一个轮询周期前退出，推送线程在下一次底层读取返回后退出），且旧线程
 /// 只写入旧 Values 映射，不会污染热重载后的新状态。
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static LAST_UPDATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn last_update_map() -> &'static Mutex<HashMap<String, u64>> {
+    LAST_UPDATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn mark_updated(generation: u64, key: &str) {
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    if let Ok(mut updates) = last_update_map().lock() {
+        updates.insert(format!("{generation}:{key}"), now_ms());
+    }
+}
+
+/// Timestamp of the last actual report/poll update for a listener value key
+/// (`<pack>:<capability>`) in the current generation. None means no timestamp
+/// was recorded (e.g. a test inserted the value directly).
+pub fn last_update_ms(key: &str) -> Option<u64> {
+    let generation = GENERATION.load(Ordering::SeqCst);
+    last_update_map()
+        .lock()
+        .ok()
+        .and_then(|updates| updates.get(&format!("{generation}:{key}")).copied())
+}
 
 /// 为设备包里所有 `listen` 能力启动后台更新线程。
 pub fn spawn_all(packs: Vec<Arc<DevicePack>>) -> Values {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut updates) = last_update_map().lock() {
+        updates.clear();
+    }
     let values: Values = Arc::new(Mutex::new(HashMap::new()));
 
     for pack in packs {
@@ -62,6 +97,7 @@ pub fn spawn_all(packs: Vec<Arc<DevicePack>>) -> Values {
                             if let Ok(mut m) = sink.lock() {
                                 m.insert(key.clone(), v);
                             }
+                            mark_updated(generation, &key);
                         }
                     }
                     // Sleep in short slices so a superseded generation exits soon.
@@ -80,7 +116,9 @@ pub fn spawn_all(packs: Vec<Arc<DevicePack>>) -> Values {
                     if GENERATION.load(Ordering::SeqCst) != generation {
                         return;
                     }
-                    if let Err(e) = device::listen_push(&pack, &cap_name, sink, key.clone()) {
+                    if let Err(e) =
+                        device::listen_push(&pack, &cap_name, sink, key.clone(), generation)
+                    {
                         if GENERATION.load(Ordering::SeqCst) == generation {
                             eprintln!("[listener] {key}: {e}");
                         }

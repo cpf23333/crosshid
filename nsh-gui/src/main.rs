@@ -2391,7 +2391,9 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             }
             call.resolve(value);
         });
+        let monitors_state = state.clone();
         channel.handle("taskbar.monitors", move |call| {
+            taskbar_strip::ensure_strips_for_monitors(monitors_state.clone());
             call.resolve(serde_json::json!({
                 "monitors": taskbar_strip::list_taskbar_monitors(),
             }));

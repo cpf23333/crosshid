@@ -198,9 +198,10 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 
 - **主窗口**：原版风格 header + 左侧设备列表 + 右侧设备面板 + 底部状态栏；设备 HTML 用设备包自己的 `ui/`。
 - **任务栏电量条（Windows）**：
-  - 原生 Win32 分层窗口挂靠任务栏，支持主任务栏 `Shell_TrayWnd` 或设置中选择的副任务栏
-    `Shell_SecondaryTrayWnd`（含不同 DPI/方向）；支持任务栏在上/下/左/右四边，水平任务栏按
-    「每行设备数」排布，垂直任务栏使用紧凑堆叠单元（图标在上、电量与充电 ⚡ 在下）。
+  - 原生 Win32 分层窗口挂靠任务栏，支持主任务栏 `Shell_TrayWnd` 和副任务栏 `Shell_SecondaryTrayWnd`；
+    设置页「显示任务栏」可多选，在多个任务栏**同时显示多条**电量条，每条独立处理 DPI/方向/全屏/置顶/tooltip。
+    支持任务栏在上/下/左/右四边，水平任务栏按「每行设备数」排布，垂直任务栏使用紧凑堆叠单元
+    （图标在上、电量与充电 ⚡ 在下）。
   - 显示形式：纯文字 / 图标 + 名称 + 电量 / 图标 + 电量（省空间）；支持每行或每列设备数、最多设备数、
     排序、锚点、偏移和 DPI 感知字体。
   - 每设备图标支持内置类型、设备包自带图标和自定义图片；`⋮` 打开的「设备显示与提醒」弹窗统一管理图标、
@@ -212,8 +213,15 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
     （达到至少 2 小时历史后才在 hover 中给出预计）。
   - 排版可调：名称/电量对齐、名称与电量间距、设备间距、行间距、控件四向外边距、与相邻任务栏项间距；
     设置页字段说明默认折叠，数值控件支持默认值提示、单字段 `↺` 重置、分组恢复默认和底部撤销修改。
-  - 配置保存在 `%APPDATA%\crosshid\taskbar.toml`。当前支持「选择一个任务栏（主或某个副屏）」显示一条
-    电量条，尚未同时显示在多个任务栏，也还没有每显示器独立覆盖配置；垂直任务栏省去设备名称显示。
+  - 配置保存在 `%APPDATA%\crosshid\taskbar.toml`：`monitors` 列出要显示的显示器 id（`primary` 或
+    `\\.\DISPLAYn`），`monitor_overrides` 表可按显示器 id 覆盖 enabled/style/anchor/offset_x/anchor_gap/
+    per_line/max_devices/background/name_align/value_align；设置页提供每个显示器的独立覆盖编辑
+    （样式、锚点、背景 auto/none、名称/电量对齐、偏移、相邻间距、每行/列设备数、最多设备；自定义背景色仍写 TOML）。
+  - 显示器身份：主任务栏在配置里是 `primary`（跟随 Windows 主显示器角色）；副任务栏用显示器设备名
+    `\\.\DISPLAYn`，界面每个覆盖卡片会显示名称和配置 ID。`\\.\DISPLAYn` 在常规拓扑下可复用，但换线/换端口/
+    改主屏后可能重排，此时应以界面中的配置 ID 为准。`WM_DISPLAYCHANGE` 或设置页「刷新显示器」会重新枚举任务栏
+    并补充线程；新显示器默认未勾选、不会自动显示控件，只有已在 `monitors` 中选中的任务栏才显示。
+    提醒与历史记录只由主任务栏条处理一次，避免多条重复；垂直任务栏省去设备名称显示。
 - **托盘**：电量、DPI 档位、灯光开关、各设备包动作和监听值 tooltip；设置/打开数据目录入口。
 - **设备自带界面**：在 NSH WebView 里加载（设备包 `ui/index.html`），相对资源经每包独立 loopback origin +
   per-server 随机 token 路径 + `baseUrl`/`allowOrigin` 原生加载（不带 token 的请求返回 404）；动态 `import()`、相对 `new Worker()`、`fetch`、动态图片都可用。

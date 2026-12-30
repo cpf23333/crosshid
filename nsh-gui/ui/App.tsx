@@ -841,12 +841,7 @@ function App() {
         taskbarConfig.set(null);
         taskbarNumberDrafts.set({});
       }
-      try {
-        const m: any = await host.call("taskbar.monitors");
-        taskbarMonitors.set(Array.isArray(m?.monitors) ? m.monitors : []);
-      } catch (_) {
-        taskbarMonitors.set([]);
-      }
+      await refreshTaskbarMonitors();
       view.set("settings");
     } catch (e: any) {
       status.set("读取设置失败: " + (e.message || e));
@@ -898,6 +893,76 @@ function App() {
     taskbarConfig.set({ ...cfg, [field]: value });
     taskbarDirty.set(true);
     taskbarMsg.set("有未保存的修改，点击「保存任务栏设置」后生效");
+  }
+
+  function taskbarSelectedMonitors(cfg: any): string[] {
+    const list = Array.isArray(cfg?.monitors)
+      ? cfg.monitors.filter((x: any) => typeof x === "string" && x.trim())
+      : [];
+    if (list.length) return list;
+    return [cfg?.monitor || "primary"];
+  }
+
+  function taskbarMonitorActive(id: string): boolean {
+    const cfg = taskbarConfig();
+    if (!cfg) return id === "primary";
+    return taskbarSelectedMonitors(cfg).some((x) => x.toLowerCase() === id.toLowerCase());
+  }
+
+  function toggleTaskbarMonitor(id: string) {
+    const cfg = taskbarConfig();
+    if (!cfg) return;
+    const cur = taskbarSelectedMonitors(cfg);
+    const exists = cur.some((x) => x.toLowerCase() === id.toLowerCase());
+    const next = exists
+      ? cur.filter((x) => x.toLowerCase() !== id.toLowerCase())
+      : [...cur, id];
+    if (!next.length) return;
+    taskbarField("monitors", next);
+    taskbarField("monitor", next[0]);
+  }
+
+  function monitorOverrideFor(id: string): any {
+    const ovs = taskbarConfig()?.monitor_overrides || {};
+    const key = Object.keys(ovs).find((k) => k.toLowerCase() === id.toLowerCase());
+    const raw = key ? ovs[key] || {} : {};
+    const out: any = {};
+    for (const k of Object.keys(raw)) {
+      if (raw[k] !== null && raw[k] !== undefined) out[k] = raw[k];
+    }
+    return out;
+  }
+
+  function setMonitorOverride(id: string, field: string, value: any) {
+    const cfg = taskbarConfig();
+    if (!cfg) return;
+    const ovs = { ...(cfg.monitor_overrides || {}) };
+    const key = Object.keys(ovs).find((k) => k.toLowerCase() === id.toLowerCase()) || id;
+    const raw = ovs[key] || {};
+    const ov: any = {};
+    for (const k of Object.keys(raw)) {
+      if (raw[k] !== null && raw[k] !== undefined) ov[k] = raw[k];
+    }
+    if (value === undefined || value === null || value === "") delete ov[field];
+    else ov[field] = value;
+    if (Object.keys(ov).length) ovs[key] = ov;
+    else delete ovs[key];
+    taskbarField("monitor_overrides", ovs);
+  }
+
+  async function refreshTaskbarMonitors() {
+    try {
+      const m: any = await host.call("taskbar.monitors");
+      taskbarMonitors.set(Array.isArray(m?.monitors) ? m.monitors : []);
+    } catch (_) {
+      taskbarMonitors.set([]);
+    }
+  }
+
+  function taskbarAnchorLabel(value: string, orientation?: string): string {
+    if (value === "tray-left") return orientation === "vertical" ? "托盘旁" : "托盘左侧";
+    if (value === "taskbar-left") return orientation === "vertical" ? "任务栏上端" : "任务栏左端";
+    return orientation === "vertical" ? "任务栏下端" : "任务栏右端";
   }
 
   function taskbarNumberDraftValue(field: string) {
@@ -1844,7 +1909,7 @@ function App() {
                   {taskbarHelp() === "appearance" ? (
                     <View class="rounded-md p-2" style={{ backgroundColor: "#14161a" }}>
                       <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可在调色盘里选择自定义颜色。选择「显示任务栏」可把电量条放到主显示器或已存在的副显示器任务栏（当前每个进程显示一条，所选显示器/任务栏暂不可用时回退主任务栏）。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。内容排版与间距的单位均为 px：名称与电量间距只作用于单个设备内部，且两端对齐方式不同时可能由两端布局决定；设备间距是相邻设备列之间的间距，行间距是多行之间的间距，控件外边距是条窗口内部四周的留白。与相邻项间距是条与相邻任务栏小组件（或任务栏端点）之间的外部间隙，默认 8px；设为 0 可贴合 TrafficMonitor 窗口，若仍有空隙则来自其窗口自身透明边距。垂直堆叠布局同样使用这些间距/边距。数值框旁出现 ↺ 表示当前值已偏离默认，可点击恢复该字段默认值；分组标题的「恢复默认」一次恢复全部排版/间距字段。
+                        显示形式：纯文字、图标 + 名称 + 电量，或图标 + 电量（省空间，保留百分比和充电 ⚡）。背景 auto 自动采样任务栏颜色，none 透明，也可在调色盘里选择自定义颜色。「显示任务栏」支持多选：勾选多个显示器后会同时在各自任务栏显示电量条；取消勾选该显示器即不显示；「刷新显示器」会重新枚举当前任务栏（新显示器默认不勾选，不会自动显示控件）。布局字段同时作为各显示器的全局默认；下方「每显示器独立覆盖」可为每个显示器单独设置样式、锚点、背景、对齐、偏移、相邻间距、每行/列设备数和最多设备；留空或选继承则使用全局值；自定义背景色仍在 taskbar.toml 中设置。设备顺序控制排序，最多设备控制显示数量。水平任务栏「每行设备数」决定每行最多几个设备并自动换行；垂直任务栏「每列设备数」决定每列最多几个，任务栏太窄放不下多列时自动退为单列。偏移正值朝任务栏左端/上端移动。内容排版与间距的单位均为 px：名称与电量间距只作用于单个设备内部，且两端对齐方式不同时可能由两端布局决定；设备间距是相邻设备列之间的间距，行间距是多行之间的间距，控件外边距是条窗口内部四周的留白。与相邻项间距是条与相邻任务栏小组件（或任务栏端点）之间的外部间隙，默认 8px；设为 0 可贴合 TrafficMonitor 窗口，若仍有空隙则来自其窗口自身透明边距。垂直堆叠布局同样使用这些间距/边距。数值框旁出现 ↺ 表示当前值已偏离默认，可点击恢复该字段默认值；分组标题的「恢复默认」一次恢复全部排版/间距字段。
                       </Text>
                     </View>
                   ) : null}
@@ -1871,7 +1936,7 @@ function App() {
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>背景</Text>
                     {[
                       ["auto", "自动"],
-                      ["none", "无背景"],
+                      ["none", "透明"],
                     ].map(([value, label]) => (
                       <View
                         class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
@@ -1966,6 +2031,7 @@ function App() {
                     </View>
                   ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>排序</Text>
                     {[
                       ["pack", "设备顺序"],
                       ["lowest", "电量低→高"],
@@ -1981,17 +2047,14 @@ function App() {
                     ))}
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
-                    {[
-                      ["tray-left", taskbarConfig().orientation === "vertical" ? "托盘旁" : "托盘左侧"],
-                      ["taskbar-left", taskbarConfig().orientation === "vertical" ? "任务栏上端" : "任务栏左端"],
-                      ["taskbar-right", taskbarConfig().orientation === "vertical" ? "任务栏下端" : "任务栏右端"],
-                    ].map(([value, label]) => (
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>锚点</Text>
+                    {["tray-left", "taskbar-left", "taskbar-right"].map((value) => (
                       <View
                         class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                         style={{ borderColor: taskbarConfig().anchor === value ? accent() : "#3a414c", backgroundColor: taskbarConfig().anchor === value ? accentSolid() : "transparent" }}
                         onPress={() => taskbarField("anchor", value)}
                       >
-                        <Text class="text-xs" style={{ color: taskbarConfig().anchor === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                        <Text class="text-xs" style={{ color: taskbarConfig().anchor === value ? "#e6e8ec" : "#c7cdd6" }}>{taskbarAnchorLabel(value, taskbarConfig().orientation)}</Text>
                       </View>
                     ))}
                   </View>
@@ -2001,12 +2064,135 @@ function App() {
                       <View
                         class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                         style={{
-                          borderColor: (taskbarConfig().monitor || "primary") === m.id ? accent() : "#3a414c",
-                          backgroundColor: (taskbarConfig().monitor || "primary") === m.id ? accentSolid() : "transparent",
+                          borderColor: taskbarMonitorActive(m.id) ? accent() : "#3a414c",
+                          backgroundColor: taskbarMonitorActive(m.id) ? accentSolid() : "transparent",
                         }}
-                        onPress={() => taskbarField("monitor", m.id)}
+                        onPress={() => toggleTaskbarMonitor(m.id)}
                       >
-                        <Text class="text-xs" style={{ color: (taskbarConfig().monitor || "primary") === m.id ? "#e6e8ec" : "#c7cdd6" }}>{m.label}</Text>
+                        <Text class="text-xs" style={{ color: taskbarMonitorActive(m.id) ? "#e6e8ec" : "#c7cdd6" }}>{taskbarMonitorActive(m.id) ? "✓ " : ""}{m.label}</Text>
+                      </View>
+                    ))}
+                    <View
+                      class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
+                      onPress={refreshTaskbarMonitors}
+                    >
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>刷新显示器</Text>
+                    </View>
+                  </View>
+                  <View class="rounded-lg border p-3 gap-2" style={{ borderColor: "#2a2f37" }}>
+                    <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>每显示器独立覆盖（留空/继承则使用全局设置）</Text>
+                    {(taskbarMonitors().length ? taskbarMonitors() : [{ id: "primary", label: "主显示器" }]).map((m: any) => (
+                      <View class="rounded-md border p-3 gap-2" style={{ borderColor: taskbarMonitorActive(m.id) ? accent() : "#2a2f37" }}>
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-xs font-semibold" style={{ color: "#e6e8ec" }}>{taskbarMonitorActive(m.id) ? "✓ " : ""}{m.label}</Text>
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>配置 ID: {m.id}</Text>
+                        </View>
+                        <View class="flex-row flex-wrap gap-2 items-center">
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>显示形式</Text>
+                          {[["", "继承"], ["text", "纯文字"], ["icon", "图标 + 名称 + 电量"], ["compact", "图标 + 电量（省空间）"]].map(([val, label]) => (
+                            <View
+                              class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                              style={{
+                                borderColor: (monitorOverrideFor(m.id).style || "") === val ? accent() : "#3a414c",
+                                backgroundColor: (monitorOverrideFor(m.id).style || "") === val ? accentSolid() : "transparent",
+                              }}
+                              onPress={() => setMonitorOverride(m.id, "style", val || undefined)}
+                            >
+                              <Text class="text-xs" style={{ color: "#c7cdd6" }}>{label}</Text>
+                            </View>
+                          ))}
+                        </View>
+                        <View class="flex-row flex-wrap gap-2 items-center">
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>锚点</Text>
+                          {["", "tray-left", "taskbar-left", "taskbar-right"].map((val) => (
+                            <View
+                              class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                              style={{
+                                borderColor: (monitorOverrideFor(m.id).anchor || "") === val ? accent() : "#3a414c",
+                                backgroundColor: (monitorOverrideFor(m.id).anchor || "") === val ? accentSolid() : "transparent",
+                              }}
+                              onPress={() => setMonitorOverride(m.id, "anchor", val || undefined)}
+                            >
+                              <Text class="text-xs" style={{ color: "#c7cdd6" }}>{val === "" ? "继承" : taskbarAnchorLabel(val, m.orientation || taskbarConfig().orientation)}</Text>
+                            </View>
+                          ))}
+                        </View>
+                        <View class="flex-row flex-wrap gap-2 items-center">
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>背景</Text>
+                          {[["", "继承"], ["auto", "自动"], ["none", "透明"]].map(([val, label]) => (
+                            <View
+                              class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                              style={{
+                                borderColor: (monitorOverrideFor(m.id).background || "") === val ? accent() : "#3a414c",
+                                backgroundColor: (monitorOverrideFor(m.id).background || "") === val ? accentSolid() : "transparent",
+                              }}
+                              onPress={() => setMonitorOverride(m.id, "background", val || undefined)}
+                            >
+                              <Text class="text-xs" style={{ color: "#c7cdd6" }}>{label}</Text>
+                            </View>
+                          ))}
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>名称对齐</Text>
+                          {[["", "继承"], ["left", "靠左"], ["right", "靠右"]].map(([val, label]) => (
+                            <View
+                              class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                              style={{
+                                borderColor: (monitorOverrideFor(m.id).name_align || "") === val ? accent() : "#3a414c",
+                                backgroundColor: (monitorOverrideFor(m.id).name_align || "") === val ? accentSolid() : "transparent",
+                              }}
+                              onPress={() => setMonitorOverride(m.id, "name_align", val || undefined)}
+                            >
+                              <Text class="text-xs" style={{ color: "#c7cdd6" }}>{label}</Text>
+                            </View>
+                          ))}
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>电量对齐</Text>
+                          {[["", "继承"], ["left", "靠左"], ["right", "靠右"]].map(([val, label]) => (
+                            <View
+                              class="rounded-md border px-2 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                              style={{
+                                borderColor: (monitorOverrideFor(m.id).value_align || "") === val ? accent() : "#3a414c",
+                                backgroundColor: (monitorOverrideFor(m.id).value_align || "") === val ? accentSolid() : "transparent",
+                              }}
+                              onPress={() => setMonitorOverride(m.id, "value_align", val || undefined)}
+                            >
+                              <Text class="text-xs" style={{ color: "#c7cdd6" }}>{label}</Text>
+                            </View>
+                          ))}
+                        </View>
+                        <View class="flex-row flex-wrap gap-2 items-center">
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>{(m.orientation || taskbarConfig().orientation) === "vertical" ? "垂直偏移(px)" : "水平偏移(px)"}</Text>
+                          <Input
+                            class="w-16 h-8 rounded-md px-2"
+                            style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                            value={monitorOverrideFor(m.id).offset_x === undefined ? "" : String(monitorOverrideFor(m.id).offset_x)}
+                            placeholder={String(taskbarConfig().offset_x ?? 0)}
+                            onChange={(e: any) => { const raw = String(e.value ?? "").trim(); if (raw === "") setMonitorOverride(m.id, "offset_x", undefined); else { const n = Number(raw); if (Number.isFinite(n)) setMonitorOverride(m.id, "offset_x", Math.trunc(n)); } }}
+                          />
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>与相邻项间距(px)</Text>
+                          <Input
+                            class="w-16 h-8 rounded-md px-2"
+                            style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                            value={monitorOverrideFor(m.id).anchor_gap === undefined ? "" : String(monitorOverrideFor(m.id).anchor_gap)}
+                            placeholder={String(taskbarConfig().anchor_gap ?? 8)}
+                            onChange={(e: any) => { const raw = String(e.value ?? "").trim(); if (raw === "") setMonitorOverride(m.id, "anchor_gap", undefined); else { const n = Number(raw); if (Number.isFinite(n)) setMonitorOverride(m.id, "anchor_gap", Math.trunc(n)); } }}
+                          />
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>{(m.orientation || taskbarConfig().orientation) === "vertical" ? "每列设备数" : "每行设备数"}</Text>
+                          <Input
+                            class="w-16 h-8 rounded-md px-2"
+                            style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                            value={monitorOverrideFor(m.id).per_line === undefined ? "" : String(monitorOverrideFor(m.id).per_line)}
+                            placeholder={String(taskbarConfig().per_line ?? 2)}
+                            onChange={(e: any) => { const raw = String(e.value ?? "").trim(); if (raw === "") setMonitorOverride(m.id, "per_line", undefined); else { const n = Number(raw); if (Number.isFinite(n)) setMonitorOverride(m.id, "per_line", Math.trunc(n)); } }}
+                          />
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>最多设备</Text>
+                          <Input
+                            class="w-16 h-8 rounded-md px-2"
+                            style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
+                            value={monitorOverrideFor(m.id).max_devices === undefined ? "" : String(monitorOverrideFor(m.id).max_devices)}
+                            placeholder={String(taskbarConfig().max_devices ?? 4)}
+                            onChange={(e: any) => { const raw = String(e.value ?? "").trim(); if (raw === "") setMonitorOverride(m.id, "max_devices", undefined); else { const n = Number(raw); if (Number.isFinite(n)) setMonitorOverride(m.id, "max_devices", Math.trunc(n)); } }}
+                          />
+                        </View>
                       </View>
                     ))}
                   </View>
@@ -2093,7 +2279,7 @@ function App() {
                       </View>
                     </View>
                     <View class="flex-row flex-wrap gap-2 items-center">
-                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备名</Text>
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>名称对齐</Text>
                       {[
                         ["left", "靠左"],
                         ["right", "靠右"],
@@ -2109,7 +2295,7 @@ function App() {
                           <Text class="text-xs" style={{ color: taskbarConfig().name_align === value ? accentText() : "#c7cdd6" }}>{label}</Text>
                         </View>
                       ))}
-                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>电量</Text>
+                      <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>电量对齐</Text>
                       {[
                         ["left", "靠左"],
                         ["right", "靠右"],

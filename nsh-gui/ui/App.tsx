@@ -1,5 +1,14 @@
 import { Image, Scroll, Text, View, WebView, effect, host, mount, signal } from "nsh";
-import { Input, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import {
+  ColorArea,
+  ColorField,
+  ColorPicker,
+  ColorSlider,
+  ColorSwatch,
+  Input,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from "nsh/base";
 import { Application, Tray, Window, currentWindow } from "nsh/desktop";
 import trayBattery000 from "./tray-battery-000.png";
 import trayBattery020 from "./tray-battery-020.png";
@@ -185,10 +194,12 @@ function App() {
   const taskbarConfig = signal<any>(null);
   const taskbarMsg = signal("");
   const taskbarBgInput = signal("");
+  const taskbarNumberDrafts = signal<Record<string, string>>({});
   const taskbarDirty = signal(false);
   const taskbarSaving = signal(false);
   const taskbarHelp = signal("");
   const toggleTaskbarHelp = (key: string) => taskbarHelp.set(taskbarHelp() === key ? "" : key);
+  const taskbarColorOpen = signal(false);
   const unsavedPrompt = signal(false);
   const fontPickerOpen = signal(false);
   const fontQuery = signal("");
@@ -587,6 +598,7 @@ function App() {
         // Settings, so taskbar config must be loaded at startup.
         const tc: any = await host.call("taskbar.get");
         taskbarConfig.set(tc);
+        taskbarNumberDrafts.set({});
         if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
           taskbarBgInput.set(tc.background);
         } else {
@@ -801,6 +813,7 @@ function App() {
       try {
         const tc: any = await host.call("taskbar.get");
         taskbarConfig.set(tc);
+        taskbarNumberDrafts.set({});
         if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
           taskbarBgInput.set(tc.background);
         } else {
@@ -808,6 +821,7 @@ function App() {
         }
       } catch (_) {
         taskbarConfig.set(null);
+        taskbarNumberDrafts.set({});
       }
       view.set("settings");
     } catch (e: any) {
@@ -862,9 +876,33 @@ function App() {
     taskbarMsg.set("有未保存的修改，点击「保存任务栏设置」后生效");
   }
 
-  function taskbarNumberField(field: string, raw: any) {
-    const n = Number(String(raw ?? "").trim());
-    if (Number.isFinite(n)) taskbarField(field, Math.trunc(n));
+  function taskbarNumberDraftValue(field: string) {
+    const drafts = taskbarNumberDrafts();
+    if (Object.prototype.hasOwnProperty.call(drafts, field)) return drafts[field];
+    const cfg = taskbarConfig();
+    if (!cfg) return "";
+    if (field === "font_px") return String(cfg.font_px ?? 12);
+    if (field === "font_pt") return String(cfg.font_pt ?? 9);
+    return String(cfg[field] ?? "");
+  }
+
+  function setTaskbarNumberDraft(field: string, raw: any) {
+    taskbarNumberDrafts.set({ ...taskbarNumberDrafts(), [field]: String(raw ?? "") });
+  }
+
+  function commitTaskbarNumberDraft(field: string) {
+    const drafts = taskbarNumberDrafts();
+    if (!Object.prototype.hasOwnProperty.call(drafts, field)) return;
+    const raw = String(drafts[field] ?? "").trim();
+    const next = { ...drafts };
+    delete next[field];
+    taskbarNumberDrafts.set(next);
+    const n = Number(raw);
+    if (raw !== "" && Number.isFinite(n)) {
+      taskbarField(field, Math.trunc(n));
+    } else {
+      taskbarMsg.set("请输入有效数字");
+    }
   }
 
   function applyTaskbarBgInput() {
@@ -874,6 +912,29 @@ function App() {
       return;
     }
     taskbarField("background", raw.toUpperCase());
+  }
+
+  function normalizeHexColor(raw: any) {
+    let s = String(raw ?? "").trim();
+    if (/^[0-9a-fA-F]{6}$/.test(s)) s = "#" + s;
+    return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toUpperCase() : "";
+  }
+
+  function taskbarPickerColor() {
+    return taskbarCustomColor() || "#3A414C";
+  }
+
+  function taskbarCustomColor() {
+    return normalizeHexColor(taskbarBgInput())
+      || normalizeHexColor(taskbarConfig()?.background)
+      || "";
+  }
+
+  function applyTaskbarPick(event: any) {
+    const hex = normalizeHexColor(event?.formatted) || normalizeHexColor(event?.value);
+    if (!hex) return;
+    taskbarBgInput.set(hex);
+    taskbarField("background", hex);
   }
 
   async function saveTaskbarConfig() {
@@ -892,6 +953,7 @@ function App() {
       const saved: any = await host.call("taskbar.save", { config: cfg });
       if (seq === taskbarSaveSeq) {
         taskbarConfig.set(saved);
+        taskbarNumberDrafts.set({});
         taskbarDirty.set(false);
         taskbarMsg.set("任务栏设置已保存");
         await refreshIconPreviews();
@@ -967,6 +1029,7 @@ function App() {
     try {
       const tc: any = await host.call("taskbar.get");
       taskbarConfig.set(tc);
+      taskbarNumberDrafts.set({});
       taskbarDirty.set(false);
       taskbarSaving.set(false);
       if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
@@ -978,6 +1041,27 @@ function App() {
       taskbarMsg.set("读取任务栏设置失败: " + (e.message || e));
     }
     view.set("devices");
+  }
+
+  async function undoTaskbarChanges() {
+    if (!taskbarDirty() || taskbarSaving()) return;
+    try {
+      const tc: any = await host.call("taskbar.get");
+      taskbarConfig.set(tc);
+      taskbarNumberDrafts.set({});
+      taskbarColorOpen.set(false);
+      taskbarHelp.set("");
+      taskbarDirty.set(false);
+      taskbarSaving.set(false);
+      if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
+        taskbarBgInput.set(tc.background);
+      } else {
+        taskbarBgInput.set("");
+      }
+      taskbarMsg.set("已撤销未保存修改");
+    } catch (e: any) {
+      taskbarMsg.set("撤销失败: " + (e.message || e));
+    }
   }
 
   async function applyAccent(value: string) {
@@ -1088,6 +1172,7 @@ function App() {
       // not be written accidentally by the icon modal's auto-save.
       const tc: any = await host.call("taskbar.get");
       taskbarConfig.set(tc);
+      taskbarNumberDrafts.set({});
       taskbarDirty.set(false);
       taskbarSaving.set(false);
       if (tc && typeof tc.background === "string" && tc.background.startsWith("#")) {
@@ -1655,13 +1740,14 @@ function App() {
                   <View class="flex-row items-center gap-2 mt-1">
                     <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>显示与布局</Text>
                     <View
-                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: taskbarHelp() === "appearance" ? accent() : "#3a414c" }}
+                      class="rounded-md border w-6 h-6 items-center justify-center cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: taskbarHelp() === "appearance" ? accent() : "#3a414c",
+                        backgroundColor: taskbarHelp() === "appearance" ? accentSolid() : "transparent",
+                      }}
                       onPress={() => toggleTaskbarHelp("appearance")}
                     >
-                      <Text class="text-xs" style={{ color: taskbarHelp() === "appearance" ? accentText() : "#8b93a1" }}>
-                        {taskbarHelp() === "appearance" ? "收起" : "?"}
-                      </Text>
+                      <Text class="text-xs font-semibold" style={{ color: taskbarHelp() === "appearance" ? "#e6e8ec" : "#8b93a1" }}>?</Text>
                     </View>
                   </View>
                   {taskbarHelp() === "appearance" ? (
@@ -1710,21 +1796,84 @@ function App() {
                         <Text class="text-xs" style={{ color: taskbarConfig().background === value ? accentText() : "#c7cdd6" }}>{label}</Text>
                       </View>
                     ))}
-                    <Input
-                      class="w-28 h-8 rounded-md px-2"
-                      style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={taskbarBgInput()}
-                      onChange={(e: any) => taskbarBgInput.set(e.value)}
-                      placeholder="#RRGGBB"
-                    />
                     <View
-                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90 flex-row items-center gap-2"
                       style={{ borderColor: "#3a414c", backgroundColor: "#1b1e24" }}
-                      onPress={applyTaskbarBgInput}
+                      onPress={() => taskbarColorOpen.set(!taskbarColorOpen())}
                     >
-                      <Text class="text-xs" style={{ color: "#e6e8ec" }}>设置背景色</Text>
+                      <View
+                        class="w-4 h-4 rounded-sm border items-center justify-center"
+                        style={{ backgroundColor: taskbarCustomColor() || "#14161a", borderColor: "#5a6575" }}
+                      >
+                        {taskbarCustomColor() ? null : (
+                          <Text class="text-xs" style={{ color: "#8b93a1", lineHeight: 12 }}>+</Text>
+                        )}
+                      </View>
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>
+                        {taskbarColorOpen() ? "收起调色" : "调色…"}
+                      </Text>
                     </View>
                   </View>
+                  {taskbarColorOpen() ? (
+                    <View
+                      class="rounded-md border p-3"
+                      style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37", width: 320 }}
+                    >
+                        <ColorPicker
+                          value={taskbarPickerColor()}
+                          format="hex"
+                          onChange={(e: any) => applyTaskbarPick(e)}
+                        >
+                          <View class="gap-3">
+                            <ColorArea class="w-72 h-32 rounded-md" />
+                            {([
+                              ["R", "red"],
+                              ["G", "green"],
+                              ["B", "blue"],
+                            ] as const).map(([label, channel]) => (
+                              <View class="flex-row items-center gap-2">
+                                <Text class="text-xs font-semibold" style={{ color: "#c7cdd6", width: 14 }}>{label}</Text>
+                                <ColorSlider
+                                  class="flex-1 h-6 justify-center"
+                                  colorSpace="rgb"
+                                  channel={channel}
+                                  trackClass="h-3 rounded-full"
+                                />
+                                <ColorField
+                                  class="w-16 h-7 rounded-md px-2 text-[#e6e8ec]"
+                                  style={{ backgroundColor: "#14161a" }}
+                                  colorSpace="rgb"
+                                  channel={channel}
+                                />
+                              </View>
+                            ))}
+                            <View class="flex-row items-center gap-2">
+                              <Text class="text-xs font-semibold" style={{ color: "#c7cdd6", width: 28 }}>Hex</Text>
+                              <ColorField
+                                class="w-28 h-7 rounded-md px-2 text-[#e6e8ec]"
+                                style={{ backgroundColor: "#14161a" }}
+                                format="hex"
+                              />
+                              <Text class="text-xs" style={{ color: "#8b93a1" }}>{taskbarPickerColor()}</Text>
+                            </View>
+                            <View class="flex-row flex-wrap gap-2">
+                              {["#14161A", "#1B1E24", "#2A7A4B", "#1F6B9A", "#8A4B0C", "#5B3EA8", "#A33A3A", "#E6E8EC"].map((c) => (
+                                <ColorSwatch
+                                  color={c}
+                                  class="w-6 h-6 rounded-md border"
+                                  style={{ borderColor: "#3a414c" }}
+                                  accessibilityLabel={c}
+                                  onPress={() => {
+                                    taskbarBgInput.set(c);
+                                    taskbarField("background", c);
+                                  }}
+                                />
+                              ))}
+                            </View>
+                          </View>
+                        </ColorPicker>
+                    </View>
+                  ) : null}
                   <View class="flex-row flex-wrap gap-2 items-center">
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>设备名</Text>
                     {[
@@ -1762,8 +1911,9 @@ function App() {
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().item_gap ?? 12)}
-                      onChange={(e: any) => taskbarNumberField("item_gap", e.value)}
+                      value={taskbarNumberDraftValue("item_gap")}
+                      onChange={(e: any) => setTaskbarNumberDraft("item_gap", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft("item_gap")}
                     />
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
@@ -1801,8 +1951,9 @@ function App() {
                     <Input
                       class="w-20 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().max_devices)}
-                      onChange={(e: any) => taskbarNumberField("max_devices", e.value)}
+                      value={taskbarNumberDraftValue("max_devices")}
+                      onChange={(e: any) => setTaskbarNumberDraft("max_devices", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft("max_devices")}
                     />
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>
                       {taskbarConfig().orientation === "vertical" ? "每列设备数" : "每行设备数"}
@@ -1810,8 +1961,9 @@ function App() {
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().per_line ?? 2)}
-                      onChange={(e: any) => taskbarNumberField("per_line", e.value)}
+                      value={taskbarNumberDraftValue("per_line")}
+                      onChange={(e: any) => setTaskbarNumberDraft("per_line", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft("per_line")}
                     />
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字体</Text>
                     <Input
@@ -1831,8 +1983,9 @@ function App() {
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarFontUnit() === "px" ? (taskbarConfig().font_px ?? 12) : (taskbarConfig().font_pt ?? 9))}
-                      onChange={(e: any) => taskbarNumberField(taskbarFontUnit() === "px" ? "font_px" : "font_pt", e.value)}
+                      value={taskbarNumberDraftValue(taskbarFontUnit() === "px" ? "font_px" : "font_pt")}
+                      onChange={(e: any) => setTaskbarNumberDraft(taskbarFontUnit() === "px" ? "font_px" : "font_pt", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft(taskbarFontUnit() === "px" ? "font_px" : "font_pt")}
                     />
                     {["pt", "px"].map((unit) => (
                       <View
@@ -1852,20 +2005,22 @@ function App() {
                     <Input
                       class="w-24 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().offset_x)}
-                      onChange={(e: any) => taskbarNumberField("offset_x", e.value)}
+                      value={taskbarNumberDraftValue("offset_x")}
+                      onChange={(e: any) => setTaskbarNumberDraft("offset_x", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft("offset_x")}
                     />
                   </View>
                   <View class="flex-row flex-wrap gap-2 items-center">
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>字体快捷</Text>
                     <View
-                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: taskbarHelp() === "font" ? accent() : "#3a414c" }}
+                      class="rounded-md border w-6 h-6 items-center justify-center cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: taskbarHelp() === "font" ? accent() : "#3a414c",
+                        backgroundColor: taskbarHelp() === "font" ? accentSolid() : "transparent",
+                      }}
                       onPress={() => toggleTaskbarHelp("font")}
                     >
-                      <Text class="text-xs" style={{ color: taskbarHelp() === "font" ? accentText() : "#8b93a1" }}>
-                        {taskbarHelp() === "font" ? "收起" : "?"}
-                      </Text>
+                      <Text class="text-xs font-semibold" style={{ color: taskbarHelp() === "font" ? "#e6e8ec" : "#8b93a1" }}>?</Text>
                     </View>
                     {[
                       ["Microsoft YaHei", "微软雅黑"],
@@ -1912,13 +2067,14 @@ function App() {
                   <View class="flex-row items-center gap-2 mt-2">
                     <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>休眠、断连与保留</Text>
                     <View
-                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: taskbarHelp() === "stale" ? accent() : "#3a414c" }}
+                      class="rounded-md border w-6 h-6 items-center justify-center cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: taskbarHelp() === "stale" ? accent() : "#3a414c",
+                        backgroundColor: taskbarHelp() === "stale" ? accentSolid() : "transparent",
+                      }}
                       onPress={() => toggleTaskbarHelp("stale")}
                     >
-                      <Text class="text-xs" style={{ color: taskbarHelp() === "stale" ? accentText() : "#8b93a1" }}>
-                        {taskbarHelp() === "stale" ? "收起" : "?"}
-                      </Text>
+                      <Text class="text-xs font-semibold" style={{ color: taskbarHelp() === "stale" ? "#e6e8ec" : "#8b93a1" }}>?</Text>
                     </View>
                   </View>
                   {taskbarHelp() === "stale" ? (
@@ -1965,20 +2121,22 @@ function App() {
                     <Input
                       class="w-20 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().stale_grace_secs ?? 300)}
-                      onChange={(e: any) => taskbarNumberField("stale_grace_secs", e.value)}
+                      value={taskbarNumberDraftValue("stale_grace_secs")}
+                      onChange={(e: any) => setTaskbarNumberDraft("stale_grace_secs", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft("stale_grace_secs")}
                     />
                   </View>
                   <View class="flex-row items-center gap-2 mt-2">
                     <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>提醒与通知</Text>
                     <View
-                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: taskbarHelp() === "alerts" ? accent() : "#3a414c" }}
+                      class="rounded-md border w-6 h-6 items-center justify-center cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: taskbarHelp() === "alerts" ? accent() : "#3a414c",
+                        backgroundColor: taskbarHelp() === "alerts" ? accentSolid() : "transparent",
+                      }}
                       onPress={() => toggleTaskbarHelp("alerts")}
                     >
-                      <Text class="text-xs" style={{ color: taskbarHelp() === "alerts" ? accentText() : "#8b93a1" }}>
-                        {taskbarHelp() === "alerts" ? "收起" : "?"}
-                      </Text>
+                      <Text class="text-xs font-semibold" style={{ color: taskbarHelp() === "alerts" ? "#e6e8ec" : "#8b93a1" }}>?</Text>
                     </View>
                   </View>
                   {taskbarHelp() === "alerts" ? (
@@ -2009,8 +2167,9 @@ function App() {
                     <Input
                       class="w-16 h-8 rounded-md px-2"
                       style={{ backgroundColor: "#1b1e24", color: "#e6e8ec" }}
-                      value={String(taskbarConfig().low_battery_threshold ?? 20)}
-                      onChange={(e: any) => taskbarNumberField("low_battery_threshold", e.value)}
+                      value={taskbarNumberDraftValue("low_battery_threshold")}
+                      onChange={(e: any) => setTaskbarNumberDraft("low_battery_threshold", e.value)}
+                      onBlur={() => commitTaskbarNumberDraft("low_battery_threshold")}
                     />
                     <Text class="text-xs font-semibold" style={{ color: "#c7cdd6" }}>10%/5% 跟催</Text>
                     {[
@@ -2112,13 +2271,14 @@ function App() {
                   <View class="flex-row items-center gap-2 mt-2">
                     <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>历史与使用提示</Text>
                     <View
-                      class="rounded-md border px-2 py-0.5 cursor-pointer hover:brightness-110 active:brightness-90"
-                      style={{ borderColor: taskbarHelp() === "history" ? accent() : "#3a414c" }}
+                      class="rounded-md border w-6 h-6 items-center justify-center cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: taskbarHelp() === "history" ? accent() : "#3a414c",
+                        backgroundColor: taskbarHelp() === "history" ? accentSolid() : "transparent",
+                      }}
                       onPress={() => toggleTaskbarHelp("history")}
                     >
-                      <Text class="text-xs" style={{ color: taskbarHelp() === "history" ? accentText() : "#8b93a1" }}>
-                        {taskbarHelp() === "history" ? "收起" : "?"}
-                      </Text>
+                      <Text class="text-xs font-semibold" style={{ color: taskbarHelp() === "history" ? "#e6e8ec" : "#8b93a1" }}>?</Text>
                     </View>
                   </View>
                   {taskbarHelp() === "history" ? (
@@ -2156,6 +2316,20 @@ function App() {
                       borderColor: "#2a2f37",
                     }}
                   >
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: "#3a414c",
+                        opacity: taskbarDirty() && !taskbarSaving() ? 1 : 0.4,
+                      }}
+                      onPress={() => {
+                        if (taskbarDirty() && !taskbarSaving()) undoTaskbarChanges();
+                      }}
+                    >
+                      <Text class="text-xs" style={{ color: taskbarDirty() && !taskbarSaving() ? "#c7cdd6" : "#8b93a1" }}>
+                        撤销修改
+                      </Text>
+                    </View>
                     <View
                       class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                       style={{

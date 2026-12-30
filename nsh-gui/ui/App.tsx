@@ -197,6 +197,7 @@ function App() {
   const iconEditorDevice = () => packs().find((p: any) => p.id === iconEditorPack());
   const taskbarFontUnit = () => (taskbarConfig()?.font_unit === "px" ? "px" : "pt");
   const iconPreviews = signal<Record<string, string>>({});
+  const iconChoices = signal<Record<string, string>>({});
   let iconPreviewSeq = 0;
   const sidebarWidth = signal(280);
   let sidebarSaveTimer: any = null;
@@ -1008,11 +1009,33 @@ function App() {
     return (taskbarConfig()?.icons || {})[packId] || { mode: "auto", path: "" };
   }
 
+  function effectiveIconMode() {
+    const mode = iconOverrideFor(iconEditorPack()).mode;
+    if (mode !== "auto") return mode;
+    const dev = iconEditorDevice();
+    if (dev?.packIcon) return "__pack_icon";
+    return String(dev?.deviceType || "");
+  }
+
   function setIconOverride(packId: string, patch: any) {
     const cfg = taskbarConfig();
     if (!cfg) return;
     const icons = { ...(cfg.icons || {}) };
     icons[packId] = { ...iconOverrideFor(packId), ...patch };
+    taskbarConfig.set({ ...cfg, icons });
+    taskbarSaveSeq++;
+    if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
+    taskbarSaveTimer = setTimeout(() => {
+      taskbarSaveTimer = null;
+      saveTaskbarConfig();
+    }, 150);
+  }
+
+  function clearIconOverride(packId: string) {
+    const cfg = taskbarConfig();
+    if (!cfg) return;
+    const icons = { ...(cfg.icons || {}) };
+    delete icons[packId];
     taskbarConfig.set({ ...cfg, icons });
     taskbarSaveSeq++;
     if (taskbarSaveTimer) clearTimeout(taskbarSaveTimer);
@@ -1071,6 +1094,12 @@ function App() {
         taskbarBgInput.set("");
       }
       await refreshIconPreviews();
+      try {
+        const choiceResult: any = await host.call("taskbar.iconChoices", { pack: packId });
+        iconChoices.set(choiceResult?.choices || {});
+      } catch (_) {
+        iconChoices.set({});
+      }
     } catch (e: any) {
       status.set("读取任务栏设置失败: " + (e.message || e));
       return;
@@ -1081,6 +1110,7 @@ function App() {
 
   function closeIconEditor() {
     iconEditorPack.set("");
+    iconChoices.set({});
     taskbarMsg.set("");
   }
 
@@ -2419,41 +2449,95 @@ function App() {
               <View class="gap-2">
                 <View class="flex-row flex-wrap gap-2 items-center">
                   {[
-                    ["auto", "自动"],
                     ["mouse", "鼠标"],
                     ["keyboard", "键盘"],
                     ["gamepad", "手柄"],
                     ["headset", "耳机"],
-                    ["default", "默认"],
+                    ["default", "通用默认"],
                   ].map(([value, label]) => (
                     <View
                       class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                       style={{
-                        borderColor: iconOverrideFor(iconEditorPack()).mode === value ? accent() : "#3a414c",
-                        backgroundColor: iconOverrideFor(iconEditorPack()).mode === value ? accentSolid() : "transparent",
+                        borderColor: effectiveIconMode() === value ? accent() : "#3a414c",
+                        backgroundColor: effectiveIconMode() === value ? accentSolid() : "transparent",
                       }}
                       onPress={() => {
-                        setIconOverride(iconEditorPack(), { mode: value, path: "" });
-                        taskbarMsg.set("正在自动保存图标设置…");
+                        const dev = iconEditorDevice();
+                        const declared = String(dev?.deviceType || "") === value;
+                        if (declared && !dev?.packIcon) {
+                          clearIconOverride(iconEditorPack());
+                          taskbarMsg.set("已恢复跟随设备（自动）");
+                        } else {
+                          setIconOverride(iconEditorPack(), { mode: value, path: "" });
+                          taskbarMsg.set("正在自动保存图标设置…");
+                        }
                       }}
                     >
-                      <Text class="text-xs" style={{ color: iconOverrideFor(iconEditorPack()).mode === value ? "#e6e8ec" : "#c7cdd6" }}>{label}</Text>
+                      <View class="flex-row items-center gap-1">
+                        {iconChoices()[value] ? (
+                          <Image class="w-4 h-4" src={iconChoices()[value]} />
+                        ) : null}
+                        <Text class="text-xs" style={{ color: effectiveIconMode() === value ? "#e6e8ec" : "#c7cdd6" }}>
+                          {label}
+                          {value !== "auto" &&
+                          value !== "default" &&
+                          String(iconEditorDevice()?.deviceType || "") === value
+                            ? " · 设备包指定"
+                            : ""}
+                        </Text>
+                      </View>
                     </View>
                   ))}
+                  {iconChoices().pack ? (
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: effectiveIconMode() === "__pack_icon" ? accent() : "#3a414c",
+                        backgroundColor: effectiveIconMode() === "__pack_icon" ? accentSolid() : "transparent",
+                      }}
+                      onPress={() => {
+                        clearIconOverride(iconEditorPack());
+                        taskbarMsg.set("已跟随设备包图标");
+                      }}
+                    >
+                      <View class="flex-row items-center gap-1">
+                        <Image class="w-4 h-4" src={iconChoices().pack} />
+                        <Text class="text-xs" style={{ color: effectiveIconMode() === "__pack_icon" ? "#e6e8ec" : "#c7cdd6" }}>设备包图标</Text>
+                      </View>
+                    </View>
+                  ) : null}
                   <View
                     class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
                     style={{
-                      borderColor: iconOverrideFor(iconEditorPack()).mode === "custom" ? accent() : "#3a414c",
-                      backgroundColor: iconOverrideFor(iconEditorPack()).mode === "custom" ? accentSolid() : "transparent",
+                      borderColor: effectiveIconMode() === "custom" ? accent() : "#3a414c",
+                      backgroundColor: effectiveIconMode() === "custom" ? accentSolid() : "transparent",
                     }}
                     onPress={() => chooseTaskbarIcon(iconEditorPack())}
                   >
-                    <Text class="text-xs" style={{ color: iconOverrideFor(iconEditorPack()).mode === "custom" ? "#e6e8ec" : "#c7cdd6" }}>自定义图片…</Text>
+                    <View class="flex-row items-center gap-1">
+                      {iconOverrideFor(iconEditorPack()).mode === "custom" && iconPreviews()[iconEditorPack()] ? (
+                        <Image class="w-4 h-4" src={iconPreviews()[iconEditorPack()]} />
+                      ) : null}
+                      <Text class="text-xs" style={{ color: effectiveIconMode() === "custom" ? "#e6e8ec" : "#c7cdd6" }}>自定义图片…</Text>
+                    </View>
                   </View>
+                  {iconOverrideFor(iconEditorPack()).mode !== "auto" &&
+                  !iconEditorDevice()?.packIcon &&
+                  !["mouse", "keyboard", "gamepad", "headset", "default"].includes(
+                    String(iconEditorDevice()?.deviceType || ""),
+                  ) ? (
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{ borderColor: "#3a414c" }}
+                      onPress={() => {
+                        clearIconOverride(iconEditorPack());
+                        taskbarMsg.set("已恢复跟随设备（自动）");
+                      }}
+                    >
+                      <Text class="text-xs" style={{ color: "#c7cdd6" }}>恢复跟随设备（自动）</Text>
+                    </View>
+                  ) : null}
                 </View>
-                <Text class="text-xs" style={{ color: "#8b93a1" }}>
-                  手动指定优先；否则设备包图标 → 设备类型（HID usage）→ 默认。自定义图片会自动复制到数据目录。
-                </Text>
                 {iconOverrideFor(iconEditorPack()).mode === "custom" && iconOverrideFor(iconEditorPack()).path ? (
                   <Text class="text-xs" style={{ color: "#8b93a1" }}>
                     当前图片：{iconOverrideFor(iconEditorPack()).path}

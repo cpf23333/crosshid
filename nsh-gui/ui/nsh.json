@@ -58,6 +58,7 @@
       "taskbar.takeSelect",
       "taskbar.pickIcon",
       "taskbar.iconPreview",
+      "taskbar.iconChoices",
       "taskbar.fonts",
       "taskbar.openLog",
       "taskbar.diagnostics",

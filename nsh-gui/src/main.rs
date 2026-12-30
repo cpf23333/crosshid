@@ -162,6 +162,8 @@ struct PackInfo {
     name: String,
     vendor: String,
     model: String,
+    device_type: Option<String>,
+    pack_icon: bool,
     source: String,
     trusted: bool,
     trust_mode: String,
@@ -274,6 +276,14 @@ fn pack_list(state: &State) -> Vec<PackInfo> {
                 name: p.pack.pack.name.clone(),
                 vendor: p.pack.device.vendor.clone(),
                 model: p.pack.device.model.clone(),
+                device_type: p.pack.device.r#type.clone(),
+                pack_icon: p
+                    .pack
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.taskbar.as_ref())
+                    .and_then(|tb| tb.icon.as_deref())
+                    .is_some_and(|raw| !raw.trim().is_empty()),
                 source,
                 trusted: trust.trusted,
                 trust_mode: trust.mode,
@@ -2346,12 +2356,22 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
     });
     {
         let s = state.clone();
+        let s_choices = state.clone();
         channel.handle("taskbar.iconPreview", move |call| {
             let Some(pack) = str_arg(&call, "pack") else {
                 return call.reject("缺少 pack");
             };
             match taskbar_strip::icon_preview_data_url(&s, &pack) {
                 Ok(data_url) => call.resolve(serde_json::json!({ "dataUrl": data_url })),
+                Err(e) => call.reject(e),
+            }
+        });
+        channel.handle("taskbar.iconChoices", move |call| {
+            let Some(pack) = str_arg(&call, "pack") else {
+                return call.reject("缺少 pack");
+            };
+            match taskbar_strip::icon_choices_data_urls(&s_choices, &pack) {
+                Ok(choices) => call.resolve(serde_json::json!({ "choices": choices })),
                 Err(e) => call.reject(e),
             }
         });

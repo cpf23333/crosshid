@@ -1089,6 +1089,10 @@ pub fn icon_preview_data_url(state: &crate::State, pack_id: &str) -> Result<Stri
     let icon = resolve_icon(&pack, &dir, &cfg);
     let img = load_icon_rgba(&icon, 32, rgb(199, 205, 214))
         .ok_or_else(|| "读取任务栏图标失败".to_string())?;
+    rgba_data_url(img)
+}
+
+fn rgba_data_url(img: image::RgbaImage) -> Result<String, String> {
     let mut cursor = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(img)
         .write_to(&mut cursor, image::ImageFormat::Png)
@@ -1098,6 +1102,43 @@ pub fn icon_preview_data_url(state: &crate::State, pack_id: &str) -> Result<Stri
         let encoded = base64::engine::general_purpose::STANDARD.encode(cursor.into_inner());
         Ok(format!("data:image/png;base64,{encoded}"))
     }
+}
+
+/// Preview data URLs for the concrete icon choices shown in the device icon
+/// editor: the five built-in glyphs plus the pack-provided icon when present.
+pub fn icon_choices_data_urls(
+    state: &crate::State,
+    pack_id: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let (pack, dir) = {
+        let packs = state.packs.lock().unwrap();
+        let loaded = packs
+            .iter()
+            .find(|p| p.pack.pack.id == pack_id)
+            .ok_or_else(|| format!("未知设备包: {pack_id}"))?;
+        (loaded.pack.clone(), loaded.dir.clone())
+    };
+    let mut out = BTreeMap::new();
+    for kind in ["mouse", "keyboard", "gamepad", "headset", "default"] {
+        if let Some(img) = load_icon_rgba(&IconSource::Builtin(kind), 24, rgb(199, 205, 214))
+            && let Ok(url) = rgba_data_url(img)
+        {
+            out.insert(kind.to_string(), url);
+        }
+    }
+    let pack_icon = pack
+        .ui
+        .as_ref()
+        .and_then(|ui| ui.taskbar.as_ref())
+        .and_then(|tb| tb.icon.as_deref())
+        .and_then(|raw| pack_icon_file(&dir, raw));
+    if let Some(path) = pack_icon
+        && let Some(img) = load_icon_rgba(&IconSource::File(path), 24, rgb(199, 205, 214))
+        && let Ok(url) = rgba_data_url(img)
+    {
+        out.insert("pack".into(), url);
+    }
+    Ok(out)
 }
 
 struct DeviceSnapshot {

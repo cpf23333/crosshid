@@ -782,7 +782,10 @@ fn extract_runtime_zip(zip_path: &Path, dest: &Path) -> Result<ExtractedLayout, 
         let entry = archive
             .by_index_raw(i)
             .map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("读取 ZIP 条目名失败：{e}"))?
+            .to_string();
         if entry.is_dir() {
             continue;
         }

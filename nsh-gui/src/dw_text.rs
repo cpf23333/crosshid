@@ -220,8 +220,8 @@ pub fn render_runs(
                 .ok()?;
             cache.target.DrawTextLayout(
                 Vector2 {
-                    X: run.x as f32,
-                    Y: run.y as f32,
+                    x: run.x as f32,
+                    y: run.y as f32,
                 },
                 &layout,
                 &brush,

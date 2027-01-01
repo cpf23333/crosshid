@@ -127,7 +127,7 @@ crosshid action --pack devices/langtu.t88  --cap light_effect --var effect=7
 pwsh tools/build-installer.ps1
 ```
 
-> `crosshid.exe` 是**控制台**程序；当前 GUI 程序是 NSH 的 `crosshid-nsh.exe`（双击入口）。
+> `crosshid.exe` 是**控制台**程序；当前 GUI 程序是 NSH 的 `CrossHid.exe`（双击入口）。
 > 不要把 CLI 编成 GUI 子系统——PowerShell 不会等待 GUI 程序，输出和退出码全丢。
 
 ## 验证矩阵：改了什么，必须跑什么

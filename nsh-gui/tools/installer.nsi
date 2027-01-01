@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !define APP_NAME "CrossHid NSH"
-!define APP_EXE "crosshid-nsh.exe"
+!define APP_EXE "CrossHid.exe"
 !define APP_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\CrossHidNSH"
 
 Name "${APP_NAME}"
@@ -35,6 +35,8 @@ UninstallIcon "${APP_SRC}\icons\icon.ico"
 Section "安装 CrossHid NSH" SecInstall
   SetOutPath "$INSTDIR"
   File /r "${APP_SRC}\*.*"
+  ; Remove the old development binary name from upgrades when it is not running.
+  Delete "$INSTDIR\crosshid-nsh.exe"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\CrossHid NSH"

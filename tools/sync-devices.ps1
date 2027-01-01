@@ -11,7 +11,7 @@
 # 启动 GUI 时也要用同一个数据目录：
 #
 #   $env:CROSSHID_DATA_DIR = 'D:\code\crosshid'
-#   & "$env:LOCALAPPDATA\Programs\CrossHid NSH\crosshid-nsh.exe"
+#   & "$env:LOCALAPPDATA\Programs\CrossHid NSH\CrossHid.exe"
 
 param(
     [string]$DevicesRepo = '',
@@ -59,5 +59,5 @@ if ($DataDir -ne [Environment]::GetFolderPath('ApplicationData') + '\crosshid') 
     Write-Host ""
     Write-Host "启动 GUI 时指定同一个数据目录：" -ForegroundColor Yellow
     Write-Host "  `$env:CROSSHID_DATA_DIR = '$DataDir'"
-    Write-Host "  & `"`$env:LOCALAPPDATA\Programs\CrossHid NSH\crosshid-nsh.exe`""
+    Write-Host "  & `"`$env:LOCALAPPDATA\Programs\CrossHid NSH\CrossHid.exe`""
 }

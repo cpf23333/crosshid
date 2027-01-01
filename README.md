@@ -7,7 +7,7 @@
 
 > **当前状态：Windows 端到端打通。** 雷柏 VT9 PRO V2、狼途 T88 两个品牌的私有 HID
 > 通道均已在纯用户态读通、写通（不装官方驱动、不用内核驱动、不反编译）。默认桌面入口
-> 已切换到 **NSH 版 `crosshid-nsh.exe`**（源码在 [nsh-gui](./nsh-gui/README.md)）；旧的
+> 已切换到 **NSH 版 `CrossHid.exe`**（源码在 [nsh-gui](./nsh-gui/README.md)）；旧的
 > Tauri 版源码已移除（可在历史提交中回溯）。当前还包含原生 Windows 任务栏电量条：
 > 支持上/下/左/右四方向任务栏、全局设备别名、能力标签、低电量/满电提醒、静默补发与
 > 本地历史续航预计。设备支持由独立仓库的描述文件声明，**容器里不含任何设备知识**。
@@ -112,7 +112,7 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 │   ├── settings.rs           数据目录解析（settings.toml）
 │   ├── state.rs              参数记忆 + 状态槽（<数据目录>/state.toml）
 │   └── checksum.rs           内置校验和算法
-├── nsh-gui/                  ★ 当前默认桌面入口：NSH 版（crosshid-nsh.exe）
+├── nsh-gui/                  ★ 当前默认桌面入口：NSH 版（CrossHid.exe）
 │   ├── src/main.rs           NSH host：设备桥、托盘、设置、安装资源
 │   ├── ui/                   TSX 主窗口（原版风格 header/sidebar/footer）
 │   └── tools/                NSH 构建/NSIS 安装脚本
@@ -149,7 +149,7 @@ pwsh nsh-gui\tools\build-installer.ps1  # 默认产品入口：NSH 版（独立�
 ```
 
 `crosshid.exe` 是**控制台**程序（脚本/终端用）；当前产品入口是 NSH 版的
-`crosshid-nsh.exe`（安装目录 `%LOCALAPPDATA%\Programs\CrossHid NSH`，开始菜单「CrossHid NSH」）。
+`CrossHid.exe`（安装目录 `%LOCALAPPDATA%\Programs\CrossHid NSH`，开始菜单「CrossHid NSH」）。
 混用 GUI 程序和 CLI 会导致 PowerShell
 既拿不到输出也拿不到退出码——原因见 [架构设计 §5.4](./docs/架构设计.md)。
 
@@ -159,7 +159,7 @@ pwsh nsh-gui\tools\build-installer.ps1  # 默认产品入口：NSH 版（独立�
 | `read` | 真机读取（HID 传输层） |
 | `set` | 真机写入（过 L0–L3 闸门，带备份/回读/回滚） |
 | `action` | 固定帧动作（键盘开灯/关灯/亮度） |
-| `tray` | 从 CLI 起托盘（产品形态见 `crosshid-nsh.exe`） |
+| `tray` | 从 CLI 起托盘（产品形态见 `CrossHid.exe`） |
 | `menu` | 只打印托盘菜单会是什么（纯离线、可单测） |
 | `verify` | 静态校验（离线，不需要硬件） |
 | `replay` | 执行引擎 + 抓包回放（离线） |
@@ -193,7 +193,7 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 
 ## 托盘工具（产品形态）
 
-当前产品入口是 **NSH 版 `crosshid-nsh.exe`**（源码/构建/安装见 [nsh-gui](./nsh-gui/README.md)）；
+当前产品入口是 **NSH 版 `CrossHid.exe`**（源码/构建/安装见 [nsh-gui](./nsh-gui/README.md)）；
 旧的 Tauri `crosshid-gui.exe` 源码已从仓库移除。
 
 - **主窗口**：原版风格 header + 左侧设备列表 + 右侧设备面板 + 底部状态栏；设备 HTML 用设备包自己的 `ui/`。

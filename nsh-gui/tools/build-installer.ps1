@@ -46,7 +46,7 @@ if (-not $SkipUiBuild) {
     try { & $NshExe build pack.tsx --release; if ($LASTEXITCODE -ne 0) { throw 'nsh build ui-overlay-chdl/pack.tsx 失败' } } finally { Pop-Location }
 }
 
-$exe = Join-Path $TargetDir 'release\crosshid-nsh.exe'
+$exe = Join-Path $TargetDir 'release\CrossHid.exe'
 if (-not $SkipHostBuild) {
     Write-Host '== 2/4 构建 Rust host (release) ==' -ForegroundColor Cyan
     $oldTarget = $env:CARGO_PROFILE_DEV_DEBUG
@@ -55,7 +55,7 @@ if (-not $SkipHostBuild) {
     $env:CARGO_PROFILE_DEV_DEBUG = '0'
     # Clean Windows 10/11 does not ship the Visual C++ redistributable DLLs
     # (vcruntime140/vcruntime140_1). Statically link the MSVC C runtime into
-    # crosshid-nsh so the per-user installer works on a clean machine without
+    # CrossHid so the per-user installer works on a clean machine without
     # requiring an administrator-run VC_redist.exe prerequisite.
     if ($oldRustFlags -and $oldRustFlags -notmatch 'crt-static') {
         $env:RUSTFLAGS = "$oldRustFlags -C target-feature=+crt-static"
@@ -77,7 +77,7 @@ if (Test-Path $stage) {
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item $exe (Join-Path $stage 'crosshid-nsh.exe') -Force
+Copy-Item $exe (Join-Path $stage 'CrossHid.exe') -Force
 foreach ($area in 'ui', 'ui-overlay', 'ui-overlay-chdl') {
     $out = Join-Path $here "$area\.nsh\out"
     $dst = Join-Path $stage $area
@@ -100,7 +100,7 @@ Copy-Item $icon (Join-Path $stage 'icons\icon.ico') -Force
 @'
 CrossHid NSH
 ============
-- crosshid-nsh.exe   主程序（Rust host + TSX UI）
+- CrossHid.exe       主程序（Rust host + TSX UI）
 - ui/                主窗口 bundle 与 capabilities
 - ui-overlay/        通用 per-pack AppView bundle
 - icons/icon.ico     窗口/托盘图标

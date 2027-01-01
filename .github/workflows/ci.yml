@@ -56,7 +56,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: 单元/离线集成测试（无需真机；WIC/D2D/GDI 离屏 HWND）
-        run: cargo test --bin crosshid-nsh
+        run: cargo test --bin CrossHid
 
   # 设备包离线门禁：固定 devices.lock 里的设备库 commit，构建后对每个包的全部
   # pcap fixtures 跑 verify + replay。设备库是公开仓库，无需额外 secret。

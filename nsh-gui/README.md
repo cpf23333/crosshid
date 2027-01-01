@@ -87,13 +87,13 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 - NSIS 脚本：`nsh-gui/tools/installer.nsi`；默认安装到 `%LOCALAPPDATA%\Programs\CrossHid NSH`，按用户安装/卸载（`RequestExecutionLevel user`），
   创建开始菜单快捷方式和卸载注册表项，不携带设备包。便携 zip 也不携带设备包。
 - 发布目录布局（`dist/CrossHid-NSH-0.1.0-win-x64/`）：
-  `crosshid-nsh.exe`、`ui/{bundle.js,capabilities.json,assets/}`、`ui-overlay/{bundle.js,capabilities.json}`、`icons/icon.ico`、`README.txt`。
+  `CrossHid.exe`、`ui/{bundle.js,capabilities.json,assets/}`、`ui-overlay/{bundle.js,capabilities.json}`、`icons/icon.ico`、`README.txt`。
 - 本轮产物：`dist/CrossHid-NSH-0.1.0-win-x64.zip`、`dist/CrossHid-NSH-Setup-0.1.0.exe`（约 10.9MB installer）。
 - 验证（2026-12-27）：
   - 便携目录直接运行：`[appview] 2 个 per-pack AppView 线程已启动`，主窗口 + 2 个 AppView 可见，
     `Shell_NotifyIconGetRect` 找到 tray icon `hwnd=12654194 uID=1 rect=2079,1392,2111,1440`。
   - NSIS `/S /D=<临时目录>` 安装成功（exit 0）；生成 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\CrossHid NSH\CrossHid NSH.lnk`，
-    shortcut target 指向安装目录 `crosshid-nsh.exe`，Uninstall 注册表项/`Uninstall.exe` 存在。
+    shortcut target 指向安装目录 `CrossHid.exe`，Uninstall 注册表项/`Uninstall.exe` 存在。
   - 从安装目录运行：2 个 AppView + 主窗口可见，tray icon 找到（`hwnd=3146212 uID=1 rect=2079,1392,2111,1440`）。
   - 静默卸载（`Uninstall.exe /S _?=<dir>`）清理了开始菜单 shortcut 和卸载注册表项；测试目录随后手动清理。
   - 注意：`x64` zip 是通过 `Compress-Archive` 生成，文件名带 win-x64；目前只做了 x64。
@@ -145,7 +145,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   - `<img>/<source>/<video>/<audio>` 的本地 `src` → data URI；
   - 远程 http(s)、data:、blob:、asset:、nsh: URL 和缺失文件保持原样；
   - 路径必须经 canonicalize 后仍在 `<pack>/ui` 内，阻止 `../` 越界；单文件内联上限 8 MiB。
-- 新增 2 个单元测试（`cargo test --bin crosshid-nsh` 通过）：
+- 新增 2 个单元测试（`cargo test --bin CrossHid` 通过）：
   - `inlines_local_css_js_and_media_assets`：CSS 背景 SVG、PNG、JS 全部内联成 data/内联 script；
   - `refuses_to_inline_assets_outside_the_ui_directory`：`../secret.txt` 不会泄露到 HTML。
 - 实测既有 T88 设备界面仍正常渲染（截图 `target/nsh-spike/html-inline-main.png`），启动日志正常，2 个 AppView 正常。
@@ -310,7 +310,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   - loopback 服务只监听 `127.0.0.1` 的临时端口、只读对应 pack 的 `ui/`，但**无 token**，不是对任意本机进程的强安全边界；
     个人信任设备包够用；要运行未知来源设备包，下一步应改为真正的自定义 scheme / 独立子 WebView 或给 loopback 加鉴权与更窄的权限边界。
   - **2026-12-29 后续**：loopback 已增加每服务随机 token 路径（无/错 token 返回 404）；同时采用“来源标识 + 首次阻断式信任确认（仅此版本 / 开发模式始终信任）+ 常驻第三方来源条 + 设置页撤销信任”的信任模型，**不削减设备能力**（保证本地设备包开发可用）。强隔离仍未实现，仅作为将来开放不可信第三方商店时的选项；详见当前 [验证记录](../docs/验证记录.md)。
-- 新增 `device_http` 的 `percent_decode` 单测；`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test --bin crosshid-nsh` 已通过。
+- 新增 `device_http` 的 `percent_decode` 单测；`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test --bin CrossHid` 已通过。
 
 ## 主窗口改为官方 TSX `<Window>` 风格（最新一轮）
 
@@ -478,7 +478,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 
   | 项 | WorkingSet | Private |
   |---|---|---:|---:|
-  | host `crosshid-nsh.exe`（1 个） | 74.7 MB | 85.7 MB |
+  | host `CrossHid.exe`（1 个） | 74.7 MB | 85.7 MB |
   | 新起的 `msedgewebview2.exe`（6 个） | 324.6 MB | 153.8 MB |
   | **合计（7 个进程）** | **399.3 MB** | **239.5 MB** |
 
@@ -489,13 +489,13 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 
 ## 上一轮 Release 构建 / 运行时内存（通用 overlay，历史）
 
-- `cargo build --release` 成功（3 个 target 首次 release 编译约 2m55s，产物 `crosshid-nsh.exe` 42.8MB）。
+- `cargo build --release` 成功（3 个 target 首次 release 编译约 2m55s，产物 `CrossHid.exe` 42.8MB）。
 - 场景：`CROSSHID_DATA_DIR=D:\code\crosshid`，启动后默认选中狼途 T88（**带自定义 HTML 界面，NSH WebView2 已加载**）+ 通用悬浮窗；等待 14s 后取样一次。
 - 进程级（WorkingSet 含可共享页，不能简单当作物理内存总和）：
 
   | 项 | WorkingSet | Private |
   |---|---|---:|---:|
-  | host `crosshid-nsh.exe`（1 个） | 61.3 MB | 69.1 MB |
+  | host `CrossHid.exe`（1 个） | 61.3 MB | 69.1 MB |
   | 本次新起的 `msedgewebview2.exe`（6 个） | 324.6 MB | 153.4 MB |
   | **合计（7 个进程）** | **385.9 MB** | **222.6 MB** |
 
@@ -572,7 +572,7 @@ nsh build App.tsx --release
 
 证据：
 
-- `icacls D:\code\crosshid`、`icacls ...\target` 以及构建出的 `crosshid-nsh.exe` / `tray_probe.exe` / `tools\dist\nsh\runtime\windows\nsh-windows-host.exe`
+- `icacls D:\code\crosshid`、`icacls ...\target` 以及构建出的 `CrossHid.exe` / `tray_probe.exe` / `tools\dist\nsh\runtime\windows\nsh-windows-host.exe`
   都显示 `Mandatory Label\Low Mandatory Level:(I)(OI)(CI)(NW)` 或 `:(I)(NW)`；
   `C:\Program Files\PowerShell\7\pwsh.exe` 没有 Low 标签（Medium）。
 - 同一段 C# `Shell_NotifyIconW` 代码：
@@ -582,7 +582,7 @@ nsh build App.tsx --release
     `add=1 last=0`、`version=1`。**同一二进制，只是文件不再 Low，就成功。**
 - 把官方 NSH 的 `nsh-windows-host.exe` + 官方 tray bundle 复制到同样 Medium 路径运行：
   Focus 窗口出现，`Shell_NotifyIconGetRect` 找到 tray icon，rect = `1995,1255,2035,1295`。
-- 恢复 TSX 的官方 `Tray.set` 写法（不用 Rust fallback），重新 build 后把 `crosshid-nsh.exe` 复制到该 Medium 路径运行：
+- 恢复 TSX 的官方 `Tray.set` 写法（不用 Rust fallback），重新 build 后把 `CrossHid.exe` 复制到该 Medium 路径运行：
   主窗口 + 两个 AppView 正常，**tray icon rect 同样找到**（hidden NshWindow hwnd=5707534，uID=1）。
 - 此前把 exe 复制到普通目录并没有测试过；一直是在 Low workspace 下跑，所以把 DSH 沙箱标签误判为 NSH bug。
 
@@ -592,11 +592,11 @@ nsh build App.tsx --release
 - 当前会话虽然已是 `danger-full-access`，之前 `workspace-write` 时给 workspace 加的 Low 标签**不会自动移除**。
 - 最简单的验证方法：把构建产物复制到 workspace 外一个普通目录（如 `%LOCALAPPDATA%\CrossHidNshTest`）再运行；不要直接用 `D:\code\crosshid\target\...` 下的 exe 测 tray。
 - 用户明确授权后，已执行 `icacls "D:\code\crosshid" /setintegritylevel "(OI)(CI)M"`：
-  根目录变为 `Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW)`，其子项（包括 `target\...\crosshid-nsh.exe`、
+  根目录变为 `Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW)`，其子项（包括 `target\...\CrossHid.exe`、
   `tools\dist\nsh\runtime\windows\nsh-windows-host.exe`、`nsh-gui\ui\App.tsx`）继承为 Medium，原有 Low 标签消失。
   修复后：
   - 原 `target\...\tray_cs_exe.exe` 直接运行 → `add=True err=0 ver=True hr=0x00000000 rect=2079,1392,2111,1440`；
-  - **直接用原路径的 `target\...\debug\crosshid-nsh.exe`**（NSH `Tray.set`）运行 → 找到 tray icon
+  - **直接用原路径的 `target\...\debug\CrossHid.exe`**（NSH `Tray.set`）运行 → 找到 tray icon
     `title=[CrossHid · NSH 迁移原型] hwnd=9113430 uID=1 rect=2079,1392,2111,1440`。
   现在 workspace 内开发也不需要复制到其它目录了。
 - 修复前的临时 Medium 副本目录 `%LOCALAPPDATA%\CrossHidNshTest` 已删除。

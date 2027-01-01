@@ -3013,7 +3013,7 @@ function App() {
                       </Text>
                     </View>
 
-                    {cap.choices.length > 0 ? (
+                    {cap.kind !== "listen" && cap.choices.length > 0 ? (
                       <View class="flex-row flex-wrap gap-2">
                         {cap.choices.map((ch: any) => (
                           <View
@@ -3032,7 +3032,11 @@ function App() {
                       <Text class="text-2xl font-semibold" style={{ color: accent() }}>
                         {capValue(cap) === null || capValue(cap) === undefined
                           ? "—"
-                          : `${capValue(cap)}${cap.unit || ""}`}
+                          : cap.choices.length > 0
+                            ? (cap.choices.find(
+                                (ch: any) => Number(ch.value) === Number(capValue(cap)),
+                              )?.label ?? `${capValue(cap)}${cap.unit || ""}`)
+                            : `${capValue(cap)}${cap.unit || ""}`}
                       </Text>
                     ) : cap.min !== null && cap.max !== null ? (
                       <View class="flex-row items-center gap-2">

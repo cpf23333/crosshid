@@ -23,6 +23,7 @@
       "cap.set",
       "cap.action",
       "listen.values",
+      "battery.history",
       "tray.plan",
       "tray.promoteIcon",
       "pack.html",

@@ -27,7 +27,7 @@ pub struct HistorySample {
     pub charging: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ForecastPoint {
     pub t: u64,
     pub pct: i64,

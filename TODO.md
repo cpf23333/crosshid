@@ -14,8 +14,6 @@
 
 ### 后续功能候选（未排期）
 
-- [ ] **自由拖动 / 每显示器位置记忆 / 托盘回退**：当前只有 anchor/offset 与空间不足时的 compact 缩窄；无拖动、多屏记忆或托盘图标回退。
-- [ ] **历史图表 / hover 卡片 UI**：数据层已有 `chart_points`（24h/7d/30d）、`forecast_points` 和报告摘要，但还没有图表、hover 卡片。
 - [ ] **其余样式与相同类型区分**：Classic/Pixel 风格、Bar/Ring/Tray、两个同类设备自动取 3 字母 caption。
 
 > 明确不借鉴：Now Playing / App volumes / Mic mute / 快捷键 / HeadsetControl / 闲置蓝牙手柄断开 /

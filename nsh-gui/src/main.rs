@@ -1269,6 +1269,55 @@ fn normalize_theme_accent(raw: &str) -> Result<String, String> {
     Err("主题色必须是 green / blue / orange / purple，或 #RRGGBB".into())
 }
 
+const HISTORY_FORECAST_HORIZON_SECS: u64 = 12 * 3600;
+
+/// JSON payload for the device history chart (24h / 7d / 30d + optional
+/// conservative 12h projection and ETA text).
+fn history_chart_json(
+    store: &battery_history::HistoryStore,
+    pack: &str,
+    range: &str,
+    now: u64,
+) -> Result<serde_json::Value, String> {
+    let pack = pack.trim();
+    if pack.is_empty() {
+        return Err("缺少设备包 id".into());
+    }
+    let window_secs = match range.trim() {
+        "24h" => battery_history::RANGE_24H_SECS,
+        "7d" => battery_history::RANGE_7D_SECS,
+        "30d" => battery_history::RANGE_30D_SECS,
+        other => return Err(format!("未知历史范围: {other}")),
+    };
+    let points = battery_history::chart_points(store, pack, now, window_secs);
+    let forecast =
+        battery_history::forecast_points(store, pack, now, HISTORY_FORECAST_HORIZON_SECS);
+    let eta = battery_history::estimate_remaining_minutes(store, pack, now);
+    let eta_text = eta.map(battery_history::eta_text);
+    let charging_count = points.iter().filter(|s| s.charging).count();
+    let min_pct = points.iter().map(|s| s.pct).min();
+    let max_pct = points.iter().map(|s| s.pct).max();
+    Ok(serde_json::json!({
+        "pack": pack,
+        "range": range.trim(),
+        "window_secs": window_secs,
+        "now": now,
+        "points": points,
+        "forecast": forecast,
+        "forecast_horizon_secs": HISTORY_FORECAST_HORIZON_SECS,
+        "eta_minutes": eta,
+        "eta_text": eta_text,
+        "summary": {
+            "count": points.len(),
+            "charging_count": charging_count,
+            "min_pct": min_pct,
+            "max_pct": max_pct,
+            "first_t": points.first().map(|s| s.t),
+            "last_t": points.last().map(|s| s.t),
+        },
+    }))
+}
+
 /// Build a local, user-shareable diagnostics report (no automatic upload).
 fn diagnostics_report_text(state: &State) -> String {
     let dir = settings::data_dir();
@@ -2453,6 +2502,21 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
             },
         );
     }
+    channel.handle("battery.history", move |call| {
+        let Some(pack) = str_arg(&call, "pack") else {
+            return call.reject("缺少设备包 id");
+        };
+        let range = str_arg(&call, "range").unwrap_or_else(|| "24h".into());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let store = battery_history::load();
+        match history_chart_json(&store, &pack, &range, now) {
+            Ok(payload) => call.resolve(payload),
+            Err(e) => call.reject(e),
+        }
+    });
 }
 
 fn main() -> std::process::ExitCode {
@@ -2653,5 +2717,44 @@ mod tests {
             assert!(redacted.contains("\\Users\\<user>\\project"), "{redacted}");
             assert!(redacted.contains("/Users/<user>/project"), "{redacted}");
         }
+    }
+
+    #[test]
+    fn history_chart_payload_includes_points_forecast_and_eta() {
+        let now = 2_000_000u64;
+        let mut store = battery_history::HistoryStore::default();
+        for (i, pct) in [90, 88, 87, 86, 85].into_iter().enumerate() {
+            let t = now - (4 - i as u64) * 1800;
+            assert!(battery_history::record_sample(
+                &mut store,
+                "test.history",
+                t,
+                pct,
+                false
+            ));
+        }
+        let payload = history_chart_json(&store, "test.history", "24h", now).unwrap();
+        assert_eq!(payload["pack"], "test.history");
+        assert_eq!(payload["range"], "24h");
+        assert_eq!(payload["window_secs"], battery_history::RANGE_24H_SECS);
+        assert_eq!(payload["points"].as_array().unwrap().len(), 5);
+        assert!(payload["forecast"].is_array());
+        assert!(payload["eta_minutes"].as_u64().is_some());
+        assert!(payload["eta_text"].as_str().unwrap().contains("约"));
+        assert_eq!(payload["summary"]["count"], 5);
+        assert_eq!(payload["summary"]["min_pct"], 85);
+        assert_eq!(payload["summary"]["max_pct"], 90);
+
+        let week = history_chart_json(&store, "test.history", "7d", now).unwrap();
+        assert_eq!(week["points"].as_array().unwrap().len(), 5);
+        let month = history_chart_json(&store, "test.history", "30d", now).unwrap();
+        assert_eq!(month["points"].as_array().unwrap().len(), 5);
+
+        let empty = history_chart_json(&store, "missing.device", "24h", now).unwrap();
+        assert!(empty["points"].as_array().unwrap().is_empty());
+        assert!(empty["forecast"].is_null());
+        assert!(empty["eta_minutes"].is_null());
+        assert!(history_chart_json(&store, "test.history", "1y", now).is_err());
+        assert!(history_chart_json(&store, " ", "24h", now).is_err());
     }
 }

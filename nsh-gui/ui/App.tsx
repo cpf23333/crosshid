@@ -10,6 +10,7 @@ import {
   ResizablePanelGroup,
 } from "nsh/base";
 import { Application, Tray, Window, currentWindow } from "nsh/desktop";
+import { Area, Grid, Line, Plot, PlotAxis } from "nsh/base/plot";
 import trayBattery000 from "./tray-battery-000.png";
 import trayBattery020 from "./tray-battery-020.png";
 import trayBattery040 from "./tray-battery-040.png";
@@ -28,6 +29,22 @@ const trayBatteryByStep = [
 function trayBatteryIcon(pct: number) {
   if (!Number.isFinite(pct) || pct < 0) return trayBatteryUnknown;
   return trayBatteryByStep[Math.min(5, Math.max(0, Math.round(pct / 20)))];
+}
+
+function pad2(n: number) {
+  return String(n).padStart(2, "0");
+}
+function historyFullTime(t: number) {
+  const d = new Date(t * 1000);
+  if (Number.isNaN(d.getTime())) return "—";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+function historyAxisTime(t: number, range: string, index?: number) {
+  const d = new Date(t * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (range === "24h" && index !== 0 && index !== 4) return hm;
+  return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
 }
 
 type AccentPalette = { border: string; solid: string; text: string };
@@ -226,6 +243,12 @@ function App() {
   const toggleTaskbarHelp = (key: string) => taskbarHelp.set(taskbarHelp() === key ? "" : key);
   const taskbarColorOpen = signal(false);
   const taskbarMonitors = signal<any[]>([]);
+  const historyRange = signal("24h");
+  const historyData = signal<any>(null);
+  const historyError = signal("");
+  const historyLoading = signal(false);
+  const historyHover = signal<number | null>(null);
+  let historyReqSeq = 0;
   const unsavedPrompt = signal(false);
   const fontPickerOpen = signal(false);
   const fontQuery = signal("");
@@ -1128,6 +1151,110 @@ function App() {
     view.set("devices");
   }
 
+  async function loadHistory() {
+    const pack = selectedPack();
+    if (!pack) {
+      historyData.set(null);
+      return;
+    }
+    const seq = ++historyReqSeq;
+    historyLoading.set(true);
+    historyError.set("");
+    try {
+      const payload: any = await host.call("battery.history", {
+        pack: pack.id,
+        range: historyRange(),
+      });
+      if (seq !== historyReqSeq) return;
+      historyData.set(payload);
+    } catch (e: any) {
+      if (seq !== historyReqSeq) return;
+      historyData.set(null);
+      historyError.set("读取电量历史失败: " + (e.message || e));
+    } finally {
+      if (seq === historyReqSeq) historyLoading.set(false);
+    }
+  }
+  function openHistory() {
+    historyHover.set(null);
+    view.set("history");
+    void loadHistory();
+  }
+  function setHistoryRange(range: string) {
+    if (historyRange() === range) return;
+    historyRange.set(range);
+    historyHover.set(null);
+    void loadHistory();
+  }
+  function historyPoints(): any[] {
+    const d = historyData();
+    return d && Array.isArray(d.points) ? d.points : [];
+  }
+  function historyForecast(): any[] {
+    const d = historyData();
+    return d && Array.isArray(d.forecast) ? d.forecast : [];
+  }
+  function historyShowForecast(): boolean {
+    return historyRange() === "24h" && historyForecast().length > 0;
+  }
+  function historyRows(): any[] {
+    const d = historyData();
+    if (!d) return [];
+    const rows: any[] = [];
+    for (const p of d.points || []) {
+      const pct = Number(p.pct);
+      rows.push({
+        t: Number(p.t),
+        pct,
+        actual: pct,
+        forecast: null,
+        charging: !!p.charging,
+        kind: "actual",
+      });
+    }
+    if (historyShowForecast()) {
+      for (const p of d.forecast || []) {
+        const pct = Number(p.pct);
+        rows.push({
+          t: Number(p.t),
+          pct,
+          actual: null,
+          forecast: pct,
+          charging: false,
+          kind: "forecast",
+        });
+      }
+    }
+    rows.sort((a, b) => a.t - b.t);
+    return rows;
+  }
+  function historyDomain(): [number, number] {
+    const d = historyData();
+    if (!d) return [0, 1];
+    const now = Number(d.now || Math.floor(Date.now() / 1000));
+    const start = now - Number(d.window_secs || 86400);
+    let end = now;
+    if (historyShowForecast()) {
+      end = Math.max(end, now + Number(d.forecast_horizon_secs || 43200));
+      for (const p of historyForecast()) end = Math.max(end, Number(p.t));
+    }
+    if (end <= start) end = start + 1;
+    return [start, end];
+  }
+  function historyTicks(): number[] {
+    const [start, end] = historyDomain();
+    return [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(start + (end - start) * f));
+  }
+  function historyHoverRow(): any | null {
+    const rows = historyRows();
+    const index = historyHover();
+    return index !== null && rows[index] ? rows[index] : null;
+  }
+  function historyLastActual(): any | null {
+    const pts = historyPoints();
+    return pts.length ? pts[pts.length - 1] : null;
+  }
+
   async function discardTaskbarDraft() {
     unsavedPrompt.set(false);
     taskbarDirty.set(false);
@@ -1537,6 +1664,9 @@ function App() {
   refreshTray();
   setInterval(pollListen, 2000);
   setInterval(refreshTray, 2000);
+  setInterval(() => {
+    if (view() === "history") void loadHistory();
+  }, 30000);
 
   return (
     <View class="flex-1 flex-col" style={{ backgroundColor: "#14161a", position: "relative" }}>
@@ -1560,6 +1690,15 @@ function App() {
             onPress={openOverlayEditor}
           >
             <Text class="text-xs" style={{ color: "#8b93a1" }}>悬浮窗</Text>
+          </View>
+        ) : null}
+        {view() === "devices" && selectedPack() ? (
+          <View
+            class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+            style={{ borderColor: "#3a414c" }}
+            onPress={openHistory}
+          >
+            <Text class="text-xs" style={{ color: "#c7cdd6" }}>电量历史</Text>
           </View>
         ) : null}
         <View
@@ -1640,7 +1779,178 @@ function App() {
             </Text>
           </View>
         ) : null}
-        {view() === "settings" ? (
+        {view() === "history" ? (
+          <Scroll class="flex-1">
+            <View class="gap-3 pb-4 pr-1">
+              <View class="rounded-xl p-4 gap-3 border" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}>
+                <View class="flex-row items-center gap-3 flex-wrap">
+                  <View class="gap-0.5">
+                    <Text class="text-base font-semibold" style={{ color: "#e6e8ec" }}>电量历史</Text>
+                    <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                      {selectedPack() ? deviceDisplayName(selectedPack()) : ""} · 本地记录 · 30 天保留
+                    </Text>
+                  </View>
+                  <View class="flex-1" />
+                  {[
+                    { key: "24h", label: "24 小时" },
+                    { key: "7d", label: "7 天" },
+                    { key: "30d", label: "30 天" },
+                  ].map((r: any) => (
+                    <View
+                      class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                      style={{
+                        borderColor: historyRange() === r.key ? accent() : "#3a414c",
+                        backgroundColor: historyRange() === r.key ? accentSolid() : "transparent",
+                      }}
+                      onPress={() => setHistoryRange(r.key)}
+                    >
+                      <Text class="text-xs" style={{ color: historyRange() === r.key ? "#e6e8ec" : "#c7cdd6" }}>{r.label}</Text>
+                    </View>
+                  ))}
+                  <View
+                    class="rounded-md border px-3 py-1 cursor-pointer hover:brightness-110 active:brightness-90"
+                    style={{ borderColor: "#3a414c" }}
+                    onPress={() => void loadHistory()}
+                  >
+                    <Text class="text-xs" style={{ color: "#c7cdd6" }}>{historyLoading() ? "刷新中…" : "刷新"}</Text>
+                  </View>
+                </View>
+                {historyError() ? (
+                  <Text class="text-xs" style={{ color: "#d95555" }}>{historyError()}</Text>
+                ) : null}
+                {historyLoading() && !historyData() ? (
+                  <Text class="text-xs" style={{ color: "#8b93a1" }}>正在读取电量历史…</Text>
+                ) : null}
+                {historyData() ? (
+                  <View class="gap-3">
+                    <View class="flex-row flex-wrap gap-3">
+                      <View class="flex-1 min-w-[170px] rounded-lg border p-3 gap-1" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>最近电量</Text>
+                        <Text class="text-2xl font-semibold" style={{ color: accent() }}>
+                          {historyLastActual() ? `${historyLastActual().pct}%` : "—"}
+                        </Text>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                          {historyLastActual() ? historyFullTime(Number(historyLastActual().t)) : "暂无采样"}
+                        </Text>
+                      </View>
+                      <View class="flex-1 min-w-[170px] rounded-lg border p-3 gap-1" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>区间样本</Text>
+                        <Text class="text-2xl font-semibold" style={{ color: "#e6e8ec" }}>{historyPoints().length}</Text>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                          {historyRange() === "24h" ? "最近 24 小时" : historyRange() === "7d" ? "最近 7 天" : "最近 30 天"}
+                          {historyData().summary && Number(historyData().summary.charging_count || 0) > 0 ? ` · 充电样本 ${historyData().summary.charging_count}` : ""}
+                        </Text>
+                      </View>
+                      <View class="flex-1 min-w-[210px] rounded-lg border p-3 gap-1" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>预计剩余</Text>
+                        <Text class="text-base font-semibold" style={{ color: historyData().eta_text ? accent() : "#8b93a1" }}>
+                          {historyData().eta_text || "暂时无法估算"}
+                        </Text>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                          {historyData().eta_text ? "基于最近 24 小时保守趋势" : "需最近 24h 至少 4 个非充电样本、跨度 ≥2h、净下降 ≥3%"}
+                        </Text>
+                      </View>
+                    </View>
+                    {historyPoints().length === 0 ? (
+                      <View class="rounded-lg border items-center p-6 gap-1" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                        <Text class="text-sm" style={{ color: "#c7cdd6" }}>该时间范围暂无电量历史</Text>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>保持 CrossHid 在后台运行，电量读数会大约每 30 分钟记录一次。</Text>
+                      </View>
+                    ) : historyPoints().length === 1 ? (
+                      <View class="rounded-lg border p-6 gap-1" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                        <Text class="text-sm" style={{ color: "#c7cdd6" }}>
+                          目前只有 1 个采样点：{historyPoints()[0].pct}% · {historyFullTime(Number(historyPoints()[0].t))}
+                        </Text>
+                        <Text class="text-xs" style={{ color: "#8b93a1" }}>至少 2 个采样点后才会显示历史曲线。</Text>
+                      </View>
+                    ) : (
+                      <View class="gap-2">
+                        <View class="flex-row items-center flex-wrap gap-4">
+                          <View class="flex-row items-center gap-1">
+                            <View class="w-4 h-[2px]" style={{ backgroundColor: accent() }} />
+                            <Text class="text-xs" style={{ color: "#c7cdd6" }}>实际采样</Text>
+                          </View>
+                          {historyShowForecast() ? (
+                            <View class="flex-row items-center gap-1">
+                              <View class="w-4 h-[2px]" style={{ backgroundColor: "#8b93a1" }} />
+                              <Text class="text-xs" style={{ color: "#8b93a1" }}>预测（未来 12 小时，按保守趋势）</Text>
+                            </View>
+                          ) : null}
+                          <View class="flex-1" />
+                          <Text class="text-xs" style={{ color: "#8b93a1" }}>悬停 / 方向键查看采样点</Text>
+                        </View>
+                        <View class="w-full h-[290px]" style={{ paddingLeft: 40, paddingRight: 12, paddingTop: 6, paddingBottom: 24 }}>
+                          <Plot
+                            data={historyRows()}
+                            x="t"
+                            y="pct"
+                            xScale={{ type: "linear", domain: historyDomain() }}
+                            yScale={{ type: "linear", domain: [0, 100] }}
+                            crossLineClass="w-px bg-[#5a6575]"
+                            dotClass="size-2 rounded-full bg-[#e6e8ec]"
+                            accessibilityLabel="电量历史曲线"
+                            onHoverChange={({ index }: any) => historyHover.set(index)}
+                            tooltipContent={
+                              <View class="rounded-md border px-2 py-1 gap-0.5" style={{ backgroundColor: "#14161a", borderColor: "#3a414c" }}>
+                                {historyHoverRow() ? (
+                                  <View class="gap-0.5">
+                                    <Text class="text-xs" style={{ color: "#8b93a1" }}>{historyFullTime(Number(historyHoverRow().t))}</Text>
+                                    <Text class="text-sm font-semibold" style={{ color: "#e6e8ec" }}>
+                                      {historyHoverRow().pct}% · {historyHoverRow().kind === "forecast" ? "预测" : historyHoverRow().charging ? "充电中" : "未充电"}
+                                    </Text>
+                                  </View>
+                                ) : (
+                                  <Text class="text-xs" style={{ color: "#8b93a1" }}>悬停查看采样点</Text>
+                                )}
+                              </View>
+                            }
+                            class="w-full h-full"
+                          >
+                            <Grid y={[0, 25, 50, 75, 100]} class="stroke-[#2a2f37]" />
+                            <Area y1="actual" curve="linear" style={{ fill: accent(), opacity: 0.14 }} />
+                            <Line y="actual" curve="linear" style={{ stroke: accent(), strokeWidth: 2 }} />
+                            {historyShowForecast() ? (
+                              <Line y="forecast" curve="linear" style={{ stroke: "#8b93a1", strokeWidth: 1.5, strokeDasharray: "5 4" }} />
+                            ) : null}
+                            <PlotAxis
+                              placement="left"
+                              tickValues={[0, 25, 50, 75, 100]}
+                              format={(v: any) => `${Math.round(Number(v))}%`}
+                              labelClass="text-[11px] text-[#8b93a1]"
+                              labelStyle={{ width: 38, height: 16 }}
+                            />
+                            <PlotAxis
+                              placement="bottom"
+                              tickValues={historyTicks()}
+                              format={(v: any, i: number) => historyAxisTime(Number(v), historyRange(), i)}
+                              labelClass="text-[11px] text-[#8b93a1]"
+                              labelStyle={{ width: 76, height: 16 }}
+                            />
+                          </Plot>
+                        </View>
+                        <View class="rounded-lg border px-3 py-2" style={{ backgroundColor: "#14161a", borderColor: "#2a2f37" }}>
+                          {historyHoverRow() ? (
+                            <View class="flex-row items-center flex-wrap gap-3">
+                              <Text class="text-xs" style={{ color: "#8b93a1" }}>{historyFullTime(Number(historyHoverRow().t))}</Text>
+                              <Text class="text-sm font-semibold" style={{ color: accent() }}>{historyHoverRow().pct}%</Text>
+                              <Text class="text-xs" style={{ color: "#c7cdd6" }}>
+                                {historyHoverRow().kind === "forecast" ? "预测值（非实测）" : historyHoverRow().charging ? "充电中" : "未充电"}
+                              </Text>
+                            </View>
+                          ) : (
+                            <Text class="text-xs" style={{ color: "#8b93a1" }}>
+                              将鼠标悬停在曲线上（或聚焦后用 ← / →）查看每个采样点的时间、电量和充电状态。
+                            </Text>
+                          )}
+                        </View>
+                      </View>
+                    )}
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          </Scroll>
+        ) : view() === "settings" ? (
           <Scroll class="flex-1">
           <View class="gap-3 pb-4 pr-1">
             <View class="rounded-xl p-4 gap-2 border" style={{ backgroundColor: "#1b1e24", borderColor: "#2a2f37" }}>

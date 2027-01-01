@@ -11,7 +11,7 @@
 ### 需要本地桌面 / 真实设备
 
 - [ ] **ETA tooltip 实机确认**：等待累计 ≥2h 的电量历史后，确认 hover 显示预计续航文案。
-- [ ] **真机剩余项**：T88「恢复初始（静态恒亮）」实际点击、托盘设备动作逐项点击、物理热插拔，以及唤醒后的 `strip shown` / `first layered frame rendered` 日志复核。
+- [ ] **真机剩余项**：T88「恢复初始（静态恒亮）」实际点击、物理热插拔，以及唤醒后的 `strip shown` / `first layered frame rendered` 日志复核。
 
 ### 后续功能候选（未排期）
 

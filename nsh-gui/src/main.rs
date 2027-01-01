@@ -1041,39 +1041,6 @@ fn watch_appview_bounds(state: Arc<State>) {
         .ok();
 }
 
-fn tray_action_json(action: &crosshid::tray::Action, pack_id: &str) -> serde_json::Value {
-    use crosshid::tray::Action;
-    match action {
-        Action::Set { cap, value, .. } => serde_json::json!({
-            "kind": "set", "pack": pack_id, "cap": cap, "value": value
-        }),
-        Action::Frame { cap, vars, .. } => serde_json::json!({
-            "kind": "frame", "pack": pack_id, "cap": cap, "vars": vars
-        }),
-        Action::PromoteIcon => serde_json::json!({ "kind": "promote" }),
-        Action::Quit => serde_json::json!({ "kind": "quit" }),
-    }
-}
-
-fn tray_node_json(node: crosshid::tray::MenuNode, pack_id: &str) -> serde_json::Value {
-    use crosshid::tray::MenuNode;
-    match node {
-        MenuNode::Item { label, action } => serde_json::json!({
-            "kind": "item",
-            "label": label,
-            "action": tray_action_json(&action, pack_id),
-        }),
-        MenuNode::Sub { title, items } => serde_json::json!({
-            "kind": "sub",
-            "title": title,
-            "items": items.into_iter().map(|(label, action)| serde_json::json!({
-                "label": label,
-                "action": tray_action_json(&action, pack_id),
-            })).collect::<Vec<_>>(),
-        }),
-    }
-}
-
 fn overlay_layout_path() -> std::path::PathBuf {
     settings::data_dir().join(crosshid::overlay_layout::LAYOUT_FILE)
 }
@@ -1661,21 +1628,6 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
         let s = state.clone();
         channel.handle("tray.plan", move |call| {
             let packs = s.packs.lock().unwrap();
-            let mut menus = Vec::new();
-            for (pi, loaded) in packs.iter().enumerate() {
-                let nodes = crosshid::tray::plan_pack(pi, &loaded.pack)
-                    .into_iter()
-                    .map(|node| tray_node_json(node, &loaded.pack.pack.id))
-                    .collect::<Vec<_>>();
-                menus.push(serde_json::json!({
-                    "id": loaded.pack.pack.id,
-                    "name": taskbar_strip::display_name(
-                        &loaded.pack.pack.id,
-                        &loaded.pack.pack.name
-                    ),
-                    "nodes": nodes,
-                }));
-            }
             // 与 Tauri 主窗口的 spawn_tray_refresh 相同：把所有包的 listen 值拼进 tooltip。
             let mut tooltip = String::from("CrossHid");
             let values_arc = s.current_values();
@@ -1723,7 +1675,7 @@ fn install_handlers(channel: &HostChannel, state: Arc<State>) {
                 }
             }
             call.resolve(serde_json::json!({
-                "packs": menus,
+                "packs": [],
                 "tooltip": tooltip,
                 "battery": battery_pct,
             }));

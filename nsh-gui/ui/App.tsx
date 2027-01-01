@@ -272,51 +272,12 @@ function App() {
     win.show();
     win.focus();
   }
-  function trayNode(node: any): any {
-    if (node.kind === "item") {
-      return { label: node.label, onSelect: () => runTrayAction(node.action) };
-    }
-    if (node.kind === "sub") {
-      return {
-        label: node.title,
-        submenu: (node.items || []).map((it: any) => ({
-          label: it.label,
-          onSelect: () => runTrayAction(it.action),
-        })),
-      };
-    }
-    return null;
-  }
-  async function runTrayAction(action: any) {
-    if (!action) return;
-    try {
-      if (action.kind === "set") {
-        await host.call("cap.set", { pack: action.pack, cap: action.cap, value: action.value });
-      } else if (action.kind === "frame") {
-        await host.call("cap.action", {
-          pack: action.pack,
-          cap: action.cap,
-          vars: action.vars || {},
-        });
-      } else if (action.kind === "promote") {
-        await host.call("tray.promoteIcon");
-      }
-    } catch (e: any) {
-      status.set("托盘操作失败: " + (e.message || e));
-    }
-    // 设置项/状态槽可能变化，刷新 ✓ 与 listen tooltip。
-    refreshTray();
-  }
   let trayRefreshSeq = 0;
   async function refreshTray() {
     const seq = ++trayRefreshSeq;
     try {
       const plan: any = await host.call("tray.plan");
       if (seq !== trayRefreshSeq) return;
-      const packMenus = (plan.packs || []).map((p: any) => ({
-        label: p.name,
-        submenu: (p.nodes || []).map(trayNode),
-      }));
       Tray.set({
         icon: trayBatteryIcon(Number(plan.battery ?? -1)),
         tooltip: plan.tooltip || "CrossHid NSH 原型",
@@ -330,8 +291,6 @@ function App() {
                 { label: "切换悬浮窗点击穿透", onSelect: () => toggleClickThrough() },
               ]
             : []),
-          { type: "separator" },
-          ...packMenus,
           { type: "separator" },
           {
             label: "设置…",

@@ -150,9 +150,33 @@ const WEB_SHIM = `(function () {
     });
   }
   window.__TAURI__ = { core: { invoke: invoke } };
+  // Host -> device page connection events. device packs may either use
+  // window.nshConnection.onChange(fn) or listen to window "message" events
+  // with { type: "connection", connection: { state, bus, product, configurable } }.
+  var connectionListeners = [];
+  var connectionState = null;
+  function emitConnection(c) {
+    connectionState = c || null;
+    for (var i = 0; i < connectionListeners.length; i++) {
+      try { connectionListeners[i](connectionState); } catch (e) {}
+    }
+  }
+  window.nshConnection = {
+    get current() { return connectionState; },
+    onChange: function (fn) {
+      if (typeof fn !== "function") return function () {};
+      connectionListeners.push(fn);
+      if (connectionState) { try { fn(connectionState); } catch (e) {} }
+      return function () {
+        var idx = connectionListeners.indexOf(fn);
+        if (idx >= 0) connectionListeners.splice(idx, 1);
+      };
+    },
+  };
   window.addEventListener("message", function (ev) {
     var msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (msg && msg.type === "connection") { emitConnection(msg.connection); return; }
     if (!msg || msg.id === undefined || !pending.has(msg.id)) return;
     var p = pending.get(msg.id);
     pending.delete(msg.id);
@@ -283,6 +307,8 @@ function App() {
   const devicePackage = signal("");
   const deviceSession = signal("");
   const deviceShim = signal(deviceShimFor(""));
+  const deviceConnection = signal<any>(null);
+  let lastConnectionKey = "";
   let webRef: any = null;
 
   const selectedPack = () => packs().find((p: any) => p.id === selected());
@@ -392,6 +418,8 @@ function App() {
     devicePackage.set("");
     deviceSession.set("");
     deviceShim.set(deviceShimFor(""));
+    deviceConnection.set(null);
+    lastConnectionKey = "";
     const p = packs().find((x: any) => x.id === packId);
     if (!p || !p.hasUi || p.uiMode === "generic") return;
     try {
@@ -501,6 +529,8 @@ function App() {
     devicePackage.set("");
     deviceSession.set("");
     deviceShim.set(deviceShimFor(""));
+    deviceConnection.set(null);
+    lastConnectionKey = "";
     status.set("正在读取 " + id + " …");
     await reloadCaps(id);
     await loadPackHtml(id);
@@ -646,6 +676,35 @@ function App() {
       if (selected() === id) listenVals.set(v);
     } catch (_) {
       // 轮询失败不打断用户
+    }
+    if (
+      view() === "devices" &&
+      selectedPack() &&
+      selectedPack().hasUi &&
+      selectedPack().uiMode !== "generic"
+    ) {
+      void refreshDeviceConnection(false);
+    }
+  }
+
+  /// Push the host's HID probe result to the active device WebView whenever
+  /// it changes (and once on page load). The polled dev.info call is also the
+  /// fallback for packs that only ask on their own initialisation.
+  async function refreshDeviceConnection(force: boolean) {
+    const pack = devicePackage();
+    const session = deviceSession();
+    if (!pack || !session || !webRef || view() !== "devices") return;
+    try {
+      const info: any = await host.call("dev.info", { pack, session });
+      if (devicePackage() !== pack || deviceSession() !== session || view() !== "devices") return;
+      const connection = info && info.connection ? info.connection : null;
+      const key = JSON.stringify(connection);
+      if (!force && key === lastConnectionKey) return;
+      lastConnectionKey = key;
+      deviceConnection.set(connection);
+      webRef.postMessage(JSON.stringify({ type: "connection", connection }));
+    } catch (_) {
+      // Probe may fail transiently during unplug/replug; keep the last state.
     }
   }
 
@@ -3238,6 +3297,15 @@ function App() {
           </View>
         ) : selectedPack() && selectedPack().hasUi && selectedPack().uiMode !== "generic" ? (
           <View class="flex-1">
+            {deviceConnection() && deviceConnection().state !== "connected" ? (
+              <View class="rounded-lg border px-4 py-2 mb-2" style={{ backgroundColor: "#3a2a10", borderColor: "#b7791f" }}>
+                <Text class="text-xs font-semibold" style={{ color: "#f6c177" }}>
+                  {deviceConnection().state === "wrong_bus"
+                    ? "当前连接方式不支持配置，请切换到设备包支持的连接模式。"
+                    : "设备未连接，请检查数据线 / 接收器 / 蓝牙连接后重试。"}
+                </Text>
+              </View>
+            ) : null}
             {deviceOrigin() ? (
               <WebView
                 ref={(r: any) => {
@@ -3248,6 +3316,10 @@ function App() {
                 baseUrl={deviceBaseUrl()}
                 allowOrigin={deviceOrigin()}
                 injectedJavaScriptBeforeContentLoaded={deviceShim()}
+                onLoad={() => {
+                  lastConnectionKey = "";
+                  void refreshDeviceConnection(true);
+                }}
                 onMessage={(e: any) => onWebMessage(e.data)}
               />
             ) : (
@@ -3258,6 +3330,10 @@ function App() {
                 class="flex-1"
                 html={injectDeviceTheme(deviceHtml(), themeAccent())}
                 injectedJavaScriptBeforeContentLoaded={deviceShim()}
+                onLoad={() => {
+                  lastConnectionKey = "";
+                  void refreshDeviceConnection(true);
+                }}
                 onMessage={(e: any) => onWebMessage(e.data)}
               />
             )}

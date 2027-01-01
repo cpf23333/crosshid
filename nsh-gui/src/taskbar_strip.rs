@@ -56,17 +56,18 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT,
-    GWLP_HWNDPARENT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSG, PW_RENDERFULLCONTENT, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UnhookWindowsHookEx, UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, EnumWindows,
+    FindWindowExW, FindWindowW, GA_ROOT, GWLP_HWNDPARENT, GetAncestor, GetClassNameW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDI_INFORMATION, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, MSG, PW_RENDERFULLCONTENT, PostMessageW, PostQuitMessage,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx,
+    UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -82,9 +83,12 @@ const ERROR_LOG_INTERVAL_MS: u64 = 5_000;
 const HEARTBEAT_STALE_MS: u64 = 5_000;
 const HEARTBEAT_WARN_COOLDOWN_MS: u64 = 30_000;
 const WM_APP_TASKBAR_BOOST: u32 = 0x8001;
+const WM_APP_FULLSCREEN_SYNC: u32 = 0x8002;
 
 static TASKBAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static TOPMOST_BOOST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_LOCATION_NOTIFY_MS: AtomicU64 = AtomicU64::new(0);
+static MIGRATION_PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static EXTERNAL_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static TOPMOST_GUARD_STARTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_STARTED: AtomicBool = AtomicBool::new(false);
@@ -453,6 +457,75 @@ fn monitor_ids_equal(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+fn is_legacy_monitor_id(id: &str) -> bool {
+    let upper = id.trim().to_ascii_uppercase();
+    upper.starts_with("\\\\.\\DISPLAY")
+}
+
+/// Convert old `\\.\DISPLAYn` selections to stable per-monitor ids in memory.
+/// The migrated form is persisted the next time the settings page saves the
+/// configuration.  Legacy ids are still accepted by `taskbar_for_monitor_exact`
+/// when a monitor is present but identity enumeration is unavailable.
+fn migrate_legacy_monitor_ids(mut cfg: TaskbarConfig) -> (TaskbarConfig, bool) {
+    let active = crate::monitor_identity::active_displays();
+    if active.is_empty() {
+        return (cfg, false);
+    }
+    let mut changed = false;
+    let resolve = |id: &str| -> Option<String> {
+        let id = id.trim();
+        if !is_legacy_monitor_id(id) {
+            return None;
+        }
+        active
+            .iter()
+            .find(|d| d.gdi_name.eq_ignore_ascii_case(id))
+            .map(|d| d.stable_id.clone())
+    };
+    for id in &mut cfg.monitors {
+        if let Some(stable) = resolve(id)
+            && *id != stable
+        {
+            *id = stable;
+            changed = true;
+        }
+    }
+    if let Some(stable) = resolve(&cfg.monitor)
+        && cfg.monitor != stable
+    {
+        cfg.monitor = stable;
+        changed = true;
+    }
+    let mut migrated_overrides = BTreeMap::new();
+    for (key, ov) in std::mem::take(&mut cfg.monitor_overrides) {
+        let new_key = resolve(&key).unwrap_or_else(|| key.clone());
+        if new_key != key {
+            changed = true;
+        }
+        // Prefer an already-existing stable key over an old legacy alias.
+        migrated_overrides.entry(new_key).or_insert(ov);
+    }
+    cfg.monitor_overrides = migrated_overrides;
+    (cfg, changed)
+}
+
+/// Persist one-time legacy -> stable monitor-id migration atomically. Ignore
+/// write errors: the in-memory config still resolves correctly for this run.
+fn persist_migrated_config(cfg: &TaskbarConfig) {
+    let _guard = MIGRATION_PERSIST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap();
+    let Ok(body) = toml::to_string_pretty(cfg) else {
+        return;
+    };
+    let path = config_path();
+    let tmp = path.with_extension("toml.migrating");
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn monitor_override_for<'a>(
     cfg: &'a TaskbarConfig,
     monitor_id: &str,
@@ -536,7 +609,11 @@ pub fn load_config() -> TaskbarConfig {
     match toml::from_str::<TaskbarConfig>(&raw) {
         Ok(config) => {
             reset_config_diag();
-            config.normalized()
+            let (migrated, changed) = migrate_legacy_monitor_ids(config.normalized());
+            if changed {
+                persist_migrated_config(&migrated);
+            }
+            migrated
         }
         Err(e) => {
             report_config_issue(format!(
@@ -738,15 +815,31 @@ fn taskbar_for_monitor_exact(monitor_id: &str) -> HWND {
         if want.is_empty() || want.eq_ignore_ascii_case("primary") {
             return primary;
         }
-        if !primary.is_null()
-            && let Some((_, dev)) = monitor_info_for_window(primary)
-            && dev.eq_ignore_ascii_case(want)
-        {
-            return primary;
-        }
+        // A non-"primary" id always means a secondary taskbar. Resolve stable
+        // physical ids (edid:... / path:...) to the current GDI display name
+        // through CCD, so Windows renumbering a reconnected monitor does not
+        // lose the selection. Legacy `\\.\DISPLAYn` ids still match directly
+        // when identity enumeration is unavailable.
+        let target_gdi = {
+            let active = crate::monitor_identity::active_displays();
+            if let Some(display) = active
+                .iter()
+                .find(|d| monitor_ids_equal(&d.stable_id, want))
+            {
+                display.gdi_name.clone()
+            } else if is_legacy_monitor_id(want) {
+                want.to_string()
+            } else {
+                return std::ptr::null_mut();
+            }
+        };
+        // Never let a stale secondary id match the primary taskbar after
+        // Windows renumbers displays on disconnect: otherwise both strip
+        // threads resolve to the same primary taskbar and draw duplicate
+        // overlapping widgets.
         for hwnd in secondary_taskbars() {
             if let Some((_, dev)) = monitor_info_for_window(hwnd)
-                && dev.eq_ignore_ascii_case(want)
+                && dev.eq_ignore_ascii_case(&target_gdi)
             {
                 return hwnd;
             }
@@ -772,6 +865,7 @@ pub fn selected_taskbar_hwnd(cfg: &TaskbarConfig) -> HWND {
 /// Taskbars currently present on the desktop, for the settings monitor picker.
 pub fn list_taskbar_monitors() -> Vec<TaskbarMonitorInfo> {
     unsafe {
+        let active = crate::monitor_identity::active_displays();
         let mut out = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let primary = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
@@ -808,9 +902,14 @@ pub fn list_taskbar_monitors() -> Vec<TaskbarMonitorInfo> {
             let width = rect.right - rect.left;
             let height = rect.bottom - rect.top;
             seen.push(dev.clone());
+            let (stable_id, display_name) = active
+                .iter()
+                .find(|d| d.gdi_name.eq_ignore_ascii_case(&dev))
+                .map(|d| (d.stable_id.clone(), d.display_label()))
+                .unwrap_or_else(|| (dev.clone(), dev.clone()));
             out.push(TaskbarMonitorInfo {
-                id: dev.clone(),
-                label: format!("副显示器 {index} · {width}×{height} ({dev})"),
+                id: stable_id,
+                label: format!("副显示器 {index} · {width}×{height} ({display_name})"),
                 primary: false,
                 width,
                 height,
@@ -2424,7 +2523,16 @@ fn render_layered_strip(hwnd: HWND, ctx: &Arc<Ctx>) {
     if w <= 0 || h <= 0 {
         return;
     }
-    let strip_dpi = screen_dpi(hwnd);
+    // Use the strip's target taskbar DPI, not GetDpiForWindow(hwnd): on the
+    // very first paint the hidden strip window is still at (0,0) on the
+    // primary monitor and would otherwise render with the primary DPI.
+    let target_taskbar = strip_taskbar(hwnd);
+    let strip_dpi = if !target_taskbar.is_null() {
+        let d = unsafe { GetDpiForWindow(target_taskbar) } as i32;
+        if d > 0 { d } else { screen_dpi(hwnd) }
+    } else {
+        screen_dpi(hwnd)
+    };
     let mut buf = vec![0u8; (w * h * 4) as usize];
     if transparent {
         for i in 0..(w * h) as usize {
@@ -3291,6 +3399,7 @@ fn detect_taskbar_free_spans(
             }
             let mut cursor = 0i32;
             let mut x = 0usize;
+            let mut had_cluster = false;
             while x < occupied.len() {
                 if !occupied[x] {
                     x += 1;
@@ -3311,19 +3420,29 @@ fn detect_taskbar_free_spans(
                     }
                 }
                 if count >= 4 && last - start >= 6 {
+                    had_cluster = true;
                     if start as i32 > cursor {
                         spans.push((axis_start + cursor, axis_start + start as i32));
                     }
                     cursor = (last + 1) as i32;
                 }
             }
-            if cursor < long_len {
-                spans.push((axis_start + cursor, axis_start + long_len));
+            // If PrintWindow succeeded but produced no recognizable taskbar
+            // content, treat it as a capture failure rather than "all blank":
+            // during taskbar layout/rotation transitions PrintWindow can
+            // briefly return an empty surface, which would otherwise place the
+            // strip at the taskbar end (and overlap the clock on secondary bars).
+            if print_ok && !had_cluster {
+                captured = false;
+            } else {
+                if cursor < long_len {
+                    spans.push((axis_start + cursor, axis_start + long_len));
+                }
+                if spans.is_empty() {
+                    spans.push((axis_start, axis_start + long_len));
+                }
+                captured = true;
             }
-            if spans.is_empty() {
-                spans.push((axis_start, axis_start + long_len));
-            }
-            captured = true;
         }
         SelectObject(mem, old);
         DeleteObject(bmp as _);
@@ -3517,7 +3636,6 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         && cfg.hide_in_fullscreen
         && fullscreen_hides_strip_now(ui.hwnd, selected_taskbar)
     {
-        ui.chips.clear();
         clear_native_tooltips(&mut ui);
         ui.shown = false;
         unsafe {
@@ -3579,7 +3697,14 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
         let task_w = (tr.right - tr.left).max(1);
         let task_h = (tr.bottom - tr.top).max(1);
         let vertical = task_w < task_h;
-        let dpi = screen_dpi(ui.hwnd);
+        // Resolve DPI from the target taskbar/monitor, not from ui.hwnd:
+        // a newly created secondary strip still sits at (0,0) on the primary
+        // monitor until its first layout/move, so using the window DPI would
+        // produce one undersized first frame before the next 1s refresh.
+        let dpi = {
+            let d = GetDpiForWindow(taskbar) as i32;
+            if d > 0 { d } else { screen_dpi(ui.hwnd) }
+        };
         let transparent = cfg.background == "none";
         let own_hwnd = ui.hwnd;
         let tip_hwnd = ui.tip_hwnd;
@@ -3630,6 +3755,16 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             rows = laid_out.len();
             x = tr.left + (task_w - width) / 2;
             let gap = cfg.anchor_gap.max(0);
+            let taskbar_dpi = (GetDpiForWindow(taskbar) as i32).max(96);
+            let mut vertical_class = [0u16; 64];
+            let vertical_class_len = GetClassNameW(
+                taskbar,
+                vertical_class.as_mut_ptr(),
+                vertical_class.len() as i32,
+            );
+            let is_secondary_vertical = vertical_class_len > 0
+                && String::from_utf16_lossy(&vertical_class[..vertical_class_len as usize])
+                    == "Shell_SecondaryTrayWnd";
             let tray_prefers_end = if tray_exists {
                 let tray_center = (tray_rect.top + tray_rect.bottom) / 2;
                 let task_center = (tr.top + tr.bottom) / 2;
@@ -3659,6 +3794,11 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
                         } else {
                             tray_rect.bottom + gap + cfg.offset_x
                         }
+                    } else if is_secondary_vertical {
+                        // Secondary vertical taskbars have no TrayNotifyWnd;
+                        // reserve the bottom clock/date area (~40 DIP) instead
+                        // of falling back onto the clock on the first frame.
+                        tr.bottom - dpi_scale(40, taskbar_dpi) - h - gap - cfg.offset_x
                     } else {
                         tr.bottom - h - gap - cfg.offset_x
                     }
@@ -4540,6 +4680,98 @@ fn start_mouse_hook() {
         });
 }
 
+/// Lightweight fullscreen sync used by WinEvent hooks and foreground changes:
+/// hide immediately when a fullscreen foreground window covers this strip's
+/// monitor, or restore cached content + refresh as soon as fullscreen ends.
+fn sync_fullscreen_visibility(hwnd: HWND, ctx: &Arc<Ctx>) {
+    unsafe {
+        let taskbar = strip_taskbar(hwnd);
+        if taskbar.is_null() {
+            return;
+        }
+        let (was_hidden_fullscreen, enabled, hide_in_fullscreen, can_show) = {
+            let ui = ctx.ui.lock().unwrap();
+            (
+                ui.diag.last_state == "hidden:fullscreen",
+                ui.config.enabled,
+                ui.config.hide_in_fullscreen,
+                !ui.chips.is_empty(),
+            )
+        };
+        let hide_now = enabled && hide_in_fullscreen && fullscreen_hides_strip_now(hwnd, taskbar);
+        if hide_now {
+            let mut ui = ctx.ui.lock().unwrap();
+            if ui.shown || ui.diag.last_state != "hidden:fullscreen" {
+                clear_native_tooltips(&mut ui);
+                ui.shown = false;
+                ShowWindow(hwnd, SW_HIDE);
+                set_diag_state(
+                    &mut ui,
+                    "INFO",
+                    "hidden:fullscreen",
+                    "strip hidden: fullscreen window covers this taskbar monitor",
+                );
+            }
+            return;
+        }
+        if was_hidden_fullscreen {
+            {
+                let mut ui = ctx.ui.lock().unwrap();
+                if enabled && can_show {
+                    ui.shown = true;
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
+            }
+            if enabled && can_show {
+                paint_strip(hwnd, ctx);
+            }
+            refresh(ctx);
+        }
+    }
+}
+
+unsafe extern "system" fn location_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_LOCATIONCHANGE || hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() {
+            return;
+        }
+        let foreground_root = GetAncestor(foreground, GA_ROOT);
+        let event_root = GetAncestor(hwnd, GA_ROOT);
+        if foreground_root.is_null() || event_root != foreground_root {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(event_root, &mut pid);
+        if pid == std::process::id() {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(LAST_LOCATION_NOTIFY_MS.load(Ordering::Relaxed)) < 50 {
+            return;
+        }
+        LAST_LOCATION_NOTIFY_MS.store(now, Ordering::Relaxed);
+        for strip in strips_snapshot() {
+            let h = strip.hwnd as HWND;
+            if !h.is_null() {
+                PostMessageW(h, WM_APP_FULLSCREEN_SYNC, 0, 0);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn foreground_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -4597,9 +4829,10 @@ unsafe extern "system" fn foreground_event_proc(
                 // timer exactly while Explorer is still re-promoting taskbar.
                 // The normal 1s timer handles refresh after the boost settles.
             } else if !right_button_down {
-                // Entering/leaving fullscreen or another app: ask for a prompt
-                // full refresh (the boost timer is not needed in this path).
-                PostMessageW(hwnd, WM_TIMER, 0, 0);
+                // Entering/leaving fullscreen or another app: hide/show from
+                // cached layout immediately; a full refresh follows only when
+                // coming back from the fullscreen-hidden state.
+                PostMessageW(hwnd, WM_APP_FULLSCREEN_SYNC, 0, 0);
             }
         }
     }
@@ -4628,6 +4861,10 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_APP_FULLSCREEN_SYNC => {
+            sync_fullscreen_visibility(hwnd, &ctx);
+            0
+        }
         WM_TIMER => {
             if wparam == TIMER_ID_BOOST {
                 if now_ms() <= TOPMOST_BOOST_UNTIL_MS.load(Ordering::Relaxed) {
@@ -4644,6 +4881,12 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return 0;
             }
             TASKBAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
+            if ctx.is_leader {
+                // WM_DISPLAYCHANGE can arrive before Explorer creates the new
+                // secondary taskbar. Reconcile every timer tick so a late
+                // taskbar still gets its strip thread (hidden unless selected).
+                ensure_strips_for_monitors(ctx.state.clone());
+            }
             refresh(&ctx);
             // Also paint directly on the tick: a freshly shown layered window
             // could otherwise stay visually blank until the next invalidation
@@ -4785,21 +5028,35 @@ unsafe fn run_strip_thread(ctx: Arc<Ctx>) {
             ui.tip_next_uid = 1;
         }
         register_strip(hwnd, ctx.clone());
-        // A single foreground WinEvent hook serves every strip; the callback
-        // iterates the registry and boosts/refreshes each strip as needed.
-        let foreground_hook = if !FOREGROUND_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                std::ptr::null_mut(),
-                Some(foreground_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        } else {
-            std::ptr::null_mut()
-        };
+        // WinEvent hooks serve every strip: foreground changes handle taskbar
+        // boost/fullscreen transitions, while object location changes catch
+        // F11 / borderless fullscreen state changes without waiting for the 1s
+        // timer. Only the first strip thread installs the hooks.
+        let (foreground_hook, location_hook) =
+            if !FOREGROUND_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
+                (
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        std::ptr::null_mut(),
+                        Some(foreground_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    ),
+                    SetWinEventHook(
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        std::ptr::null_mut(),
+                        Some(location_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    ),
+                )
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut())
+            };
         SetTimer(hwnd, TIMER_ID, 1000, None);
         refresh(&ctx);
         let mut msg: MSG = std::mem::zeroed();
@@ -4809,6 +5066,11 @@ unsafe fn run_strip_thread(ctx: Arc<Ctx>) {
         }
         if !foreground_hook.is_null() {
             UnhookWinEvent(foreground_hook);
+        }
+        if !location_hook.is_null() {
+            UnhookWinEvent(location_hook);
+        }
+        if !foreground_hook.is_null() || !location_hook.is_null() {
             FOREGROUND_HOOK_INSTALLED.store(false, Ordering::SeqCst);
         }
         restore_strip_owner(hwnd);
@@ -6418,10 +6680,11 @@ unit = "charge"
                 assert_eq!(ui.diag.render_ok_total, 0);
             }
             paint_strip(hwnd, &ctx);
-            let (first_width, first_state, first_render_ok) = {
+            let (first_width, first_height, first_state, first_render_ok) = {
                 let ui = ctx.ui.lock().unwrap();
                 (
                     ui.width,
+                    ui.height,
                     ui.diag.last_state.clone(),
                     ui.diag.render_ok_total,
                 )
@@ -6452,7 +6715,10 @@ unit = "charge"
                 let ui = ctx.ui.lock().unwrap();
                 assert!(ui.shown);
                 assert_eq!(ui.chips.len(), 3);
-                assert!(ui.width > first_width);
+                assert!(
+                    ui.width > first_width || ui.height > first_height,
+                    "three chips should grow the strip in either taskbar orientation"
+                );
                 assert!(ui.diag.last_state.starts_with("shown:"));
                 assert_ne!(ui.diag.last_state, first_state);
                 assert!(ui.diag.awaiting_first_render);

@@ -5,6 +5,7 @@
 mod battery_history;
 mod device_http;
 mod dw_text;
+mod monitor_identity;
 mod pack_manager;
 mod taskbar_strip;
 

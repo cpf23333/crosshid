@@ -14,7 +14,6 @@
 
 ### 后续功能候选（未排期）
 
-- [ ] **多显示器后续验收**：已支持多选任务栏同时显示（主+副屏实测同时显示、不同 DPI）、界面每显示器覆盖编辑（style/anchor/background auto-none/name_align/value_align/offset_x/anchor_gap/per_line/max_devices）、`WM_DISPLAYCHANGE` 与「刷新显示器」按钮；仍需实机验证热插拔事件和「刷新显示器」按钮、新显示器默认不进显示列表的行为、副任务栏上 tooltip/点击置顶/全屏/Explorer 重建、垂直任务栏验收；硬件级显示器身份（换端口后 ID 变化）尚未解决。
 - [ ] **自由拖动 / 每显示器位置记忆 / 托盘回退**：当前只有 anchor/offset 与空间不足时的 compact 缩窄；无拖动、多屏记忆或托盘图标回退。
 - [ ] **历史图表 / hover 卡片 UI**：数据层已有 `chart_points`（24h/7d/30d）、`forecast_points` 和报告摘要，但还没有图表、hover 卡片。
 - [ ] **其余样式与相同类型区分**：Classic/Pixel 风格、Bar/Ring/Tray、两个同类设备自动取 3 字母 caption。

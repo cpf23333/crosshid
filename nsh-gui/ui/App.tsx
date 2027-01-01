@@ -115,6 +115,14 @@ function injectDeviceTheme(html: string, accent: string): string {
 // 这里把同一组 dev_* 能力级命令桥到 NSH host，不改设备包 HTML/JS。
 const WEB_SHIM = `(function () {
   var deviceSession = "__DEVICE_SESSION__";
+  // Device HTML is configuration UI, not a document reader: suppress the
+  // WebView2 default context menu (Back/Reload/Save/Inspect/etc.) globally.
+  try {
+    document.addEventListener("contextmenu", function (ev) {
+      ev.preventDefault();
+      return false;
+    }, true);
+  } catch (e) {}
   var pending = new Map();
   var seq = 0;
   function invoke(cmd, args) {

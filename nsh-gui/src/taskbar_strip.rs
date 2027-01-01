@@ -64,9 +64,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ULW_ALPHA,
     UnhookWindowsHookEx, UpdateLayeredWindow, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
 const CONFIG_FILE: &str = "taskbar.toml";
@@ -2941,30 +2941,42 @@ fn rect_covers_monitor(rect: &RECT, monitor: &RECT) -> bool {
         && rect.bottom >= monitor.bottom
 }
 
+/// True when `hwnd` is a visible non-shell top-level window owned by another
+/// process whose rect covers the whole monitor. This handles borderless /
+/// windowed-fullscreen games where SHQueryUserNotificationState may not report
+/// a busy/fullscreen state even though the foreground app fills the monitor.
+unsafe fn window_covers_monitor(hwnd: HWND, taskbar: HWND, own: HWND, monitor: &RECT) -> bool {
+    unsafe {
+        if hwnd.is_null() || hwnd == taskbar || hwnd == own || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut class_name = [0u16; 64];
+        let n = GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32);
+        if n > 0 {
+            let class = String::from_utf16_lossy(&class_name[..n as usize]);
+            if matches!(
+                class.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect) != 0 && rect_covers_monitor(&rect, monitor)
+    }
+}
+
 unsafe extern "system" fn enum_fullscreen_cover(hwnd: HWND, lparam: LPARAM) -> i32 {
     let ctx = unsafe { &mut *(lparam as *mut FullscreenCoverCtx) };
-    if ctx.found || hwnd == ctx.taskbar || hwnd == ctx.own {
+    if ctx.found {
         return 1;
     }
-    if unsafe { IsWindowVisible(hwnd) } == 0 {
-        return 1;
-    }
-    let mut class_name = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32) };
-    if n > 0 {
-        let class = String::from_utf16_lossy(&class_name[..n as usize]);
-        if matches!(
-            class.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
-            return 1;
-        }
-    }
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-        return 1;
-    }
-    if rect_covers_monitor(&rect, &ctx.monitor) {
+    if unsafe { window_covers_monitor(hwnd, ctx.taskbar, ctx.own, &ctx.monitor) } {
         ctx.found = true;
         return 0;
     }
@@ -2992,16 +3004,28 @@ fn monitor_rect_for_window(hwnd: HWND) -> Option<RECT> {
 /// the primary desktop/taskbar is fully usable.
 fn fullscreen_hides_strip_now(own: HWND, taskbar: HWND) -> bool {
     unsafe {
-        let mut state = 0;
-        if SHQueryUserNotificationState(&mut state) < 0 || !notification_state_hides_strip(state) {
-            return false;
-        }
         if taskbar.is_null() {
             return false;
         }
         let Some(monitor) = monitor_rect_for_window(taskbar) else {
             return false;
         };
+        // A foreground window filling this taskbar's monitor is a fullscreen
+        // app regardless of whether Windows reports QUNS_BUSY/D3D_FULL_SCREEN
+        // (borderless fullscreen games often only report ACCEPTS_NOTIFICATIONS).
+        let foreground = GetForegroundWindow();
+        let foreground_root = if foreground.is_null() {
+            foreground
+        } else {
+            GetAncestor(foreground, GA_ROOT)
+        };
+        if window_covers_monitor(foreground_root, taskbar, own, &monitor) {
+            return true;
+        }
+        let mut state = 0;
+        if SHQueryUserNotificationState(&mut state) < 0 || !notification_state_hides_strip(state) {
+            return false;
+        }
         let mut ctx = FullscreenCoverCtx {
             taskbar,
             own,
@@ -3856,7 +3880,14 @@ fn refresh_with_snapshot(ctx: &Arc<Ctx>, cfg: TaskbarConfig, snapshot: DeviceSna
             }
         }
         if ui.shown && taskbar_occludes_strip(ui.hwnd, taskbar) {
-            if raise_strip_above_taskbar(ui.hwnd) && !ui.diag.taskbar_occluded_repair_open {
+            // Do not fight the taskbar while the user is opening its right-click
+            // context menu: raising/attaching during that gesture can dismiss
+            // or swallow the first menu invocation.
+            let right_button_down = GetAsyncKeyState(0x02) < 0;
+            if !right_button_down
+                && raise_strip_above_taskbar(ui.hwnd)
+                && !ui.diag.taskbar_occluded_repair_open
+            {
                 ui.diag.taskbar_occluded_repair_open = true;
                 log_line(
                     "WARN",
@@ -3965,13 +3996,37 @@ fn attach_strip_owner(hwnd: HWND, taskbar: HWND) -> bool {
         return false;
     }
     let owners = STRIP_OWNERS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut map = owners.lock().unwrap();
-    if map.contains_key(&(hwnd as isize)) {
-        return false;
+    let key = hwnd as isize;
+    {
+        let mut map = owners.lock().unwrap();
+        if map.contains_key(&key) {
+            return false;
+        }
+        // Reserve the slot, then release the map lock before calling
+        // SetWindowLongPtrW: changing the owner sends synchronous window
+        // messages to the strip thread, which may itself call
+        // restore/attach from WM_TIMER or WM_APP. Holding STRIP_OWNERS across
+        // that call deadlocks both threads and freezes the taskbar strip.
+        map.insert(key, 0);
     }
-    unsafe {
-        let previous = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, taskbar as isize);
-        map.insert(hwnd as isize, previous);
+    let previous = unsafe { SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, taskbar as isize) };
+    let still_reserved = {
+        let mut map = owners.lock().unwrap();
+        match map.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.insert(previous);
+                true
+            }
+            std::collections::btree_map::Entry::Vacant(_) => false,
+        }
+    };
+    if !still_reserved {
+        // restore_strip_owner raced while SetWindowLongPtrW was in flight;
+        // undo our late attach without holding the lock.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, previous);
+        }
+        return false;
     }
     true
 }
@@ -4509,38 +4564,24 @@ unsafe extern "system" fn foreground_event_proc(
         } else {
             GetAncestor(foreground, GA_ROOT)
         };
-        let mut class_buf = [0u16; 64];
-        let class_len = if foreground_root.is_null() {
-            0
-        } else {
-            GetClassNameW(
-                foreground_root,
-                class_buf.as_mut_ptr(),
-                class_buf.len() as i32,
-            )
-        };
-        let foreground_class = if foreground_root.is_null() || class_len <= 0 {
-            String::new()
-        } else {
-            String::from_utf16_lossy(&class_buf[..class_len as usize])
-        };
-        let foreground_is_any_taskbar = matches!(
-            foreground_class.as_str(),
-            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        );
+        let right_button_down = GetAsyncKeyState(0x02) < 0;
         for strip in strips {
             let hwnd = strip.hwnd as HWND;
             let taskbar = strip.taskbar as HWND;
-            if hwnd.is_null() {
+            if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
                 continue;
             }
             // The taskbar gets promoted to the top of the topmost band when it
             // is clicked. At that instant WindowFromPoint may still report our
             // strip, so waiting for the occlusion check is too late -> a flash.
             // Raise synchronously whenever the taskbar becomes foreground.
-            let taskbar_rise = foreground_is_any_taskbar
-                || (!taskbar.is_null() && foreground_root == taskbar)
-                || (!taskbar.is_null() && taskbar_occludes_strip(hwnd, taskbar));
+            // A right-click that promotes a taskbar must not trigger owner
+            // attach / topmost raise: doing so can swallow or dismiss the
+            // taskbar's first context-menu invocation. Only left-click / normal
+            // foreground changes get the synchronous anti-flicker boost.
+            let taskbar_rise = !right_button_down
+                && ((!taskbar.is_null() && foreground_root == taskbar)
+                    || (!taskbar.is_null() && taskbar_occludes_strip(hwnd, taskbar)));
             if taskbar_rise {
                 attach_strip_owner(hwnd, taskbar);
                 raise_strip_above_taskbar(hwnd);
@@ -4555,7 +4596,7 @@ unsafe extern "system" fn foreground_event_proc(
                 // same thread and can block 100s of ms, starving the 15ms boost
                 // timer exactly while Explorer is still re-promoting taskbar.
                 // The normal 1s timer handles refresh after the boost settles.
-            } else {
+            } else if !right_button_down {
                 // Entering/leaving fullscreen or another app: ask for a prompt
                 // full refresh (the boost timer is not needed in this path).
                 PostMessageW(hwnd, WM_TIMER, 0, 0);
@@ -4659,6 +4700,7 @@ extern "system" fn strip_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { PostQuitMessage(0) };
             0
         }
+        WM_CLOSE => 0,
         WM_DISPLAYCHANGE => {
             // Broadcast to top-level windows when monitor count/resolution/
             // topology changes. The registry check is idempotent and cheap;

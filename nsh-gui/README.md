@@ -83,7 +83,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   另外给主窗口和 overlay AppView 设置了 `asset_base`（`assets/`），修复原开发版 `tray.png` 的 `asset:` 图片地址没有基目录的问题。
 - 构建脚本：`nsh-gui/tools/build-installer.ps1`（可用 `-NshExe` / `-TargetDir` / `-OutRoot` / `-SkipUiBuild` / `-SkipHostBuild` / `-SkipInstaller`）。
   默认从 PATH 或 `target/nsh-spike/tools/dist/nsh/bin/nsh.exe` 找 NSH CLI；构建 `ui/App.tsx`、`ui-overlay/pack.tsx`（注意 overlay 入口叫 `pack.tsx`）、
-  `cargo build --release`，再组装发布目录。
+  `cargo build --release -p crosshid-nsh --bin CrossHid`（与主库合并的 Cargo workspace，输出到根 `target/release/CrossHid.exe`；装配发布目录时保持 `CrossHid.exe`），再组装发布目录。
 - NSIS 脚本：`nsh-gui/tools/installer.nsi`；默认安装到 `%LOCALAPPDATA%\Programs\CrossHid NSH`，按用户安装/卸载（`RequestExecutionLevel user`），
   创建开始菜单快捷方式和卸载注册表项，不携带设备包。便携 zip 也不携带设备包。
 - 发布目录布局（`dist/CrossHid-NSH-0.1.0-win-x64/`）：
@@ -145,7 +145,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   - `<img>/<source>/<video>/<audio>` 的本地 `src` → data URI；
   - 远程 http(s)、data:、blob:、asset:、nsh: URL 和缺失文件保持原样；
   - 路径必须经 canonicalize 后仍在 `<pack>/ui` 内，阻止 `../` 越界；单文件内联上限 8 MiB。
-- 新增 2 个单元测试（`cargo test --bin CrossHid` 通过）：
+- 新增 2 个单元测试（`cargo test -p crosshid-nsh --bin CrossHid` 通过）：
   - `inlines_local_css_js_and_media_assets`：CSS 背景 SVG、PNG、JS 全部内联成 data/内联 script；
   - `refuses_to_inline_assets_outside_the_ui_directory`：`../secret.txt` 不会泄露到 HTML。
 - 实测既有 T88 设备界面仍正常渲染（截图 `target/nsh-spike/html-inline-main.png`），启动日志正常，2 个 AppView 正常。
@@ -310,7 +310,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
   - loopback 服务只监听 `127.0.0.1` 的临时端口、只读对应 pack 的 `ui/`，但**无 token**，不是对任意本机进程的强安全边界；
     个人信任设备包够用；要运行未知来源设备包，下一步应改为真正的自定义 scheme / 独立子 WebView 或给 loopback 加鉴权与更窄的权限边界。
   - **2026-12-29 后续**：loopback 已增加每服务随机 token 路径（无/错 token 返回 404）；同时采用“来源标识 + 首次阻断式信任确认（仅此版本 / 开发模式始终信任）+ 常驻第三方来源条 + 设置页撤销信任”的信任模型，**不削减设备能力**（保证本地设备包开发可用）。强隔离仍未实现，仅作为将来开放不可信第三方商店时的选项；详见当前 [验证记录](../docs/验证记录.md)。
-- 新增 `device_http` 的 `percent_decode` 单测；`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test --bin CrossHid` 已通过。
+- 新增 `device_http` 的 `percent_decode` 单测；`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test -p crosshid-nsh --bin CrossHid` 已通过。
 
 ## 主窗口改为官方 TSX `<Window>` 风格（最新一轮）
 
@@ -489,7 +489,7 @@ NSH GUI 不内置设备支持；`device.toml`、设备界面和抓包夹具在�
 
 ## 上一轮 Release 构建 / 运行时内存（通用 overlay，历史）
 
-- `cargo build --release` 成功（3 个 target 首次 release 编译约 2m55s，产物 `CrossHid.exe` 42.8MB）。
+- `cargo build --release` 成功（3 个 target 首次 release 编译约 2m55s，产物 `CrossHid.exe` 42.8MB；历史独立 workspace 记录，合并后产物在根 `target/release/`）。
 - 场景：`CROSSHID_DATA_DIR=D:\code\crosshid`，启动后默认选中狼途 T88（**带自定义 HTML 界面，NSH WebView2 已加载**）+ 通用悬浮窗；等待 14s 后取样一次。
 - 进程级（WorkingSet 含可共享页，不能简单当作物理内存总和）：
 
@@ -596,7 +596,7 @@ nsh build App.tsx --release
   `tools\dist\nsh\runtime\windows\nsh-windows-host.exe`、`nsh-gui\ui\App.tsx`）继承为 Medium，原有 Low 标签消失。
   修复后：
   - 原 `target\...\tray_cs_exe.exe` 直接运行 → `add=True err=0 ver=True hr=0x00000000 rect=2079,1392,2111,1440`；
-  - **直接用原路径的 `target\...\debug\CrossHid.exe`**（NSH `Tray.set`）运行 → 找到 tray icon
+  - **直接用原路径的 `target\debug\CrossHid.exe`**（NSH `Tray.set`）运行 → 找到 tray icon
     `title=[CrossHid · NSH 迁移原型] hwnd=9113430 uID=1 rect=2079,1392,2111,1440`。
   现在 workspace 内开发也不需要复制到其它目录了。
 - 修复前的临时 Medium 副本目录 `%LOCALAPPDATA%\CrossHidNshTest` 已删除。

@@ -24,19 +24,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy（零 warning 是基线）
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy -p crosshid -p crosshid-chdl --all-targets -- -D warnings
 
       - name: 单元测试（含假的设备包，不需要硬件）
-        run: cargo test --lib
+        run: cargo test -p crosshid --lib
 
       - name: 构建 CLI（release）
-        run: cargo build --release -p crosshid --bin crosshid
+        run: cargo build --release -p crosshid --bin crosshid-cli
 
   nsh-gui:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: nsh-gui
     steps:
       - uses: actions/checkout@v4
 
@@ -46,17 +43,15 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: nsh-gui
 
       - name: 格式检查
-        run: cargo fmt -- --check
+        run: cargo fmt -p crosshid-nsh -- --check
 
       - name: Clippy（零 warning 是基线）
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy -p crosshid-nsh --all-targets -- -D warnings
 
       - name: 单元/离线集成测试（无需真机；WIC/D2D/GDI 离屏 HWND）
-        run: cargo test --bin CrossHid
+        run: cargo test -p crosshid-nsh --bin CrossHid
 
   # 设备包离线门禁：固定 devices.lock 里的设备库 commit，构建后对每个包的全部
   # pcap fixtures 跑 verify + replay。设备库是公开仓库，无需额外 secret。

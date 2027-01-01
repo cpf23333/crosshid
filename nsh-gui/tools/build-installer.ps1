@@ -26,7 +26,7 @@ if (-not $NshExe -or -not (Test-Path $NshExe)) {
     throw '找不到 nsh.exe：请放进 PATH，或用 -NshExe 指定。'
 }
 if (-not $TargetDir) {
-    $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $here 'target' }
+    $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
 }
 if (-not $OutRoot) { $OutRoot = Join-Path $here 'dist' }
 $OutRoot = [IO.Path]::GetFullPath($OutRoot)
@@ -62,8 +62,11 @@ if (-not $SkipHostBuild) {
     } elseif (-not $oldRustFlags) {
         $env:RUSTFLAGS = '-C target-feature=+crt-static'
     }
-    Push-Location $here
-    try { cargo build --release; if ($LASTEXITCODE -ne 0) { throw 'cargo build --release 失败' } } finally { Pop-Location }
+    Push-Location $repo
+    try {
+        cargo build --release -p crosshid-nsh --bin CrossHid
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build --release -p crosshid-nsh --bin CrossHid 失败' }
+    } finally { Pop-Location }
     $env:CARGO_PROFILE_DEV_DEBUG = $oldTarget
     $env:RUSTFLAGS = $oldRustFlags
 }

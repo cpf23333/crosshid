@@ -43,13 +43,13 @@
 
 ## P2 · 技术债 / 已知缺陷
 
-当前无未完成的 P2 项。已完成的 state 写锁、`crosshid forget`、`action --print-frame`、
+当前无未完成的 P2 项。已完成的 state 写锁、`crosshid-cli forget`、`action --print-frame`、
 设备包可声明的 `read_prefix_len` 见 [验证记录](./docs/验证记录.md)。
 
 ## P3 · 发布 / 工程化
 
 - [ ] 安装包代码签名（现在双击会弹 SmartScreen）
-- [ ] `crosshid restore`：从 `<数据目录>/backup/` 一键回滚
+- [ ] `crosshid-cli restore`：从 `<数据目录>/backup/` 一键回滚
 - [ ] macOS / Linux 实测（`[transport.linux]` 全是 `unverified`）
 - [ ] 安装包体积优化
 
@@ -68,11 +68,11 @@
 
 - [ ] **① 实测 BT 下的 HID 枚举**（需把设备切到蓝牙）
   ```powershell
-  crosshid hidscan --bus bluetooth
+  crosshid-cli hidscan --bus bluetooth
   ```
   记录：VID/PID 是否变化、product string、暴露哪些 collection（是否还有 0xFF60/0xFF59、usage 0x61）、interface_number 与端点是否与 USB 相同。结果决定 `[match] bus` 和 `[transport.windows] buses` 怎么写；PID 若变了，`pid = [...]` 要加一项。
 - [ ] **② 判定 BT 下配置通道是否存在**
-  - 能打开厂商 collection：试 `crosshid read --cap …` / `action`，能通就补 BT 实测记录；
+  - 能打开厂商 collection：试 `crosshid-cli read --cap …` / `action`，能通就补 BT 实测记录；
   - 打不到：设备包声明 `buses = ["usb"]`，界面明确提示"蓝牙模式不支持配置，请切到 2.4G/有线"；
   - 配置只在 **BLE GATT 自定义服务**里（不在 HID report）：当前 hidapi 路径打不到，需要 BLE GATT 客户端（如 btleplug）——属于新传输实现，**先探测再决定，别提前引依赖**。
 - [ ] **③ 按传输区分 transport 参数（条件触发）**

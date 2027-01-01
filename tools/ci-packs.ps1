@@ -116,10 +116,10 @@ if (Test-Path -LiteralPath $devicesDir) {
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 
 Write-Host '== 构建设备包（含 fixtures）'
-& cargo run --quiet -- build --src $DevicesSrc --out $devicesDir --with-fixtures
+& cargo run --quiet -p crosshid --bin crosshid-cli -- build --src $DevicesSrc --out $devicesDir --with-fixtures
 if ($LASTEXITCODE -ne 0) { throw 'crosshid build 失败' }
 
-if (-not $CliPath) { $CliPath = Join-Path $root 'target\debug\crosshid.exe' }
+if (-not $CliPath) { $CliPath = Join-Path $root 'target\debug\crosshid-cli.exe' }
 $CliPath = [System.IO.Path]::GetFullPath($CliPath)
 if (-not (Test-Path -LiteralPath $CliPath)) { throw "找不到 crosshid CLI: $CliPath" }
 

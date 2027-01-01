@@ -21,11 +21,11 @@ v0.3 之前这里有一整套 Python 逆向工具（`hidscan.py` / `probe_*.py` 
 
 | 原 Python 工具 | 现在的对应物 |
 |---|---|
-| `analyze_pcap.py` | `crosshid pcap --file <抓包>` |
-| `rapoo_query.py` / `rapoo_write.py` | `devices/rapoo.vt9pro/device.toml` + `crosshid read/set` |
-| `t88_query.py` | `devices/langtu.t88/device.toml` + `crosshid action` |
+| `analyze_pcap.py` | `crosshid-cli pcap --file <抓包>` |
+| `rapoo_query.py` / `rapoo_write.py` | `devices/rapoo.vt9pro/device.toml` + `crosshid-cli read/set` |
+| `t88_query.py` | `devices/langtu.t88/device.toml` + `crosshid-cli action` |
 | `write_guard.py` | `src/guard.rs`（L0-L3 + 9 个回归用例） |
-| `hidscan.py`（枚举部分） | `crosshid hidscan` |
+| `hidscan.py`（枚举部分） | `crosshid-cli hidscan` |
 
 ## 加一个新设备的流程
 
@@ -34,25 +34,25 @@ v0.3 之前这里有一整套 Python 逆向工具（`hidscan.py` / `probe_*.py` 
 powershell -ExecutionPolicy Bypass -File capture_raw.ps1 -Duration 60 -Hub 2 -Out new-device.pcap
 
 # 2. 看厂商驱动发了什么帧（不需要设备包）
-crosshid pcap --file new-device.pcap --limit 40
+crosshid-cli pcap --file new-device.pcap --limit 40
 
 # 3. 写设备包
 #    devices-repo/<vendor>.<model>/device.toml
 
 # 4. 校验 + 回归
-crosshid verify --pack <设备包> --fixture new-device.pcap
-crosshid replay --pack <设备包> --fixture new-device.pcap --var ...=...
+crosshid-cli verify --pack <设备包> --fixture new-device.pcap
+crosshid-cli replay --pack <设备包> --fixture new-device.pcap --var ...=...
 
 # 5. 真机验证
-crosshid read   --pack <设备包> --cap <能力>
-crosshid action --pack <设备包> --cap <能力>
+crosshid-cli read   --pack <设备包> --cap <能力>
+crosshid-cli action --pack <设备包> --cap <能力>
 
 # 6. 编译进运行时目录
-crosshid build --src <devices 源码仓库> --out <运行时 devices>
+crosshid-cli build --src <devices 源码仓库> --out <运行时 devices>
 ```
 
 ## 注意
 
-`crosshid hidscan` 目前只列 `vid/pid/接口/usage_page/usage/名称`，
+`crosshid-cli hidscan` 目前只列 `vid/pid/接口/usage_page/usage/名称`，
 **不重建 Report ID 与字段布局**。如果要支持"连厂商驱动都没有"的设备，
 需要把这项能力补进容器（原 `hidscan.py` 的 `HidP_GetValueCaps` 部分）。

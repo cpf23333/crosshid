@@ -9,31 +9,31 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-crosshid —— 跨品牌键鼠配置工具
+crosshid-cli —— 跨品牌键鼠配置工具
 
 用法:
-  crosshid verify  --pack <设备包目录> [--fixture <抓包.pcap>]... [--strict]
-  crosshid replay  --pack <设备包目录> --fixture <抓包.pcap>
+  crosshid-cli verify  --pack <设备包目录> [--fixture <抓包.pcap>]... [--strict]
+  crosshid-cli replay  --pack <设备包目录> --fixture <抓包.pcap>
                    [--var k=v]... [--addr 0x0400] [--len 0x18] [--payload <hex>]
-  crosshid read    --pack <设备包目录> [--cap 能力名] [--addr 0x0400] [--len 0x18]
-  crosshid set     --pack <设备包目录> --cap <能力名> --value <值> [--yes]
-  crosshid guard-selftest
-  crosshid promote-icon
-  crosshid menu [--pack <目录>]...
-  crosshid pcap --file <抓包.pcap> [--filter 24ae:14a9] [--limit N]
-  crosshid build --src <设备库源码> --out <输出目录> [--with-fixtures]
-  crosshid action  --pack <设备包目录> --cap <能力名> [--var k=v]... [--print-frame]
-  crosshid tray [--pack <设备包目录>]...
-  crosshid settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
+  crosshid-cli read    --pack <设备包目录> [--cap 能力名] [--addr 0x0400] [--len 0x18]
+  crosshid-cli set     --pack <设备包目录> --cap <能力名> --value <值> [--yes]
+  crosshid-cli guard-selftest
+  crosshid-cli promote-icon
+  crosshid-cli menu [--pack <目录>]...
+  crosshid-cli pcap --file <抓包.pcap> [--filter 24ae:14a9] [--limit N]
+  crosshid-cli build --src <设备库源码> --out <输出目录> [--with-fixtures]
+  crosshid-cli action  --pack <设备包目录> --cap <能力名> [--var k=v]... [--print-frame]
+  crosshid-cli tray [--pack <设备包目录>]...
+  crosshid-cli settings [--show] [--data-dir <路径>] [--portable on|off] [--scan [目录]]
                     [--add-devices-dir <路径>] [--remove-devices-dir <路径>]
-  crosshid reset --pack <设备包目录> --slot <状态槽>
-  crosshid forget --pack <设备包目录>
-  crosshid restore --pack <设备包目录> --cap <能力名> [--yes]
-  crosshid lock --check [--devices <设备包目录>]
-  crosshid table --pack <设备包目录> --cap <能力名>
+  crosshid-cli reset --pack <设备包目录> --slot <状态槽>
+  crosshid-cli forget --pack <设备包目录>
+  crosshid-cli restore --pack <设备包目录> --cap <能力名> [--yes]
+  crosshid-cli lock --check [--devices <设备包目录>]
+  crosshid-cli table --pack <设备包目录> --cap <能力名>
                  [--row <行号> --set <列>=<值>... --yes]
-  crosshid hidscan [--page 0xFF00] [--bus usb|bluetooth]
-  crosshid algos
+  crosshid-cli hidscan [--page 0xFF00] [--bus usb|bluetooth]
+  crosshid-cli algos
 
 子命令:
   verify    校验设备包（schema / 帧匹配 / 校验和 / 覆盖率）——离线静态检查
@@ -71,7 +71,7 @@ fn launch_tray(pack_dirs: Vec<String>, from_double_click: bool) -> ExitCode {
     if dirs.is_empty() {
         let here = crosshid::settings::devices_dir();
         let msg = format!(
-            "没有找到任何设备包。设备包目录: {}（把设备包放进去，或用 `crosshid settings --data-dir <路径>` 改数据目录）",
+            "没有找到任何设备包。设备包目录: {}（把设备包放进去，或用 `crosshid-cli settings --data-dir <路径>` 改数据目录）",
             here.display()
         );
         if from_double_click {
@@ -811,7 +811,7 @@ fn main() -> ExitCode {
                 }
             }
             if !check {
-                eprintln!("用法: crosshid lock --check [--devices <设备包目录>]");
+                eprintln!("用法: crosshid-cli lock --check [--devices <设备包目录>]");
                 return ExitCode::from(2);
             }
             let dir = devices.unwrap_or_else(|| {
@@ -889,7 +889,7 @@ fn main() -> ExitCode {
                 }
             }
             let (Some(pack_dir), Some(cap)) = (pack_dir, cap) else {
-                eprintln!("用法: crosshid table --pack <目录> --cap <能力名> [--row N --set 列=值... --yes]");
+                eprintln!("用法: crosshid-cli table --pack <目录> --cap <能力名> [--row N --set 列=值... --yes]");
                 return ExitCode::from(2);
             };
             if row.is_some() || !updates.is_empty() {
@@ -956,7 +956,7 @@ fn main() -> ExitCode {
                 }
             }
             let (Some(pack_dir), Some(cap)) = (pack_dir, cap) else {
-                eprintln!("用法: crosshid restore --pack <设备包目录> --cap <能力名> [--yes]");
+                eprintln!("用法: crosshid-cli restore --pack <设备包目录> --cap <能力名> [--yes]");
                 return ExitCode::from(2);
             };
             ExitCode::from(
@@ -985,7 +985,7 @@ fn main() -> ExitCode {
                 }
             }
             let (Some(pack_dir), Some(slot)) = (pack_dir, slot) else {
-                eprintln!("用法: crosshid reset --pack <设备包目录> --slot <状态槽>");
+                eprintln!("用法: crosshid-cli reset --pack <设备包目录> --slot <状态槽>");
                 return ExitCode::from(2);
             };
             match device::apply_initial(&pack_dir, &slot) {
@@ -1016,7 +1016,7 @@ fn main() -> ExitCode {
                 }
             }
             let Some(pack_dir) = pack_dir else {
-                eprintln!("用法: crosshid forget --pack <设备包目录>");
+                eprintln!("用法: crosshid-cli forget --pack <设备包目录>");
                 return ExitCode::from(2);
             };
             let toml_path = format!("{}/device.toml", pack_dir.trim_end_matches(['/', '\\']));

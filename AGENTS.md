@@ -72,7 +72,7 @@
    关/开状态单独存 `<pack>:mem:<slot>:off`，界面通过 `dev_caps` 的
    `value`/`selected`/`fromInitial` 回显，**不要把原始帧字节给前端**。
    没有记忆时的"初始状态"写在设备包 `[initial.<slot>]`（帧 + 参数），
-   容器只回显和兜底，**不自动写设备**；重置只能由用户显式触发（`crosshid reset`）。
+   容器只回显和兜底，**不自动写设备**；重置只能由用户显式触发（`crosshid-cli reset`）。
    **设备必须如实声明 `[device] readable`**：只写设备不得声明 read/read_write 能力
    （`verify` 会拦），界面文案要按它生成（`dev_info`），不能写死"设备只写"。
 
@@ -80,14 +80,14 @@
    `%APPDATA%\crosshid`，可用 `CROSSHID_DATA_DIR` / `settings.toml` 改（见
    `src/settings.rs`）。**禁止**再把设备包拷进 `nsh-gui` 发布资源、安装目录、
    `target/` 或"exe 同级 devices/"——副本一多，就一定会出现"改了 device.toml
-   界面没变，因为读到的是另一份"。要看当前生效路径：`crosshid settings`。
+   界面没变，因为读到的是另一份"。要看当前生效路径：`crosshid-cli settings`。
 
 ## 常用命令
 
 ```bash
 # 编译
 cargo build                     # CLI（控制台程序）+ 引擎库
-pwsh nsh-gui/tools/build-installer.ps1  # 默认 GUI：NSH 版（独立工程，产物 nsh-gui/dist）
+pwsh nsh-gui/tools/build-installer.ps1  # 默认 GUI：NSH 版（与主库合并 Cargo workspace；产物 nsh-gui/dist）
 
 # 同步设备库 → <数据目录>/devices（开发用，含抓包夹具）
 # 开发模式下数据目录 = 仓库根，所以落在 ./devices
@@ -96,38 +96,39 @@ pwsh tools/sync-devices.ps1
 # 开发时跑 GUI：必须让它看到同一个数据目录
 #   $env:CROSSHID_DATA_DIR = 'D:\code\crosshid'
 # 数据目录：查看 / 校验 / 修改（设备包、状态、备份都在它下面）
-crosshid settings
-crosshid settings --scan [目录]
-crosshid settings --data-dir <路径>
+crosshid-cli settings
+crosshid-cli settings --scan [目录]
+crosshid-cli settings --data-dir <路径>
 # 多设备包目录（工作区）
-crosshid settings --add-devices-dir <根> / --remove-devices-dir <根>
+crosshid-cli settings --add-devices-dir <根> / --remove-devices-dir <根>
 # 把设备包声明的初始状态发给设备（显式操作，不会自动执行）
-crosshid reset --pack devices/langtu.t88 --slot light
+crosshid-cli reset --pack devices/langtu.t88 --slot light
 # 回滚（先不加 --yes 预览）与设备包一致性校验
-crosshid restore --pack devices/rapoo.vt9pro --cap dpi_gear
-crosshid lock --check --devices devices
+crosshid-cli restore --pack devices/rapoo.vt9pro --cap dpi_gear
+crosshid-cli lock --check --devices devices
 # 三模：按传输过滤 / 看设备当前以什么传输连着
-crosshid hidscan --bus bluetooth
+crosshid-cli hidscan --bus bluetooth
 # 表格型能力（按键映射等）
-crosshid table --pack devices/xxx --cap keymap
-crosshid table --pack devices/xxx --cap keymap --row 2 --set action=16 --yes
+crosshid-cli table --pack devices/xxx --cap keymap
+crosshid-cli table --pack devices/xxx --cap keymap --row 2 --set action=16 --yes
 
 # 全量离线回归（不需要硬件）
-crosshid verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
-crosshid verify --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap
-crosshid replay --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
-crosshid replay --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap --var effect=6 --var level=3
-crosshid guard-selftest
+crosshid-cli verify --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
+crosshid-cli verify --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap
+crosshid-cli replay --pack devices/rapoo.vt9pro --fixture devices/rapoo.vt9pro/fixtures/*.pcap
+crosshid-cli replay --pack devices/langtu.t88  --fixture devices/langtu.t88/fixtures/*.pcap --var effect=6 --var level=3
+crosshid-cli guard-selftest
 
 # 真机
-crosshid read   --pack devices/rapoo.vt9pro --cap dpi_gear
-crosshid action --pack devices/langtu.t88  --cap light_effect --var effect=7
+crosshid-cli read   --pack devices/rapoo.vt9pro --cap dpi_gear
+crosshid-cli action --pack devices/langtu.t88  --cap light_effect --var effect=7
 
 # 打包（Windows NSIS；根目录脚本委托给 nsh-gui/tools/build-installer.ps1）
 pwsh tools/build-installer.ps1
 ```
 
-> `crosshid.exe` 是**控制台**程序；当前 GUI 程序是 NSH 的 `CrossHid.exe`（双击入口）。
+> `crosshid-cli.exe` 是**控制台**程序；当前 GUI 程序的 Cargo 目标是 `CrossHid`（`cargo build -p crosshid-nsh --bin CrossHid`，产物 `target/debug/CrossHid.exe`），安装/分发目录里同名 `CrossHid.exe`（双击入口）。CLI 目标名带 `-cli` 后缀，避免在 Windows 大小写不敏感文件系统上与 GUI 的 `CrossHid.exe` 冲突。
+> 合并后的 workspace 默认只构建 CLI；GUI 用 `cargo test -p crosshid-nsh --bin CrossHid` / `cargo clippy -p crosshid-nsh --all-targets -- -D warnings`。
 > 不要把 CLI 编成 GUI 子系统——PowerShell 不会等待 GUI 程序，输出和退出码全丢。
 
 ## 验证矩阵：改了什么，必须跑什么
@@ -140,7 +141,7 @@ pwsh tools/build-installer.ps1
 | 写闸门（`src/guard.rs`） | `guard-selftest` 9/9 + 真机写入 |
 | 状态槽 / 记忆逻辑（`device.rs` `state.rs`） | `cargo test --lib`（27 个用例）+ 真机每一步对照 `state.toml` |
 | 代码质量 | `cargo clippy --all-targets -- -D warnings`（当前零 warning）|
-| 数据目录 / 打包（`settings.rs` `nsh-gui/tools/*.ps1`） | `crosshid settings` 三个路径正确 + 构建后 `nsh-gui/dist/` 里**不应出现** `devices/` |
+| 数据目录 / 打包（`settings.rs` `nsh-gui/tools/*.ps1`） | `crosshid-cli settings` 三个路径正确 + 构建后 `nsh-gui/dist/` 里**不应出现** `devices/` |
 | GUI（`nsh-gui/`） | 启动冒烟 + 设备界面嵌入 + 截图确认（`PrintWindow`） |
 | 打包配置 | 重新构建安装包并**实际安装**验证目录结构 |
 
@@ -166,7 +167,7 @@ pwsh tools/build-installer.ps1
 | PowerShell 跑命令没输出 | 二进制被编成 GUI 子系统 |
 | `git add` 报 `'app/' does not have a commit` | 子目录里有嵌套 `.git` |
 | 调亮度把灯效改了 / 一调就变"单点亮" | 同帧另一参数被默认值覆盖；该帧没声明 `memorize`，或能力没声明 `fallback_frame` |
-| 改了 `device.toml` 但界面没变 | 程序用的是**另一个数据目录**（`CROSSHID_DATA_DIR` / `settings.toml` / 旧副本）。先跑 `crosshid settings` 看生效路径 |
+| 改了 `device.toml` 但界面没变 | 程序用的是**另一个数据目录**（`CROSSHID_DATA_DIR` / `settings.toml` / 旧副本）。先跑 `crosshid-cli settings` 看生效路径 |
 | 安装版提示"没有找到设备包" | 安装包不带设备包；把包构建到 `<数据目录>\devices`（`sync-devices.ps1 -DataDir`） |
 
 ## 关键不变量：USBPcap 与设备协议
@@ -181,7 +182,7 @@ pwsh tools/build-installer.ps1
 见 `docs/架构设计.md` §6 与 `docs/设备描述规范.md`。要点：
 
 1. 抓包（`tools/capture_raw.ps1`，需管理员 + USBPcap）
-2. `crosshid pcap --file <抓包>` 看清厂商驱动发了什么（**不需要设备包**）
+2. `crosshid-cli pcap --file <抓包>` 看清厂商驱动发了什么（**不需要设备包**）
 3. 在设备库仓库写 `device.toml`，放进 `fixtures/`
 4. `verify` → `replay` → 真机 `read`/`action`
 5. 需要自定义界面再写 `ui/`（跑在沙箱子 Webview）

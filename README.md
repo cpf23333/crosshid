@@ -79,7 +79,7 @@ pwsh nsh-gui\tools\build-installer.ps1
 ```
 
 > 安装版没有"程序目录里的设备包"：设备包、`state.toml`、备份都在数据目录
-> （默认 `%APPDATA%\crosshid`）。看当前生效路径：`crosshid settings`。
+> （默认 `%APPDATA%\crosshid`）。看当前生效路径：`crosshid-cli settings`。
 
 离线回归（不需要硬件，改代码后必跑）：
 
@@ -95,7 +95,7 @@ cargo run -- guard-selftest
 
 ```
 crosshid/                     ★ 容器仓库（Rust workspace，仓库根即主 crate）
-├── src/                      引擎 + CLI（crosshid.exe，控制台程序）
+├── src/                      引擎 + CLI（crosshid-cli.exe，控制台程序）
 │   ├── capture.rs            USBPcap 解析、命令/应答成组配对
 │   ├── pcap.rs               原始抓包转储（头部长度自适应：27 / 28 字节）
 │   ├── wire.rs               token 展开（模式 / 真实帧）+ 校验和
@@ -136,7 +136,7 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 
 > **Python 工具已在 v0.3 删除。** 它们完成了历史使命——验证"纯用户态配置
 > 这些设备"这条路走得通；之后协议知识与安全逻辑全部迁进了 Rust 容器和设备包。
-> 抓包分析现在是 `crosshid pcap`，不再依赖 Python。
+> 抓包分析现在是 `crosshid-cli pcap`，不再依赖 Python。
 > 详见 [tools/README.md](./tools/README.md)。
 
 ---
@@ -145,11 +145,12 @@ crosshid/                     ★ 容器仓库（Rust workspace，仓库根即�
 
 ```bash
 cargo build --release                   # CLI：单文件，无运行时依赖
-pwsh nsh-gui\tools\build-installer.ps1  # 默认产品入口：NSH 版（独立工程，产物在 nsh-gui\dist）
+pwsh nsh-gui\tools\build-installer.ps1  # 默认产品入口：NSH 版（与主库同一 Cargo workspace，产物在 nsh-gui\dist）
 ```
 
-`crosshid.exe` 是**控制台**程序（脚本/终端用）；当前产品入口是 NSH 版的
+`crosshid-cli.exe` 是**控制台**程序（脚本/终端用）；当前产品入口是 NSH 版的
 `CrossHid.exe`（安装目录 `%LOCALAPPDATA%\Programs\CrossHid NSH`，开始菜单「CrossHid NSH」）。
+开发构建的 Cargo 目标是 `CrossHid.exe`（`cargo build -p crosshid-nsh --bin CrossHid`，位于根 `target\debug\`）；安装/发布目录同名 `CrossHid.exe`。CLI 目标是 `crosshid-cli.exe`，通过 `-cli` 后缀避免与 GUI 在 Windows 上大小写冲突。
 混用 GUI 程序和 CLI 会导致 PowerShell
 既拿不到输出也拿不到退出码——原因见 [架构设计 §5.4](./docs/架构设计.md)。
 
@@ -172,18 +173,18 @@ pwsh nsh-gui\tools\build-installer.ps1  # 默认产品入口：NSH 版（独立�
 **真机实测（本文档写作时的实际输出）：**
 
 ```
-$ crosshid read --pack devices/rapoo.vt9pro --cap dpi_gear
+$ crosshid-cli read --pack devices/rapoo.vt9pro --cap dpi_gear
 ✓ dpi_gear  发送 06 a5 a4 18 88 08 ...  应答 01 00 00 00 90 01 20 03 ...
     值 dpi_gear = 3
 
-$ crosshid set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
+$ crosshid-cli set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
     当前 dpi_gear = 3
     L3 差异校验通过：只改动 byte[16]
     写应答 01 00 00 00 ...
     回读 dpi_gear = 1
 ✓ 写入成功
 
-$ crosshid action --pack devices/langtu.t88 --cap light_off
+$ crosshid-cli action --pack devices/langtu.t88 --cap light_off
 ✓ light_off 执行成功
 ```
 
@@ -247,7 +248,7 @@ $ crosshid action --pack devices/langtu.t88 --cap light_off
 **雷柏 VT9 PRO 私有协议已在用户态解出**（不装官方驱动、不用内核驱动、不反编译）：
 
 ```
-$ crosshid read --pack devices/rapoo.vt9pro --cap dpi_gear
+$ crosshid-cli read --pack devices/rapoo.vt9pro --cap dpi_gear
   值 dpi_gear = 3
 
 （电量由托盘后台监听，鼠标一动几秒内更新）
@@ -261,7 +262,7 @@ $ crosshid read --pack devices/rapoo.vt9pro --cap dpi_gear
 **写入也已打通**——不借官方驱动就能切 DPI，带备份、回读校验和自动回滚：
 
 ```
-$ crosshid set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
+$ crosshid-cli set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
     当前 dpi_gear = 3
     L3 差异校验通过：只改动 byte[16]
     备份已写入 out/backup-rapoo.vt9pro-dpi_gear.txt
@@ -279,16 +280,16 @@ $ crosshid set --pack devices/rapoo.vt9pro --cap dpi_gear --value 1 --yes
 **狼途 T88 键盘也解出来了**（换品牌验证方法论可复用性）：
 
 ```
-$ crosshid action --pack devices/langtu.t88 --cap light_off
+$ crosshid-cli action --pack devices/langtu.t88 --cap light_off
 ✓ light_off 执行成功
 
-$ crosshid action --pack devices/langtu.t88 --cap light_on
+$ crosshid-cli action --pack devices/langtu.t88 --cap light_on
 ✓ light_on 执行成功         # 开灯 = 恢复上次的灯效与亮度
 
-$ crosshid action --pack devices/langtu.t88 --cap light_effect --var effect=7
+$ crosshid-cli action --pack devices/langtu.t88 --cap light_effect --var effect=7
 ✓ light_effect 执行成功     # 灯效 7 = 动态呼吸
 
-$ crosshid action --pack devices/langtu.t88 --cap brightness --var level=3
+$ crosshid-cli action --pack devices/langtu.t88 --cap brightness --var level=3
 ✓ brightness 执行成功       # 只改亮度，灯效保持
 ```
 

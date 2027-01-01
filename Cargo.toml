@@ -1,5 +1,8 @@
 [workspace]
-members = [".", "crates/chdl"]
+members = [".", "crates/chdl", "nsh-gui"]
+# Keep plain `cargo build` fast: only the CLI/core package is built by
+# default. The NSH GUI is built explicitly with `-p crosshid-nsh`.
+default-members = ["."]
 [package]
 name = "crosshid"
 version = "0.1.0"
@@ -13,8 +16,14 @@ tray-icon = "0.26.1"
 winit = "0.30.13"
 
 [[bin]]
-name = "crosshid"
+name = "crosshid-cli"
 path = "src/main.rs"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
+
+# Cargo profiles are workspace-wide. The NSH host originally set debug=0 in
+# its standalone workspace to keep the GUI dev build fast and small; keep that
+# behavior for the merged workspace.
+[profile.dev]
+debug = 0

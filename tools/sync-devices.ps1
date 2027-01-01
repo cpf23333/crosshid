@@ -39,11 +39,11 @@ if (-not $DataDir) {
 Write-Host "设备库源码: $DevicesRepo" -ForegroundColor Cyan
 Write-Host "数据目录  : $DataDir" -ForegroundColor Cyan
 
-$cli = Join-Path $app 'target\debug\crosshid.exe'
+$cli = Join-Path $app 'target\debug\crosshid-cli.exe'
 if (-not (Test-Path $cli)) {
     Write-Host '编译 crosshid CLI…' -ForegroundColor Cyan
     Push-Location $app
-    & cargo build --quiet -p crosshid --bin crosshid
+    & cargo build --quiet -p crosshid --bin crosshid-cli
     if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
     Pop-Location
 }
